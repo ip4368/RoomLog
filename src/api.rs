@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
-use chrono::{Duration, Local, NaiveDate, NaiveDateTime, NaiveTime};
+use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime};
 use rand::Rng;
 use rand::distributions::Alphanumeric;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -19,6 +19,7 @@ use crate::auth::{self, Role, Staff};
 use crate::bookings;
 use crate::db::{self, OccurrenceView, fmt_dt, parse_dt};
 use crate::engine::{self, Catalog, Evaluation, Id, Line, Want};
+use crate::limits::{RateLimiter, TrustProxy};
 use crate::recurrence::{Recurrence, Span};
 
 const MAX_TEXT: usize = 4000;
@@ -28,19 +29,33 @@ const MAX_ITEMS: usize = 100;
 pub struct AppState {
     pub db: Arc<Mutex<Connection>>,
     pub cookie_secure: bool,
+    pub limiter: Arc<RateLimiter>,
+    pub trust_proxy: TrustProxy,
 }
 
 impl AppState {
     pub fn new(conn: Connection, cookie_secure: bool) -> Self {
-        AppState { db: Arc::new(Mutex::new(conn)), cookie_secure }
+        AppState {
+            db: Arc::new(Mutex::new(conn)),
+            cookie_secure,
+            limiter: Arc::default(),
+            trust_proxy: TrustProxy::Auto,
+        }
     }
+    pub fn with_trust_proxy(self, trust_proxy: TrustProxy) -> Self {
+        AppState { trust_proxy, ..self }
+    }
+    /// Blocks until the database is free. Only call this from code running on
+    /// the blocking pool (all `/api` handlers do, see `main::on_blocking_pool`).
     pub fn conn(&self) -> MutexGuard<'_, Connection> {
         self.db.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
-pub fn now() -> NaiveDateTime {
-    Local::now().naive_local()
+/// The church's local wall-clock time. Stored times are naive local times in
+/// the church's time zone (Settings), or the server's if none is set.
+pub fn now(conn: &Connection) -> NaiveDateTime {
+    db::local_now(conn)
 }
 
 // ------------------------------------------------------------------ errors
@@ -136,6 +151,9 @@ async fn get_settings(_: Staff, State(st): State<AppState>) -> ApiResult<db::Set
 struct SettingsIn {
     church_name: String,
     buffer_hours: i64,
+    /// Left as it is if not sent. "" means the server's local time zone.
+    #[serde(default)]
+    time_zone: Option<String>,
 }
 
 async fn put_settings(staff: Staff, State(st): State<AppState>, Json(b): Json<SettingsIn>) -> ApiResult<db::Settings> {
@@ -143,9 +161,15 @@ async fn put_settings(staff: Staff, State(st): State<AppState>, Json(b): Json<Se
     if !(0..=24 * 14).contains(&b.buffer_hours) {
         return Err(ApiError::bad("Buffer must be between 0 and 336 hours"));
     }
+    if let Some(tz) = &b.time_zone {
+        db::parse_time_zone(tz).map_err(ApiError::bad)?;
+    }
     let conn = st.conn();
     db::set_setting(&conn, "church_name", &required(&b.church_name, "Church name")?)?;
     db::set_setting(&conn, "buffer_hours", &b.buffer_hours.to_string())?;
+    if let Some(tz) = &b.time_zone {
+        db::set_setting(&conn, "time_zone", tz.trim())?;
+    }
     Ok(Json(db::get_settings(&conn)?))
 }
 
@@ -861,15 +885,15 @@ struct ScheduleQuery {
 }
 
 async fn schedule(_: Staff, State(st): State<AppState>, Query(q): Query<ScheduleQuery>) -> ApiResult<Value> {
+    let conn = st.conn();
     let from = q
         .from
         .as_deref()
         .and_then(|f| NaiveDate::parse_from_str(f, "%Y-%m-%d").ok())
-        .unwrap_or_else(|| now().date());
+        .unwrap_or_else(|| now(&conn).date());
     let days = q.days.unwrap_or(14).clamp(1, 366);
     let start = from.and_time(NaiveTime::MIN);
     let window = Span::new(start, start + Duration::days(days));
-    let conn = st.conn();
     let occ: Vec<OccurrenceView> = db::expand_occurrences(&conn, &window)?;
     let loans = loans_overlapping(&conn, &window)?;
     let booked: BTreeMap<Id, Id> = db::booked_events(&conn)?.into_iter().map(|(e, (b, _))| (e, b)).collect();
@@ -919,7 +943,7 @@ async fn create_override(staff: Staff, State(st): State<AppState>, Json(b): Json
     conn.execute(
         "INSERT INTO occurrence_overrides(event_id, occurrence_start, kind_id, type_id, quantity, note, loan_id, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![b.event_id, start_s, b.kind_id, b.type_id, b.quantity, clean(&b.note, "Note")?, b.loan_id, fmt_dt(now())],
+        params![b.event_id, start_s, b.kind_id, b.type_id, b.quantity, clean(&b.note, "Note")?, b.loan_id, fmt_dt(now(&conn))],
     )?;
     Ok(Json(json!({ "id": conn.last_insert_rowid() })))
 }
@@ -1137,7 +1161,7 @@ fn validate_request_core(conn: &Connection, pickup: &str, ret: &str, items: &[Li
 
 fn evaluate_request(conn: &Connection, v: &ValidLoan, exclude: Option<Id>) -> Result<Evaluation, ApiError> {
     let s = db::get_settings(conn)?;
-    let now = now();
+    let now = now(conn);
     let window = db::loan_occupancy(v.pickup, v.ret, "pending", s.buffer_hours, now);
     let world = db::load_world(conn, &window, exclude, s.buffer_hours, now)?;
     Ok(engine::evaluate(&world, window, &v.items))
@@ -1152,7 +1176,7 @@ fn insert_loan(conn: &mut Connection, b: &LoanIn, public: bool) -> Result<(Id, S
         return Err(ApiError::bad("Please give an email or phone number so we can reach you"));
     }
     let token = random_token(32);
-    let ts = fmt_dt(now());
+    let ts = fmt_dt(now(conn));
     let tx = conn.transaction()?;
     tx.execute(
         "INSERT INTO loans(token, status, organiser_name, organisation, email, phone, event_name, event_location,
@@ -1221,7 +1245,7 @@ async fn loan_detail(_: Staff, State(st): State<AppState>, Path(id): Path<Id>) -
     let conn = st.conn();
     let loan = get_loan(&conn, id)?;
     let s = db::get_settings(&conn)?;
-    let now = now();
+    let now = now(&conn);
     let window = db::loan_occupancy(loan.pickup_at, loan.return_at, &loan.status, s.buffer_hours, now);
     let world = db::load_world(&conn, &window, Some(id), s.buffer_hours, now)?;
     let items: Vec<(Want, i64)> = loan.items.iter().map(|i| (i.want, i.quantity)).collect();
@@ -1285,7 +1309,7 @@ async fn patch_loan(staff: Staff, State(st): State<AppState>, Path(id): Path<Id>
     staff.require(Role::Av)?;
     let mut conn = st.conn();
     let loan = get_loan(&conn, id)?;
-    let ts = fmt_dt(now());
+    let ts = fmt_dt(now(&conn));
     let tx = conn.transaction()?;
     if let Some(n) = &b.admin_notes {
         tx.execute("UPDATE loans SET admin_notes = ?1, updated_at = ?2 WHERE id = ?3", params![clean(n, "Notes")?, ts, id])?;
@@ -1395,7 +1419,7 @@ async fn approve_loan(staff: Staff, State(st): State<AppState>, Path(id): Path<I
         return Err(ApiError::conflict("Only pending requests can be approved", None));
     }
     let s = db::get_settings(&conn)?;
-    let now = now();
+    let now = now(&conn);
     let window = db::loan_occupancy(loan.pickup_at, loan.return_at, "pending", s.buffer_hours, now);
     let world = db::load_world(&conn, &window, Some(id), s.buffer_hours, now)?;
 
@@ -1491,7 +1515,7 @@ fn set_status(conn: &mut Connection, loan: &LoanDto, to: &str, message: Option<&
     let by = if to == "pending" { "" } else { by };
     tx.execute(
         "UPDATE loans SET status = ?1, decided_by = ?2, updated_at = ?3 WHERE id = ?4",
-        params![to, by, fmt_dt(now()), loan.id],
+        params![to, by, fmt_dt(now(&tx)), loan.id],
     )?;
     if to == "pending" {
         tx.execute("DELETE FROM loan_allocations WHERE loan_id = ?1", [loan.id])?;

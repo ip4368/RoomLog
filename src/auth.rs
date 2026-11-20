@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use crate::api::{ApiError, ApiResult, AppState, clean, now, random_token, required};
 use crate::db::{fmt_dt, parse_dt};
 use crate::engine::Id;
+use crate::limits;
 
 const SESSION_COOKIE: &str = "roomlog_session";
 const SESSION_DAYS: i64 = 30;
@@ -110,7 +111,7 @@ impl FromRequestParts<AppState> for Staff {
         conn.query_row(
             "SELECT u.id, u.username, u.display_name, u.roles FROM sessions s JOIN users u ON u.id = s.user_id
              WHERE s.token = ?1 AND s.expires_at > ?2 AND u.active = 1",
-            params![token, fmt_dt(now())],
+            params![token, fmt_dt(now(&conn))],
             |r| {
                 Ok(Staff {
                     id: r.get(0)?,
@@ -194,7 +195,7 @@ pub fn create_user(
     check_roles(roles)?;
     conn.execute(
         "INSERT INTO users(username, display_name, password_hash, roles, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![username, required(display_name, "Name")?, hash_password(password), roles_to_db(roles), fmt_dt(now())],
+        params![username, required(display_name, "Name")?, hash_password(password), roles_to_db(roles), fmt_dt(now(conn))],
     )?;
     Ok(conn.last_insert_rowid())
 }
@@ -241,6 +242,13 @@ fn session_cookie(token: &str, max_age: i64, secure: bool) -> HeaderValue {
 }
 
 async fn login(State(st): State<AppState>, Json(body): Json<LoginIn>) -> Result<Response, ApiError> {
+    // Failed attempts per username, wherever they come from (per-address limits
+    // are in `limits::limit`). Checked before the password, so a guesser who has
+    // used up the budget learns nothing even when they guess right.
+    let failures_key = format!("login-failures:{}", body.username.trim().to_lowercase());
+    if let Err(wait) = st.limiter.peek(&failures_key, limits::LOGIN_FAILURES) {
+        return Ok(limits::too_many(wait));
+    }
     let found: Option<(Id, String, bool)> = st
         .conn()
         .query_row("SELECT id, password_hash, active FROM users WHERE username = ?1", [body.username.trim()], |r| {
@@ -252,6 +260,7 @@ async fn login(State(st): State<AppState>, Json(body): Json<LoginIn>) -> Result<
     let user_id = match found {
         Some((id, _, true)) if password_ok => id,
         _ => {
+            st.limiter.hit(&failures_key, limits::LOGIN_FAILURES);
             tokio::time::sleep(std::time::Duration::from_millis(800)).await;
             return Err(ApiError::unauthorized_msg("Wrong username or password"));
         }
@@ -259,10 +268,10 @@ async fn login(State(st): State<AppState>, Json(body): Json<LoginIn>) -> Result<
     let token = random_token(48);
     {
         let conn = st.conn();
-        conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", [fmt_dt(now())])?;
+        conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", [fmt_dt(now(&conn))])?;
         conn.execute(
             "INSERT INTO sessions(token, user_id, expires_at) VALUES (?1, ?2, ?3)",
-            params![token, user_id, fmt_dt(now() + Duration::days(SESSION_DAYS))],
+            params![token, user_id, fmt_dt(now(&conn) + Duration::days(SESSION_DAYS))],
         )?;
     }
     let mut resp = Json(json!({ "ok": true })).into_response();
@@ -378,7 +387,7 @@ async fn create_user_handler(staff: Staff, State(st): State<AppState>, Json(b): 
     conn.execute(
         "INSERT INTO users(username, display_name, email, password_hash, roles, active, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![username, display_name, email, hash, roles_to_db(&b.roles), b.active, fmt_dt(now())],
+        params![username, display_name, email, hash, roles_to_db(&b.roles), b.active, fmt_dt(now(&conn))],
     )?;
     Ok(Json(json!({ "id": conn.last_insert_rowid() })))
 }

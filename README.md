@@ -27,12 +27,49 @@ ADMIN_PASSWORD='choose-a-good-password' DATABASE_PATH=roomlog.db ./target/releas
 # → http://localhost:8080
 ```
 
+After logging in, set your church's **time zone** under **Settings** (it offers your
+browser's). Until you do, RoomLog uses the server's, which on most servers and in containers is UTC.
+
+### Running it on a server
+
+* **Docker, with HTTPS:** `deploy/docker-compose.yml` runs RoomLog behind
+  [Caddy](https://caddyserver.com/), which gets the certificate for you. Point your domain at
+  the server, then in `deploy/` create a `.env` file with `DOMAIN=rooms.example.org` and
+  `ADMIN_PASSWORD=...` and run `docker compose up -d`. The database lives in the
+  `roomlog-data` volume. Run admin commands with
+  `docker compose exec roomlog roomlog reset-password admin`.
+* **Docker on its own:** `docker build -t roomlog .`, then
+  `docker run -p 8080:8080 -v roomlog-data:/data -e ADMIN_PASSWORD=... roomlog`.
+* **systemd, no containers:** see the instructions at the top of `deploy/roomlog.service`.
+
 | Environment variable | Default        | Meaning                                                       |
 |----------------------|----------------|---------------------------------------------------------------|
 | `ADMIN_PASSWORD`     | *(first run)*  | Creates the first staff account, `admin`, with this password (min 8 chars). Ignored once accounts exist. |
 | `DATABASE_PATH`      | `roomlog.db`   | SQLite file. Back this file up (it's the whole system). Before a new version upgrades it, a copy of the old file is saved next to it as `<file>.v<N>-backup-<time>`. |
 | `BIND`               | `0.0.0.0:8080` | Listen address                                                |
 | `COOKIE_SECURE`      | off            | Set to `1` when served over HTTPS (recommended)               |
+| `TRUST_PROXY`        | `auto`         | Whose `X-Forwarded-For` to believe when working out a visitor's address (for rate limits). `auto`: only from the same machine or a private network, i.e. your own reverse proxy. `always` or `never` to override. |
+| `LOG_FORMAT`         | text           | `json` for one JSON object per line                           |
+| `RUST_LOG`           | `info`         | Log detail, e.g. `debug` or `roomlog=debug,info`              |
+
+### Backups
+
+The database file is the whole system. `roomlog backup <new-file>` writes a consistent copy,
+even while RoomLog is running (e.g. from cron:
+`DATABASE_PATH=/var/lib/roomlog/roomlog.db roomlog backup /backups/roomlog-$(date +%F).db`;
+with Docker: `docker compose exec roomlog roomlog backup /data/backup.db`). Keep copies off the
+server. To restore, stop RoomLog and put the copy in place of the database file. When RoomLog
+stops normally it folds its write-ahead log back into the file, so a stopped database is a single
+file you can just copy.
+
+### Health checks and limits
+
+* `GET /healthz` answers `ok` while the process is up; `GET /readyz` also checks the database.
+  `roomlog healthcheck` does the same from the command line (the Docker image uses it).
+* To slow down password guessing and spam, each address gets 10 login attempts and then one
+  every 30 seconds. Each username gets 10 failed logins, then one a minute, from anywhere. Each
+  address can send 5 public loan or booking requests, then one every 6 minutes, and a generous
+  number of availability checks. Over the limit, people see "please wait" and how long.
 
 > **Upgrading from Quippy:** the project was renamed. If `DATABASE_PATH` isn't set and only
 > the old `quippy.db` exists, RoomLog keeps using it (and says so at startup); rename the file to
@@ -171,8 +208,11 @@ DATABASE_PATH=demo.db cargo run -- seed-demo && DATABASE_PATH=demo.db ADMIN_PASS
 * `src/recurrence.rs`: expands recurring events into occurrences
 * `src/db.rs`: SQLite schema, migrations (`PRAGMA user_version`) and snapshot loading
 * `src/auth.rs`: staff accounts, roles and sessions
+* `src/limits.rs`: rate limits on login and the public forms
 * `src/bookings.rs`: room booking API (staff + public)
 * `src/api.rs`: the rest of the JSON API (admin + public)
 * `docs/room-booking.md`: why bookings work the way they do
 * `docs/equipment-kinds.md`: equipment kinds (the tree) and how availability works over it
 * `static/`: the PWA (vanilla JS, no build step), embedded into the binary at compile time
+* `deploy/`, `Dockerfile`: Docker Compose with Caddy, and a systemd unit
+* `docs/scaling-and-deployment.md`: the plan for hosting many churches while keeping self-hosting simple

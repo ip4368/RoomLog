@@ -384,16 +384,46 @@ pub fn parse_dt(s: &str) -> Option<NaiveDateTime> {
 pub struct Settings {
     pub church_name: String,
     pub buffer_hours: i64,
+    /// IANA name, e.g. "Europe/London". Empty: the server's local time zone.
+    pub time_zone: String,
+}
+
+fn get_setting(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()
 }
 
 pub fn get_settings(conn: &Connection) -> rusqlite::Result<Settings> {
-    let get = |k: &str| -> rusqlite::Result<Option<String>> {
-        conn.query_row("SELECT value FROM settings WHERE key = ?1", [k], |r| r.get(0)).optional()
-    };
+    let get = |k: &str| get_setting(conn, k);
     Ok(Settings {
         church_name: get("church_name")?.unwrap_or_else(|| "Our Church".into()),
         buffer_hours: get("buffer_hours")?.and_then(|v| v.parse().ok()).unwrap_or(12),
+        time_zone: get("time_zone")?.unwrap_or_default(),
     })
+}
+
+/// Parses a time zone setting; empty means the server's local zone.
+pub fn parse_time_zone(s: &str) -> Result<Option<chrono_tz::Tz>, String> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    s.parse::<chrono_tz::Tz>().map(Some).map_err(|_| format!("Unknown time zone \"{s}\""))
+}
+
+/// The current wall-clock time in the church's time zone. Never fails: if the
+/// setting can't be read, the server's local time is the best there is.
+pub fn local_now(conn: &Connection) -> NaiveDateTime {
+    let zone = match get_setting(conn, "time_zone") {
+        Ok(v) => parse_time_zone(v.as_deref().unwrap_or("")).unwrap_or(None),
+        Err(e) => {
+            tracing::error!("reading the time zone setting: {e}");
+            None
+        }
+    };
+    match zone {
+        Some(tz) => chrono::Utc::now().with_timezone(&tz).naive_local(),
+        None => chrono::Local::now().naive_local(),
+    }
 }
 
 pub fn set_setting(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {

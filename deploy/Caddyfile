@@ -1,0 +1,6 @@
+# Caddy gets a certificate for $DOMAIN automatically and passes the visitor's
+# address to RoomLog in X-Forwarded-For (used for rate limiting).
+{$DOMAIN} {
+	encode zstd gzip
+	reverse_proxy roomlog:8080
+}

@@ -38,7 +38,22 @@ impl Client {
     }
 
     async fn call(&mut self, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let (status, _, v) = self.call_with(method, path, body, &[]).await;
+        (status, v)
+    }
+
+    /// `call` with extra request headers, also returning the response headers.
+    async fn call_with(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, header::HeaderMap, Value) {
         let mut req = Request::builder().method(method).uri(path);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
         if let Some(c) = &self.cookie {
             req = req.header(header::COOKIE, c);
         }
@@ -52,8 +67,9 @@ impl Client {
         if let Some(sc) = resp.headers().get(header::SET_COOKIE) {
             self.cookie = Some(sc.to_str().unwrap().split(';').next().unwrap().to_string());
         }
+        let resp_headers = resp.headers().clone();
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+        (status, resp_headers, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
     }
 
     async fn ok(&mut self, method: &str, path: &str, body: Option<Value>) -> Value {
@@ -951,4 +967,96 @@ async fn staff_choose_which_models_go_out() {
     let (s, _) = c.call("POST", &path, Some(json!({"allocations": alloc(&[(youth, sm58, 1)])}))).await;
     assert_eq!(s, StatusCode::CONFLICT);
     c.ok("POST", &path, Some(json!({"allocations": alloc(&[(youth, sm58, 1)]), "force": true}))).await;
+}
+
+#[tokio::test]
+async fn health_checks_and_body_limit() {
+    let mut c = Client::new();
+    assert_eq!(c.call("GET", "/healthz", None).await.0, StatusCode::OK);
+    assert_eq!(c.call("GET", "/readyz", None).await.0, StatusCode::OK);
+    c.login_admin().await;
+    let huge = json!({ "name": "x".repeat(300 * 1024) });
+    assert_eq!(c.call("POST", "/api/rooms", Some(huge)).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn time_zone_setting() {
+    let mut c = Client::new();
+    c.login_admin().await;
+    let settings = |tz: &str| json!({ "church_name": "St Test", "buffer_hours": 12, "time_zone": tz });
+
+    let (s, v) = c.call("PUT", "/api/settings", Some(settings("Mars/Olympus_Mons"))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let v = c.ok("PUT", "/api/settings", Some(settings("Pacific/Kiritimati"))).await;
+    assert_eq!(v["time_zone"], "Pacific/Kiritimati");
+    // Not sending it leaves it alone (older clients).
+    let v = c.ok("PUT", "/api/settings", Some(json!({ "church_name": "St Test", "buffer_hours": 12 }))).await;
+    assert_eq!(v["time_zone"], "Pacific/Kiritimati");
+    let v = c.ok("PUT", "/api/settings", Some(settings(""))).await;
+    assert_eq!(v["time_zone"], "");
+}
+
+#[test]
+fn local_now_follows_the_time_zone() {
+    let conn = db::open(":memory:").unwrap();
+    let close = |a: chrono::NaiveDateTime, b: chrono::NaiveDateTime| (a - b).num_seconds().abs() < 5;
+    let utc = chrono::Utc::now().naive_utc();
+
+    assert!(close(db::local_now(&conn), Local::now().naive_local()), "unset: the server's zone");
+    // Kiritimati is UTC+14 all year and Pago Pago UTC-11: 25 hours apart, so
+    // at least one of them is on a different date from the server.
+    db::set_setting(&conn, "time_zone", "Pacific/Kiritimati").unwrap();
+    assert!(close(db::local_now(&conn), utc + Duration::hours(14)));
+    db::set_setting(&conn, "time_zone", "Pacific/Pago_Pago").unwrap();
+    assert!(close(db::local_now(&conn), utc - Duration::hours(11)));
+    db::set_setting(&conn, "time_zone", "not a zone").unwrap();
+    assert!(close(db::local_now(&conn), Local::now().naive_local()), "bad value: the server's zone");
+}
+
+/// POST as if from `ip` (behind a local proxy, which is how tests look).
+async fn post_from(c: &mut Client, ip: &str, path: &str, body: Value) -> (StatusCode, header::HeaderMap, Value) {
+    c.call_with("POST", path, Some(body), &[("x-forwarded-for", ip)]).await
+}
+
+#[tokio::test]
+async fn logins_are_rate_limited() {
+    let mut c = Client::new();
+    let login = |user: &str, password: &str| json!({ "username": user, "password": password });
+    let good = || login("admin", "correct horse");
+
+    // Per address: the 11th attempt in a row is refused, even with the right password.
+    for _ in 0..10 {
+        assert_eq!(post_from(&mut c, "1.1.1.1", "/api/login", good()).await.0, StatusCode::OK);
+    }
+    let (s, h, v) = post_from(&mut c, "1.1.1.1", "/api/login", good()).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{v}");
+    assert!(h.get(header::RETRY_AFTER).is_some());
+    assert!(v["error"].as_str().unwrap().contains("Please wait"), "{v}");
+    // Another address is unaffected.
+    assert_eq!(post_from(&mut c, "2.2.2.2", "/api/login", good()).await.0, StatusCode::OK);
+
+    // Per username: 10 failures from 10 addresses lock the account for a while,
+    // whoever asks and whatever the password. Other accounts are unaffected.
+    for i in 0..10 {
+        let ip = format!("10.0.0.{i}");
+        let (s, _, _) = post_from(&mut c, &ip, "/api/login", login("Admin", "wrong")).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(post_from(&mut c, "3.3.3.3", "/api/login", good()).await.0, StatusCode::TOO_MANY_REQUESTS);
+    let (s, _, _) = post_from(&mut c, "4.4.4.4", "/api/login", login("someone", "x")).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn public_submissions_are_rate_limited() {
+    let mut c = Client::new();
+    // Rejected as invalid, but each still counts: the limit runs before the handler.
+    for _ in 0..5 {
+        let (s, _, _) = post_from(&mut c, "5.5.5.5", "/api/public/requests", json!({})).await;
+        assert_ne!(s, StatusCode::TOO_MANY_REQUESTS);
+    }
+    let (s, _, _) = post_from(&mut c, "5.5.5.5", "/api/public/bookings", json!({})).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "loan and booking requests share a budget");
+    let (s, _, _) = post_from(&mut c, "6.6.6.6", "/api/public/requests", json!({})).await;
+    assert_ne!(s, StatusCode::TOO_MANY_REQUESTS);
 }

@@ -1,0 +1,38 @@
+# RoomLog behind Caddy, which gets and renews the HTTPS certificate.
+#
+#   cd deploy
+#   printf 'DOMAIN=rooms.example.org\nADMIN_PASSWORD=choose-a-good-password\n' > .env
+#   docker compose up -d
+#
+# Point the domain's DNS at this machine first, and open ports 80 and 443.
+# ADMIN_PASSWORD is only used on the very first start; remove it from .env afterwards.
+services:
+  roomlog:
+    build: ..
+    restart: unless-stopped
+    environment:
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      COOKIE_SECURE: "1"
+    volumes:
+      - roomlog-data:/data
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      DOMAIN: ${DOMAIN:?Set DOMAIN in deploy/.env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - roomlog
+
+volumes:
+  roomlog-data:
+  caddy-data:
+  caddy-config:

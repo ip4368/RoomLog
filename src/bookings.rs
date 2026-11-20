@@ -162,7 +162,7 @@ fn validate_slot(conn: &Connection, b: &BookingIn, public: bool) -> Result<Slot,
         return Err(ApiError::bad("That room can't be booked online"));
     }
     let rule = rule_from_input(b)?;
-    if public && rule.start_date.and_time(rule.start_time) < now() {
+    if public && rule.start_date.and_time(rule.start_time) < now(conn) {
         return Err(ApiError::bad("Please choose a time in the future"));
     }
     // Booking needs use the room's own gear, installed or not, so lendability
@@ -337,7 +337,7 @@ fn load_bookings(conn: &Connection, where_sql: &str, args: &[&dyn rusqlite::ToSq
 
 fn write_booking(tx: &Connection, id: Option<Id>, slot: &Slot, c: &Contact, b: &BookingIn) -> Result<(Id, String), ApiError> {
     let (kind, interval, nth) = recurrence_to_db(slot.rule.recurrence);
-    let ts = fmt_dt(now());
+    let ts = fmt_dt(now(tx));
     let fields = params![
         slot.room_id,
         c.title,
@@ -456,7 +456,7 @@ fn equipment_impact(conn: &Connection, room_id: Id, dates: &[Span], needs: &[(Wa
         return Ok(vec![]);
     }
     let settings = db::get_settings(conn)?;
-    let now = now();
+    let now = now(conn);
     let window = Span::new(dates[0].start, dates.iter().map(|d| d.end).max().unwrap_or(dates[0].end));
     let needs: BTreeMap<Want, i64> = needs.iter().copied().collect();
     let mut stmt = conn.prepare(
@@ -532,10 +532,10 @@ fn set_status(conn: &mut Connection, b: &BookingDto, to: &str, message: Option<&
         // Frees the room; its equipment needs and per-date changes go with it.
         tx.execute("DELETE FROM events WHERE id = ?1", [event_id])?;
     }
-    let (by, decided_at) = if to == "pending" { ("", None) } else { (by, Some(fmt_dt(now()))) };
+    let (by, decided_at) = if to == "pending" { ("", None) } else { (by, Some(fmt_dt(now(&tx)))) };
     tx.execute(
         "UPDATE bookings SET status = ?1, event_id = NULL, decided_by = ?2, decided_at = ?3, updated_at = ?4 WHERE id = ?5",
-        params![to, by, decided_at, fmt_dt(now()), b.id],
+        params![to, by, decided_at, fmt_dt(now(&tx)), b.id],
     )?;
     if let Some(m) = message {
         tx.execute("UPDATE bookings SET message_to_organiser = ?1 WHERE id = ?2", params![clean(m, "Message")?, b.id])?;
@@ -620,12 +620,12 @@ async fn approve(staff: Staff, State(st): State<AppState>, Path(id): Path<Id>, J
         tx.execute(
             "INSERT INTO occurrence_overrides(event_id, occurrence_start, type_id, quantity, note, created_at)
              VALUES (?1, ?2, NULL, 0, 'Room already booked', ?3)",
-            params![event_id, fmt_dt(c.start), fmt_dt(now())],
+            params![event_id, fmt_dt(c.start), fmt_dt(now(&tx))],
         )?;
     }
     tx.execute(
         "UPDATE bookings SET status = 'approved', event_id = ?1, decided_by = ?2, decided_at = ?3, updated_at = ?3 WHERE id = ?4",
-        params![event_id, staff.display_name, fmt_dt(now()), id],
+        params![event_id, staff.display_name, fmt_dt(now(&tx)), id],
     )?;
     if let Some(m) = &b.message {
         tx.execute("UPDATE bookings SET message_to_organiser = ?1 WHERE id = ?2", params![clean(m, "Message")?, id])?;
@@ -657,7 +657,7 @@ struct ListQuery {
 
 async fn list(_: Staff, State(st): State<AppState>, Query(q): Query<ListQuery>) -> ApiResult<Vec<BookingDto>> {
     let conn = st.conn();
-    let today = now().date().format("%Y-%m-%d").to_string();
+    let today = now(&conn).date().format("%Y-%m-%d").to_string();
     let rows = match q.status.as_deref().filter(|s| !s.is_empty() && *s != "all") {
         // Waiting for a decision, or approved and not over yet.
         Some("open") => load_bookings(
@@ -706,7 +706,7 @@ async fn patch_notes(staff: Staff, State(st): State<AppState>, Path(id): Path<Id
     staff.require(Role::Bookings)?;
     let conn = st.conn();
     get_booking(&conn, id)?;
-    let ts = fmt_dt(now());
+    let ts = fmt_dt(now(&conn));
     if let Some(n) = &b.admin_notes {
         conn.execute("UPDATE bookings SET admin_notes = ?1, updated_at = ?2 WHERE id = ?3", params![clean(n, "Notes")?, ts, id])?;
     }
@@ -836,15 +836,15 @@ struct AvailabilityQuery {
 
 /// Busy times per bookable room: the public replacement for the old spreadsheet.
 async fn public_availability(State(st): State<AppState>, Query(q): Query<AvailabilityQuery>) -> ApiResult<Value> {
+    let conn = st.conn();
     let from = q
         .from
         .as_deref()
         .and_then(|f| NaiveDate::parse_from_str(f, "%Y-%m-%d").ok())
-        .unwrap_or_else(|| now().date());
+        .unwrap_or_else(|| now(&conn).date());
     let days = q.days.unwrap_or(7).clamp(1, 42);
     let start = from.and_time(NaiveTime::MIN);
     let window = Span::new(start, start + Duration::days(days));
-    let conn = st.conn();
     let bookable: HashMap<Id, ()> = conn
         .prepare("SELECT id FROM rooms WHERE bookable = 1")?
         .query_map([], |r| r.get::<_, Id>(0))?
@@ -935,7 +935,7 @@ pub fn event_clashes(conn: &Connection, event_id: Id) -> Result<Vec<Clash>, ApiE
     let Some(ev) = db::load_events(conn)?.into_iter().find(|e| e.id == event_id) else {
         return Ok(vec![]);
     };
-    let from = ev.rule.start_date.max(now().date()).and_time(NaiveTime::MIN);
+    let from = ev.rule.start_date.max(now(conn).date()).and_time(NaiveTime::MIN);
     let horizon = from + Duration::days(MAX_REPEAT_DAYS);
     let to = match ev.rule.until {
         Some(u) => horizon.min(u.and_time(NaiveTime::MIN) + Duration::days(1)),

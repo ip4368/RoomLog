@@ -1,0 +1,41 @@
+# RoomLog as a systemd service, without containers.
+#
+#   sudo useradd --system --home-dir /var/lib/roomlog roomlog
+#   sudo install -m 755 target/release/roomlog /usr/local/bin/roomlog
+#   sudo cp deploy/roomlog.service /etc/systemd/system/
+#   echo 'ADMIN_PASSWORD=choose-a-good-password' | sudo tee /etc/roomlog.env   # first start only
+#   sudo systemctl daemon-reload && sudo systemctl enable --now roomlog
+#
+# Run admin commands as the same user, so new files stay readable by the service:
+#   sudo -u roomlog env DATABASE_PATH=/var/lib/roomlog/roomlog.db roomlog reset-password admin
+#
+# Put Caddy (or another HTTPS proxy) in front: it listens on 127.0.0.1 only.
+[Unit]
+Description=RoomLog: church rooms, AV equipment and loans
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=roomlog
+Group=roomlog
+StateDirectory=roomlog
+WorkingDirectory=/var/lib/roomlog
+Environment=DATABASE_PATH=/var/lib/roomlog/roomlog.db
+Environment=BIND=127.0.0.1:8080
+Environment=COOKIE_SECURE=1
+EnvironmentFile=-/etc/roomlog.env
+ExecStart=/usr/local/bin/roomlog
+Restart=on-failure
+TimeoutStopSec=30
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target

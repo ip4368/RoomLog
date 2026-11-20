@@ -1874,14 +1874,23 @@ async function pageSettings() {
   const isAdmin = hasRole('admin');
   const name = h('input', { value: s.church_name, disabled: !isAdmin });
   const buffer = h('input', { type: 'number', min: 0, max: 336, value: s.buffer_hours, disabled: !isAdmin });
+  const browserZone = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+  const zones = typeof Intl.supportedValuesOf === 'function' ? Intl.supportedValuesOf('timeZone') : [];
+  const zoneList = h('datalist', { id: 'time-zones' }, zones.map((z) => h('option', { value: z })));
+  const zone = h('input', { value: s.time_zone, list: 'time-zones', placeholder: "The server's time zone", disabled: !isAdmin, autocomplete: 'off' });
+  const useBrowserZone = browserZone && browserZone !== s.time_zone && isAdmin
+    ? h('button', { type: 'button', class: 'small', onclick: () => { zone.value = browserZone; } }, `Use ${browserZone}`)
+    : null;
   const save = h('button', { class: 'primary', type: 'submit' }, 'Save');
   const form = h('form', { class: 'card' },
     h('h2', {}, 'Church'),
     field('Church name', name),
+    field('Time zone', zone, { hint: h('span', {}, 'All dates and times are in this zone, e.g. Europe/London. ', useBrowserZone) }),
+    zoneList,
     field('Equipment turnaround buffer (hours)', buffer, { hint: 'How long after a loan is due back before the equipment counts as available again (checking, setting back up).' }),
     isAdmin ? save : needsRoleNote('admin'));
   form.addEventListener('submit', busy(save, async () => {
-    await PUT('/api/settings', { church_name: name.value, buffer_hours: +buffer.value });
+    await PUT('/api/settings', { church_name: name.value, buffer_hours: +buffer.value, time_zone: zone.value.trim() });
     await loadInfo();
     toast('Saved');
   }));
