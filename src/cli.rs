@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use rand::seq::SliceRandom;
 
 use crate::auth::{self, Role};
+use crate::replica::{Backend, Replicator};
 use crate::tenancy::{ChurchDb, DEFAULT_MAX_OPEN, Multi};
 use crate::{db, demo};
 
@@ -105,9 +106,36 @@ fn raise_open_file_limit() -> Option<u64> {
     None
 }
 
-pub fn open_multi(data_dir: &Path, base_domain: &str, max_open: usize) -> Multi {
-    Multi::open(data_dir, base_domain, max_open).unwrap_or_else(|e| fail(e))
+pub fn open_multi(data_dir: &Path, base_domain: &str, max_open: usize, rep: Option<Arc<Replicator>>) -> Multi {
+    Multi::open(data_dir, base_domain, max_open, rep).unwrap_or_else(|e| fail(e))
 }
+
+/// `REPLICA_URL` (file:///path or s3://bucket/prefix): copy every change there.
+pub fn replicator_from_env() -> Result<Option<Arc<Replicator>>, String> {
+    match std::env::var("REPLICA_URL").ok().filter(|v| !v.trim().is_empty()) {
+        Some(url) => Ok(Some(Replicator::new(Backend::from_url(url.trim())?))),
+        None => Ok(None),
+    }
+}
+
+/// Opens the single church's database, restoring the newest copy first if the
+/// file is missing, and watches it for changes.
+pub fn open_single(db_path: &str, rep: Option<&Arc<Replicator>>) -> Result<rusqlite::Connection, String> {
+    if let Some(rep) = rep
+        && !Path::new(db_path).exists()
+        && let Some(snap) = rep.restore(SINGLE, None, None, Path::new(db_path))?
+    {
+        tracing::warn!("{db_path} was missing; restored the copy from {} UTC", snap.at);
+    }
+    let mut conn = db::open(db_path).map_err(|e| format!("Failed to open database {db_path}: {e}"))?;
+    if let Some(rep) = rep {
+        rep.watch(&mut conn, SINGLE, Path::new(db_path), 0).map_err(|e| e.to_string())?;
+    }
+    Ok(conn)
+}
+
+/// The single church's name in the replica storage.
+pub const SINGLE: &str = "single";
 
 const USAGE: &str = "\
 Usage: roomlog [command]
@@ -118,6 +146,14 @@ With no command, runs the server.
   backup <new-file>              Copy the database (safe while running)
   seed-demo                      Load sample rooms, equipment and events into an empty database
   reset-password <username>      Set a staff member's password (read from stdin)
+
+With REPLICA_URL set (continuous copies; also with --church):
+
+  replicate-all                  Copy everything now (e.g. after turning replication on)
+  snapshots                      List the stored copies
+  restore <new-file> [--at <time>]
+                                 Restore the newest copy (or the newest at or before a UTC
+                                 time like \"2026-11-20 14:00\") to a new file
 
 Hosting many churches (DATA_DIR and BASE_DOMAIN set): add --church <address> to
 the three commands above, and:
@@ -174,12 +210,18 @@ fn read_password(prompt: &str) -> String {
 /// Runs an admin command. `args` excludes the program name.
 pub fn run(mode: &Mode, mut args: Vec<String>) {
     let church = take_opt(&mut args, "--church");
+    let at = take_opt(&mut args, "--at");
     let cmd = args.first().cloned().unwrap_or_default();
+    let rep = replicator_from_env().unwrap_or_else(|e| fail(e));
     match cmd.as_str() {
         "help" | "--help" | "-h" => print!("{USAGE}"),
         "backup" | "seed-demo" | "reset-password" => {
-            let (db, label) = church_db(mode, church.as_deref());
+            let (db, label) = church_db(mode, church.as_deref(), rep.clone());
             church_command(&cmd, &args[1..], &db, &label);
+        }
+        "replicate-all" | "snapshots" | "restore" => {
+            let rep = rep.clone().unwrap_or_else(|| fail(format!("`{cmd}` needs REPLICA_URL")));
+            replica_command(mode, &cmd, &args[1..], church.as_deref(), at.as_deref(), &rep);
         }
         "church" | "migrate-all" => {
             let Mode::Multi { data_dir, base_domain, max_open, .. } = mode else {
@@ -188,7 +230,7 @@ pub fn run(mode: &Mode, mut args: Vec<String>) {
             if church.is_some() {
                 usage_error("--church doesn't apply here");
             }
-            let m = open_multi(data_dir, base_domain, *max_open);
+            let m = open_multi(data_dir, base_domain, *max_open, rep.clone());
             if cmd == "church" {
                 church_admin(&m, args.split_off(1));
             } else {
@@ -197,19 +239,92 @@ pub fn run(mode: &Mode, mut args: Vec<String>) {
         }
         other => usage_error(&format!("Unknown command {other:?}")),
     }
+    // Whatever the command changed goes to the replicas before we exit.
+    if let Some(rep) = rep
+        && let Err(e) = rep.flush()
+    {
+        fail(format!("The change was made, but copying it to {} failed: {e}", rep.describe()));
+    }
+}
+
+fn replica_command(mode: &Mode, cmd: &str, args: &[String], church: Option<&str>, at: Option<&str>, rep: &Arc<Replicator>) {
+    // Which database: the single one, or a church by address.
+    let (name, path) = match (mode, church) {
+        (Mode::Single { db_path }, None) => (SINGLE.to_string(), PathBuf::from(db_path)),
+        (Mode::Single { .. }, Some(_)) => fail("--church is for hosting many churches (DATA_DIR and BASE_DOMAIN)"),
+        (Mode::Multi { data_dir, base_domain, max_open, .. }, None) if cmd == "replicate-all" => {
+            let n = open_multi(data_dir, base_domain, *max_open, Some(rep.clone())).replicate_all().unwrap_or_else(|e| fail(e));
+            println!("Copied {n} churches and the church list to {}", rep.describe());
+            return;
+        }
+        (Mode::Multi { .. }, None) => usage_error("Which church? Add --church <address>"),
+        (Mode::Multi { data_dir, base_domain, max_open, .. }, Some(slug)) => {
+            let m = open_multi(data_dir, base_domain, *max_open, None);
+            let row = m.find(slug).unwrap_or_else(|e| fail(e)).unwrap_or_else(|| fail(format!("No church called {slug}")));
+            (crate::tenancy::replica_name(row.id), m.church_path(row.id))
+        }
+    };
+    match cmd {
+        "replicate-all" => {
+            rep.mark(&name, &path, 0);
+            rep.flush().unwrap_or_else(|e| fail(e));
+            println!("Copied {} to {}", path.display(), rep.describe());
+        }
+        "snapshots" => {
+            let snaps = rep.snapshots(&name).unwrap_or_else(|e| fail(e));
+            for s in &snaps {
+                println!("{} UTC  epoch {}  {}", s.at.format("%Y-%m-%d %H:%M:%S%.3f"), s.epoch, s.key);
+            }
+            eprintln!("{} {} in {}", snaps.len(), if snaps.len() == 1 { "copy" } else { "copies" }, rep.describe());
+        }
+        "restore" => {
+            let Some(dest) = args.first() else { usage_error("Usage: roomlog restore <new-file> [--at <time>]") };
+            if Path::new(dest).exists() {
+                fail(format!("{dest} already exists; restore to a new file, then put it in place with RoomLog stopped"));
+            }
+            let at = at.map(|t| parse_at(t).unwrap_or_else(|| usage_error(&format!("--at {t:?}: use a UTC time like \"2026-11-20 14:00\""))));
+            match rep.restore(&name, None, at, Path::new(dest)).unwrap_or_else(|e| fail(e)) {
+                Some(s) => println!("Restored the copy from {} UTC to {dest}", s.at.format("%Y-%m-%d %H:%M:%S")),
+                None => fail(format!("No copy of {name} in {}{}", rep.describe(), if at.is_some() { " from then" } else { "" })),
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// `--at`: a UTC time. Given to the minute or second, it means the end of that
+/// minute or second, so a time copied from `snapshots` (shown to the second)
+/// includes that copy.
+fn parse_at(t: &str) -> Option<chrono::NaiveDateTime> {
+    let t = t.trim().trim_end_matches('Z').replacen('T', " ", 1);
+    let parse = |f: &str| chrono::NaiveDateTime::parse_from_str(&t, f).ok();
+    parse("%Y-%m-%d %H:%M:%S%.f")
+        .filter(|_| t.contains('.'))
+        .or_else(|| parse("%Y-%m-%d %H:%M:%S").map(|d| d + chrono::Duration::milliseconds(999)))
+        .or_else(|| parse("%Y-%m-%d %H:%M").map(|d| d + chrono::Duration::milliseconds(59_999)))
+}
+
+#[cfg(test)]
+#[test]
+fn at_times_include_the_whole_unit() {
+    let dt = |s: &str| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f").unwrap();
+    assert_eq!(parse_at("2026-11-20 14:25:22"), Some(dt("2026-11-20 14:25:22.999")));
+    assert_eq!(parse_at("2026-11-20T14:25Z"), Some(dt("2026-11-20 14:25:59.999")));
+    assert_eq!(parse_at("2026-11-20 14:25:22.047"), Some(dt("2026-11-20 14:25:22.047")));
+    assert_eq!(parse_at("yesterday"), None);
 }
 
 /// The database a per-church command acts on.
-fn church_db(mode: &Mode, church: Option<&str>) -> (Arc<ChurchDb>, String) {
+fn church_db(mode: &Mode, church: Option<&str>, rep: Option<Arc<Replicator>>) -> (Arc<ChurchDb>, String) {
     match (mode, church) {
         (Mode::Single { db_path }, None) => {
-            let conn = db::open(db_path).unwrap_or_else(|e| fail(format!("Failed to open database {db_path}: {e}")));
+            let conn = open_single(db_path, rep.as_ref()).unwrap_or_else(|e| fail(e));
             (Arc::new(ChurchDb::new("", conn)), db_path.clone())
         }
         (Mode::Single { .. }, Some(_)) => fail("--church is for hosting many churches (DATA_DIR and BASE_DOMAIN)"),
         (Mode::Multi { .. }, None) => usage_error("Which church? Add --church <address>"),
         (Mode::Multi { data_dir, base_domain, max_open, .. }, Some(slug)) => {
-            let m = open_multi(data_dir, base_domain, *max_open);
+            let m = open_multi(data_dir, base_domain, *max_open, rep);
             let row = m.find(slug).unwrap_or_else(|e| fail(e)).unwrap_or_else(|| fail(format!("No church called {slug}")));
             let db = m.church(row.id).unwrap_or_else(|e| fail(e));
             (db, format!("{slug}.{base_domain}"))

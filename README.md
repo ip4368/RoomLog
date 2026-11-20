@@ -103,6 +103,40 @@ server. To restore, stop RoomLog and put the copy in place of the database file.
 stops normally it folds its write-ahead log back into the file, so a stopped database is a single
 file you can just copy.
 
+### Continuous copies (replication)
+
+Set `REPLICA_URL` and RoomLog copies the database somewhere else a couple of seconds after every
+change: to S3 or an S3-compatible service (Backblaze B2, Cloudflare R2, MinIO, ...), or to a
+directory such as a mounted network drive. Each copy is a complete database, so you can go back to
+any of them. It works the same whether you host one church or many.
+
+```sh
+export REPLICA_URL=s3://my-bucket/roomlog AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...
+# S3-compatible services also need S3_ENDPOINT, e.g. https://<account>.r2.cloudflarestorage.com
+roomlog replicate-all            # first copy of everything (also happens on first start)
+roomlog snapshots                # list the copies (add --church <address> when hosting many)
+roomlog restore old.db --at "2026-11-20 14:00"   # the newest copy at or before then (UTC)
+```
+
+* Copies are made once a church has been quiet for 2 seconds, or at most 10 seconds after its
+  first unsaved change, so losing the server loses at most the last few seconds. Stopping RoomLog
+  normally copies everything first, and so do admin commands that change something.
+* **If the database file is missing when RoomLog starts** (or, when hosting many, when a church is
+  first used), it restores the newest copy automatically. A new server with an empty disk and the
+  same `REPLICA_URL` picks up where the old one left off.
+* RoomLog keeps the newest 10 copies of each church, plus the newest of each day for 30 days.
+  Copies of deleted churches stay until you remove them (e.g. with a bucket lifecycle rule).
+* The bucket must exist already. Give RoomLog's key permission to list, read, write and delete in
+  it, and nothing else.
+
+| Environment variable | Default | Meaning |
+|----------------------|---------|---------|
+| `REPLICA_URL`        | *(off)* | `s3://<bucket>/<prefix>` or `file:///<absolute path>` |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | | S3 credentials |
+| `S3_REGION`          | `us-east-1` | |
+| `S3_ENDPOINT`        | AWS     | For S3-compatible services (uses path-style addresses) |
+| `REPLICA_JOBS`       | `4`     | Copies made at the same time |
+
 ### Health checks and limits
 
 * `GET /healthz` answers `ok` while the process is up; `GET /readyz` also checks the database.
@@ -253,6 +287,7 @@ DATABASE_PATH=demo.db cargo run -- seed-demo && DATABASE_PATH=demo.db ADMIN_PASS
 * `src/tenancy.rs`: which church a request is for; one database per church in multi-church mode
 * `src/platform.rs`: the main domain in multi-church mode (sign-up)
 * `src/cli.rs`: configuration from the environment, and the admin commands
+* `src/replica.rs`: continuous copies to S3 or a directory, and restoring them
 * `src/bookings.rs`: room booking API (staff + public)
 * `src/api.rs`: the rest of the JSON API (admin + public)
 * `docs/room-booking.md`: why bookings work the way they do

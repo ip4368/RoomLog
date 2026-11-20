@@ -329,9 +329,11 @@ pub fn open_with_backup(path: &str, backup_path: impl Fn(i64) -> String) -> rusq
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if usize::try_from(version).is_ok_and(|v| v == MIGRATIONS.len()) {
-        // Up to date (the usual case): only the per-connection setting is
-        // needed. Multi-church servers open databases often.
-        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        // Up to date (the usual case): skip the schema script, which matters
+        // when hosting many churches. WAL mode is persistent, but a copy made
+        // with VACUUM INTO (a restore or an import) doesn't have it, and
+        // replication relies on it (replica::Replicator::watch).
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
         return Ok(conn);
     }
     backup_before_upgrade(&conn, path, backup_path)?;

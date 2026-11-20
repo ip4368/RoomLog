@@ -9,6 +9,7 @@ mod engine;
 mod limits;
 mod platform;
 mod recurrence;
+mod replica;
 mod tenancy;
 #[cfg(test)]
 mod tests;
@@ -226,13 +227,25 @@ async fn serve(mode: cli::Mode) {
         std::process::exit(2);
     });
 
+    let replicator = cli::replicator_from_env().unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    });
     let (store, serving) = match mode {
         cli::Mode::Single { db_path } => {
-            let conn = db::open(&db_path).unwrap_or_else(|e| {
-                eprintln!("Failed to open database {db_path}: {e}");
+            let conn = cli::open_single(&db_path, replicator.as_ref()).unwrap_or_else(|e| {
+                eprintln!("{e}");
                 std::process::exit(1);
             });
             bootstrap_admin(&conn);
+            // A first copy, if there isn't one yet (e.g. replication just turned on).
+            if let Some(rep) = &replicator {
+                match rep.snapshots(cli::SINGLE) {
+                    Ok(s) if s.is_empty() => rep.mark(cli::SINGLE, std::path::Path::new(&db_path), 0),
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!("Can't list the copies in {}: {e}", rep.describe()),
+                }
+            }
             (tenancy::Store::Single(Arc::new(tenancy::ChurchDb::new("", conn))), format!("database: {db_path}"))
         }
         cli::Mode::Multi { data_dir, base_domain, max_open, signup } => {
@@ -240,7 +253,10 @@ async fn serve(mode: cli::Mode) {
                 tracing::warn!("ADMIN_PASSWORD is ignored when hosting many churches; each church gets its own admin");
             }
             let max_open = cli::fit_open_files(max_open);
-            let multi = cli::open_multi(&data_dir, &base_domain, max_open).with_signup(signup);
+            let multi = cli::open_multi(&data_dir, &base_domain, max_open, replicator.clone()).with_signup(signup);
+            if let Some(rep) = &replicator {
+                rep.mark("control", &data_dir.join("control.db"), 0);
+            }
             let serving = format!(
                 "churches at *.{base_domain}, data in {}, sign-up {}",
                 data_dir.display(),
@@ -250,6 +266,11 @@ async fn serve(mode: cli::Mode) {
         }
     };
 
+    if let Some(rep) = &replicator {
+        let jobs = std::env::var("REPLICA_JOBS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+        rep.start(jobs);
+        tracing::info!("Copying every change to {}", rep.describe());
+    }
     let state = api::AppState::with_store(store, cookie_secure).with_trust_proxy(trust_proxy);
     let listener = tokio::net::TcpListener::bind(&bind).await.unwrap_or_else(|e| {
         eprintln!("Failed to bind {bind}: {e}");
@@ -264,5 +285,11 @@ async fn serve(mode: cli::Mode) {
     match state.store.checkpoint() {
         Ok(()) => tracing::info!("Databases checkpointed; stopped"),
         Err(e) => tracing::warn!("Final checkpoint failed (the data is still safe): {e}"),
+    }
+    if let Some(rep) = &replicator {
+        match rep.flush() {
+            Ok(()) => tracing::info!("Latest changes copied to {}", rep.describe()),
+            Err(e) => tracing::error!("Copying the latest changes to {} failed: {e}", rep.describe()),
+        }
     }
 }

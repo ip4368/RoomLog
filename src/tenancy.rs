@@ -26,6 +26,7 @@ use serde::Serialize;
 
 use crate::api::{ApiError, AppState};
 use crate::db;
+use crate::replica::Replicator;
 
 /// One church's database. There is at most one per church per process: the
 /// mutex is what makes "check, then write" sequences (e.g. approving a booking
@@ -213,6 +214,7 @@ pub struct Multi {
     open: Mutex<OpenChurches>,
     max_open: usize,
     signup_open: bool,
+    replicator: Option<Arc<Replicator>>,
 }
 
 #[derive(Default)]
@@ -222,18 +224,33 @@ struct OpenChurches {
 }
 
 impl Multi {
-    /// Opens (creating if needed) the data directory.
-    pub fn open(data_dir: impl Into<PathBuf>, base_domain: &str, max_open: usize) -> Result<Multi, String> {
+    /// Opens (creating if needed) the data directory. With a `replicator`,
+    /// every change is copied, and missing files are restored from the copies.
+    pub fn open(
+        data_dir: impl Into<PathBuf>,
+        base_domain: &str,
+        max_open: usize,
+        replicator: Option<Arc<Replicator>>,
+    ) -> Result<Multi, String> {
         let data_dir = data_dir.into();
         for sub in ["churches", "backups", "trash"] {
             let d = data_dir.join(sub);
             std::fs::create_dir_all(&d).map_err(|e| format!("Can't create {}: {e}", d.display()))?;
         }
         let path = data_dir.join("control.db");
+        if let Some(rep) = &replicator
+            && !path.exists()
+            && let Some(snap) = rep.restore("control", None, None, &path)?
+        {
+            tracing::warn!("{} was missing; restored the copy from {} UTC", path.display(), snap.at);
+        }
         let control = (|| {
-            let c = Connection::open(&path)?;
+            let mut c = Connection::open(&path)?;
             c.busy_timeout(std::time::Duration::from_secs(5))?;
             c.execute_batch(CONTROL_SCHEMA)?;
+            if let Some(rep) = &replicator {
+                rep.watch(&mut c, "control", &path, 0)?;
+            }
             Ok::<_, rusqlite::Error>(c)
         })()
         .map_err(|e| format!("Can't open {}: {e}", path.display()))?;
@@ -248,6 +265,7 @@ impl Multi {
             open: Mutex::default(),
             max_open: max_open.max(1),
             signup_open: false,
+            replicator,
         })
     }
 
@@ -331,19 +349,48 @@ impl Multi {
         Ok(db)
     }
 
+    pub fn replicator(&self) -> Option<&Arc<Replicator>> {
+        self.replicator.as_ref()
+    }
+
     fn open_file(&self, id: i64) -> Result<Connection, String> {
         let path = self.church_path(id);
-        // Never create one by accident: a listed church without a file is a fault.
+        let name = replica_name(id);
         if !path.exists() {
-            return Err(format!("{} is missing", path.display()));
+            // Never create one by accident: a listed church without a file is
+            // a fault, unless there's a copy to restore.
+            let restored = match &self.replicator {
+                Some(rep) => rep.restore(&name, None, None, &path)?,
+                None => None,
+            };
+            match restored {
+                Some(snap) => tracing::warn!(church = id, "database was missing; restored the copy from {} UTC", snap.at),
+                None => return Err(format!("{} is missing", path.display())),
+            }
         }
         let backups = self.data_dir.join("backups");
-        let conn = db::open_with_backup(&path.to_string_lossy(), |v| {
+        let mut conn = db::open_with_backup(&path.to_string_lossy(), |v| {
             backups.join(format!("{id}.v{v}-backup-{}.db", db::backup_stamp())).to_string_lossy().into_owned()
         })
         .map_err(|e| e.to_string())?;
         prune_backups(&backups, id);
+        if let Some(rep) = &self.replicator {
+            rep.watch(&mut conn, &name, &path, 0).map_err(|e| e.to_string())?;
+        }
         Ok(conn)
+    }
+
+    /// Queues a copy of every church and the control database (e.g. when
+    /// replication is first turned on), then makes them.
+    pub fn replicate_all(&self) -> Result<usize, String> {
+        let rep = self.replicator.as_ref().ok_or("Set REPLICA_URL first")?;
+        let churches = self.list().map_err(|e| e.to_string())?;
+        rep.mark("control", &self.data_dir.join("control.db"), 0);
+        for c in &churches {
+            rep.mark(&replica_name(c.id), &self.church_path(c.id), 0);
+        }
+        rep.flush()?;
+        Ok(churches.len())
     }
 
     /// Closes the least recently used churches beyond `max_open`, but never
@@ -469,6 +516,10 @@ impl Multi {
             remove_db_files(&path);
             return Err(e);
         }
+        // Built without the watched connection, so copy it explicitly.
+        if let Some(rep) = &self.replicator {
+            rep.mark(&replica_name(id), &path, 0);
+        }
         Ok(ChurchRow { id, slug: slug.into(), name: name.into(), status: "active".into(), created_at })
     }
 
@@ -498,6 +549,11 @@ impl Multi {
         remove_db_files(&path);
         Ok(copy)
     }
+}
+
+/// A church's name in the replica storage.
+pub fn replica_name(id: i64) -> String {
+    format!("churches/{id}")
 }
 
 fn row_to_church(r: &rusqlite::Row) -> rusqlite::Result<ChurchRow> {
@@ -590,7 +646,7 @@ mod tests {
     #[test]
     fn create_suspend_delete_and_reuse_a_slug() {
         let dir = temp_dir("lifecycle");
-        let m = Multi::open(&dir, "roomlog.test", 10).unwrap();
+        let m = Multi::open(&dir, "roomlog.test", 10, None).unwrap();
         let a = m.create("grace", "Grace Church", |_| Ok(())).unwrap();
         assert!(m.create("grace", "Another", |_| Ok(())).unwrap_err().contains("already taken"));
         assert!(m.church_path(a.id).exists());
@@ -621,7 +677,7 @@ mod tests {
     #[test]
     fn idle_churches_are_closed_but_not_ones_in_use() {
         let dir = temp_dir("evict");
-        let m = Multi::open(&dir, "roomlog.test", 5).unwrap();
+        let m = Multi::open(&dir, "roomlog.test", 5, None).unwrap();
         let ids: Vec<i64> = (0..8).map(|i| m.create(&format!("church{i}"), "C", |_| Ok(())).unwrap().id).collect();
         let held = m.church(ids[0]).unwrap();
         for &id in &ids[1..] {
@@ -636,7 +692,7 @@ mod tests {
     #[test]
     fn import_a_self_hosted_database() {
         let dir = temp_dir("import");
-        let m = Multi::open(&dir, "roomlog.test", 10).unwrap();
+        let m = Multi::open(&dir, "roomlog.test", 10, None).unwrap();
         let src = dir.join("selfhosted.db");
         {
             let conn = db::open(&src.to_string_lossy()).unwrap();

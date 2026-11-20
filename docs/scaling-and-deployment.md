@@ -1,6 +1,7 @@
 # Scaling to 100k churches, keeping self-hosting simple: plan
 
-Status: **proposal** (2026-11-19). Phases 0 and 1 built (2026-11-20); the rest isn't started.
+Status: **proposal** (2026-11-19). Phases 0 and 1 built (2026-11-20). Phase 2 in progress:
+replication built; the cluster (control service, nodes, router, failover) is next.
 
 ## Goals
 
@@ -226,10 +227,14 @@ What we learned:
 
 ### Phase 2: cluster and high availability
 
-1. **Continuous replication** of every church file to object storage, Litestream-style WAL
-   shipping, giving an RPO of seconds. **Spike first:** check how off-the-shelf tools cope with
-   10k+ databases per node, compared with building WAL shipping into RoomLog (hook writes,
-   ship on idle). Choose based on what the spike finds.
+1. **Continuous replication** of every church file to object storage, giving an RPO of seconds.
+   **Built** (`src/replica.rs`, `REPLICA_URL`), in every mode, as **full snapshots** rather than
+   WAL shipping: church databases are a few hundred KB, so a consistent `VACUUM INTO` copy a moment
+   after each burst of writes (2 s quiet, at most 10 s) costs about the same number of requests as
+   shipping WAL frames, and every copy is a restore point. No external tool to run per database.
+   Writes are detected with SQLite's WAL hook (after commit); a missing file is restored from the
+   newest copy, which is also how a node will take over a church. Keys carry an epoch (0 until the
+   cluster exists) for fencing. Retention: the newest 10, plus one per day for 30 days.
 2. **Placement:** the control plane assigns each church to a node. Nodes are disposable. A
    node fetches a church's file from object storage on first open if it doesn't have it.
    Size nodes by **active churches per process** (~10,000, see the Phase 1 load test), not by
@@ -335,10 +340,11 @@ the failure can be lost.
 
 ## Open questions
 
-1. **Will churches ever share anything** (a diocese pooling equipment, cross-church
-   calendars)? If yes, that pushes toward one shared database and changes the key decision.
+1. ~~Will churches ever share anything?~~ **Decided (2026-11-20): no.** One database per church
+   stays.
 2. **Hosted availability target:** is a few minutes of downtime for the churches on a failed
-   node acceptable? That decides how much Phase 2 needs.
+   node acceptable? That decides how much Phase 2 needs. *Working assumption until decided:
+   at most a few seconds of writes lost, and recovery in under a minute.*
 3. **Custom domains** from day one, or subdomains only?
 4. **Hosted sign-up:** open, invite-only, or paid? This sets how much of Phase 3 comes first.
 5. **Do self-hosters need email notifications** at the same time as the hosted service?

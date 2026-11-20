@@ -1075,7 +1075,7 @@ fn multi_server(name: &str) -> (Router, std::sync::Arc<crate::tenancy::Store>, s
 fn multi_server_with_signup(name: &str, signup: bool) -> (Router, std::sync::Arc<crate::tenancy::Store>, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("roomlog-multi-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let m = crate::tenancy::Multi::open(&dir, "roomlog.test", 100).unwrap().with_signup(signup);
+    let m = crate::tenancy::Multi::open(&dir, "roomlog.test", 100, None).unwrap().with_signup(signup);
     for (slug, church) in [("grace", "Grace Church"), ("hope", "Hope Chapel")] {
         m.create(slug, church, |conn| {
             auth::create_user(conn, "admin", "Admin", "correct horse", &[Role::Admin]).map(|_| ()).map_err(|e| e.to_string())
