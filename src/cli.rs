@@ -168,6 +168,19 @@ the three commands above, and:
   church delete <address> --yes  Remove it (a copy goes to DATA_DIR/trash)
   migrate-all [--sample <n>] [--jobs <n>]
                                  Upgrade every church's database now, rather than on first use
+
+Running a cluster (servers: roomlog control | node | router; these commands
+need CONTROL_URL, CLUSTER_SECRET, and REPLICA_URL for create and import):
+
+  cluster nodes                  Servers, whether they're alive, and their churches
+  cluster list                   Churches and where they're served
+  cluster create <address> <name> [--demo] [--time-zone <zone>]
+  cluster import <address> <file> <name>
+  cluster suspend|resume <address>
+  cluster delete <address> --yes (its copies in REPLICA_URL are kept)
+  cluster move <address> [--to <node>]
+  cluster drain <node>           Move every church off a server (e.g. before maintenance)
+  cluster undrain <node>
 ";
 
 fn fail(msg: impl std::fmt::Display) -> ! {
@@ -222,6 +235,12 @@ pub fn run(mode: &Mode, mut args: Vec<String>) {
         "replicate-all" | "snapshots" | "restore" => {
             let rep = rep.clone().unwrap_or_else(|| fail(format!("`{cmd}` needs REPLICA_URL")));
             replica_command(mode, &cmd, &args[1..], church.as_deref(), at.as_deref(), &rep);
+        }
+        "cluster" => {
+            if church.is_some() {
+                usage_error("--church doesn't apply here");
+            }
+            cluster_admin(args.split_off(1), rep.clone());
         }
         "church" | "migrate-all" => {
             let Mode::Multi { data_dir, base_domain, max_open, .. } = mode else {
@@ -432,6 +451,116 @@ fn church_admin(m: &Multi, mut args: Vec<String>) {
             println!("Deleted {slug}; a copy is in {}", copy.display());
         }
         _ => usage_error("Usage: roomlog church list|create|import|suspend|resume|delete ..."),
+    }
+}
+
+fn cluster_admin(mut args: Vec<String>, rep: Option<Arc<Replicator>>) {
+    use crate::cluster::{ControlClient, node::create_church};
+    let demo = take_flag(&mut args, "--demo");
+    let yes = take_flag(&mut args, "--yes");
+    let time_zone = take_opt(&mut args, "--time-zone");
+    let to = take_opt(&mut args, "--to");
+    let client = ControlClient::from_env().unwrap_or_else(|e| fail(e));
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let arg = |i: usize| args.get(i).map(String::as_str).unwrap_or_else(|| usage_error(&format!("roomlog cluster {sub}: missing argument")));
+    let find = |slug: &str| client.find(slug).unwrap_or_else(|e| fail(e)).unwrap_or_else(|| fail(format!("No church called {slug}")));
+    let need_rep = || rep.clone().unwrap_or_else(|| fail("Set REPLICA_URL: new churches start as a copy there"));
+    let tmp = std::env::temp_dir().join("roomlog-cluster");
+    match sub {
+        "nodes" => {
+            let map = client.map(0).unwrap_or_else(|e| fail(e));
+            for n in &map.nodes {
+                let state = match (n.alive, n.draining) {
+                    (false, _) => "DOWN",
+                    (true, true) => "draining",
+                    (true, false) => "up",
+                };
+                println!("{:<20} {:<9} {:>6} churches  {}", n.id, state, n.churches, n.addr);
+            }
+        }
+        "list" => {
+            let mut map = client.map(0).unwrap_or_else(|e| fail(e));
+            map.churches.sort_by(|a, b| a.slug.cmp(&b.slug));
+            for c in &map.churches {
+                let flags = [(c.status != "active").then_some(c.status.as_str()), c.suspended.then_some("suspended"), c.moving.then_some("moving")];
+                let flags: Vec<&str> = flags.into_iter().flatten().collect();
+                println!("{:<24} {:<16} epoch {:<4} {}  {}", c.slug.as_deref().unwrap_or("?"), c.node.as_deref().unwrap_or("-"), c.epoch, flags.join(","), c.name);
+            }
+            eprintln!("{} churches", map.churches.len());
+        }
+        "create" => {
+            let (slug, name) = (arg(1), args[2..].join(" "));
+            if name.trim().is_empty() {
+                usage_error("Usage: roomlog cluster create <address> <name>");
+            }
+            crate::tenancy::check_slug(slug).unwrap_or_else(|e| fail(e));
+            if let Some(tz) = &time_zone {
+                db::parse_time_zone(tz).unwrap_or_else(|e| fail(e));
+            }
+            let rep = need_rep();
+            let password = read_password("Password for the new church's `admin` account: ");
+            let c = create_church(&client, &rep, &tmp, slug, &name, |path| {
+                let conn = db::open(path).map_err(|e| e.to_string())?;
+                db::set_setting(&conn, "church_name", name.trim()).map_err(|e| e.to_string())?;
+                if let Some(tz) = &time_zone {
+                    db::set_setting(&conn, "time_zone", tz.trim()).map_err(|e| e.to_string())?;
+                }
+                auth::create_user(&conn, "admin", "Administrator", &password, &[Role::Admin]).map_err(|e| e.to_string())?;
+                if demo {
+                    demo::seed(&conn).map_err(|e| e.to_string())?;
+                }
+                conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").map_err(|e| e.to_string())
+            })
+            .unwrap_or_else(|e| fail(e));
+            println!("Created {} on {}", c.slug.unwrap_or_default(), c.node.unwrap_or_default());
+        }
+        "import" => {
+            let (slug, file, name) = (arg(1), arg(2), args.get(3..).map(|a| a.join(" ")).unwrap_or_default());
+            if name.trim().is_empty() {
+                usage_error("Usage: roomlog cluster import <address> <file> <name>");
+            }
+            if !Path::new(file).exists() {
+                fail(format!("{file} doesn't exist"));
+            }
+            let rep = need_rep();
+            let c = create_church(&client, &rep, &tmp, slug, &name, |path| {
+                let src = rusqlite::Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
+                src.execute("VACUUM INTO ?1", [path]).map_err(|e| format!("Copying {file}: {e}"))?;
+                let conn = db::open(path).map_err(|e| e.to_string())?;
+                conn.execute("DELETE FROM sessions", []).map_err(|e| e.to_string())?;
+                conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES ('church_name', ?1)", [name.trim()]).map_err(|e| e.to_string())?;
+                conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").map_err(|e| e.to_string())
+            })
+            .unwrap_or_else(|e| fail(e));
+            println!("Imported {file} as {} on {}", c.slug.unwrap_or_default(), c.node.unwrap_or_default());
+        }
+        "suspend" | "resume" => {
+            let c = find(arg(1));
+            client.set_suspended(c.id, sub == "suspend").unwrap_or_else(|e| fail(e));
+            println!("{} {}", if sub == "suspend" { "Suspended" } else { "Resumed" }, arg(1));
+        }
+        "delete" => {
+            let c = find(arg(1));
+            if !yes {
+                fail(format!("This removes {} from the cluster. Add --yes if you're sure (its copies in the replica storage are kept).", arg(1)));
+            }
+            client.delete(c.id).unwrap_or_else(|e| fail(e));
+            println!("Deleted {}", arg(1));
+        }
+        "move" => {
+            let c = find(arg(1));
+            let m = client.start_move(c.id, to.as_deref()).unwrap_or_else(|e| fail(e));
+            println!("Moving {} off {}; it takes a few seconds", arg(1), m.node.unwrap_or_default());
+        }
+        "drain" => {
+            let n = client.drain(arg(1)).unwrap_or_else(|e| fail(e));
+            println!("Moving {n} churches off {}", arg(1));
+        }
+        "undrain" => {
+            client.undrain(arg(1)).unwrap_or_else(|e| fail(e));
+            println!("{} takes new churches again", arg(1));
+        }
+        _ => usage_error("Usage: roomlog cluster nodes|list|create|import|suspend|resume|delete|move|drain|undrain ..."),
     }
 }
 

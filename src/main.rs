@@ -3,6 +3,7 @@ mod auth;
 mod bookings;
 mod cli;
 mod clash;
+mod cluster;
 mod db;
 mod demo;
 mod engine;
@@ -74,7 +75,7 @@ const MAX_BODY: usize = 256 * 1024;
 /// SQLite calls block, and so does waiting for the database lock. Running the
 /// whole API request on tokio's blocking pool keeps that off the async worker
 /// threads, so a slow query can't stall other requests or static files.
-async fn on_blocking_pool(req: Request, next: Next) -> Response {
+pub(crate) async fn on_blocking_pool(req: Request, next: Next) -> Response {
     let handle = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || handle.block_on(next.run(req))).await.unwrap_or_else(|e| {
         tracing::error!("request handler failed: {e}");
@@ -123,7 +124,7 @@ fn init_logging() {
 }
 
 /// Resolves on Ctrl-C or SIGTERM (what `docker stop` and systemd send).
-async fn shutdown_signal() {
+pub(crate) async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -208,6 +209,12 @@ async fn main() {
     if args.first().map(String::as_str) == Some("healthcheck") {
         healthcheck();
     }
+    match args.first().map(String::as_str) {
+        Some("control") => return run_control().await,
+        Some("node") => return run_node().await,
+        Some("router") => return run_router().await,
+        _ => {}
+    }
     let mode = cli::mode_from_env().unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(2);
@@ -272,7 +279,88 @@ async fn serve(mode: cli::Mode) {
         tracing::info!("Copying every change to {}", rep.describe());
     }
     let state = api::AppState::with_store(store, cookie_secure).with_trust_proxy(trust_proxy);
-    let listener = tokio::net::TcpListener::bind(&bind).await.unwrap_or_else(|e| {
+    run_app(state, &bind, &serving, replicator).await;
+}
+
+fn env_or_exit(key: &str, hint: &str) -> String {
+    std::env::var(key).ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| {
+        eprintln!("Set {key} ({hint})");
+        std::process::exit(2);
+    })
+}
+
+fn or_exit<T>(r: Result<T, String>) -> T {
+    r.unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    })
+}
+
+/// `roomlog control`: the control service for a cluster.
+async fn run_control() {
+    let secret = or_exit(cluster::secret_from_env());
+    let bind = std::env::var("BIND").unwrap_or_else(|_| "0.0.0.0:7070".into());
+    let data_dir = std::path::PathBuf::from(std::env::var("DATA_DIR").unwrap_or_else(|_| ".".into()));
+    let replicator = or_exit(cli::replicator_from_env());
+    if replicator.is_none() {
+        tracing::warn!("REPLICA_URL isn't set: if this server's disk is lost, so is the list of churches");
+    }
+    or_exit(std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string()));
+    let control = Arc::new(or_exit(cluster::control::Control::open(&data_dir.join("cluster.db"), replicator.as_ref())));
+    if let Some(rep) = &replicator {
+        rep.start(1);
+        rep.mark("cluster", &data_dir.join("cluster.db"), 0);
+    }
+    cluster::serve_control(&bind, control, secret).await;
+    if let Some(rep) = &replicator
+        && let Err(e) = rep.flush()
+    {
+        tracing::error!("Copying the latest changes failed: {e}");
+    }
+}
+
+/// `roomlog node`: serves the churches the control service assigns to it.
+async fn run_node() {
+    let client = or_exit(cluster::ControlClient::from_env());
+    let replicator = or_exit(cli::replicator_from_env()).unwrap_or_else(|| {
+        eprintln!("A cluster node needs REPLICA_URL: it's how churches move between servers");
+        std::process::exit(2);
+    });
+    let id = std::env::var("NODE_ID")
+        .ok()
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|h| h.trim().to_string()))
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| env_or_exit("NODE_ID", "a name for this server, unique in the cluster"));
+    let cfg = cluster::node::NodeConfig {
+        id,
+        addr: env_or_exit("NODE_ADDR", "how routers reach this server, e.g. http://10.0.0.5:8080"),
+        base_domain: env_or_exit("BASE_DOMAIN", "e.g. rooms.example.org"),
+        data_dir: env_or_exit("DATA_DIR", "this server's working copies of its churches").into(),
+        max_open: cli::fit_open_files(
+            std::env::var("MAX_OPEN_CHURCHES").ok().and_then(|v| v.parse().ok()).unwrap_or(tenancy::DEFAULT_MAX_OPEN),
+        ),
+        signup_open: matches!(std::env::var("SIGNUP").as_deref(), Ok("open")),
+    };
+    let serving = format!("cluster node {} for *.{}", cfg.id, cfg.base_domain);
+    let node = or_exit(cluster::node::Node::start(cfg, client, replicator.clone()));
+    replicator.start(std::env::var("REPLICA_JOBS").ok().and_then(|v| v.parse().ok()).unwrap_or(4));
+    let cookie_secure = matches!(std::env::var("COOKIE_SECURE").as_deref(), Ok("1" | "true" | "yes"));
+    let trust_proxy = or_exit(limits::TrustProxy::from_env(std::env::var("TRUST_PROXY").ok().as_deref()));
+    let bind = std::env::var("BIND").unwrap_or_else(|_| "0.0.0.0:8080".into());
+    let state = api::AppState::with_store(tenancy::Store::Cluster(node), cookie_secure).with_trust_proxy(trust_proxy);
+    run_app(state, &bind, &serving, Some(replicator)).await;
+}
+
+/// `roomlog router`: sends each request to the node serving its church.
+async fn run_router() {
+    let client = or_exit(cluster::ControlClient::from_env());
+    let base_domain = env_or_exit("BASE_DOMAIN", "e.g. rooms.example.org");
+    let bind = std::env::var("BIND").unwrap_or_else(|_| "0.0.0.0:8080".into());
+    cluster::router::serve(&bind, &base_domain, client).await;
+}
+
+async fn run_app(state: api::AppState, bind: &str, serving: &str, replicator: Option<Arc<replica::Replicator>>) {
+    let listener = tokio::net::TcpListener::bind(bind).await.unwrap_or_else(|e| {
         eprintln!("Failed to bind {bind}: {e}");
         std::process::exit(1);
     });

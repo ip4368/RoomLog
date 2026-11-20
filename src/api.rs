@@ -68,6 +68,11 @@ impl ApiError {
     pub fn not_found_msg(msg: impl Into<String>) -> Self {
         ApiError(StatusCode::NOT_FOUND, msg.into(), None)
     }
+    /// This node doesn't serve that church (any more): the router should
+    /// refresh its map and try again.
+    pub fn misdirected() -> Self {
+        ApiError(StatusCode::MISDIRECTED_REQUEST, "This church is served by another server".into(), None)
+    }
     pub fn too_many(msg: impl Into<String>) -> Self {
         ApiError(StatusCode::TOO_MANY_REQUESTS, msg.into(), None)
     }

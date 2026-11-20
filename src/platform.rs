@@ -23,8 +23,8 @@ impl FromRequestParts<AppState> for OnPlatform {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
-        let m = state.store.multi().ok_or_else(ApiError::not_found)?;
-        match m.site(request_host(parts)) {
+        state.store.platform().ok_or_else(ApiError::not_found)?;
+        match state.store.site(request_host(parts)) {
             Site::Platform => Ok(OnPlatform),
             _ => Err(ApiError::not_found()),
         }
@@ -32,8 +32,8 @@ impl FromRequestParts<AppState> for OnPlatform {
 }
 
 async fn info(_: OnPlatform, State(st): State<AppState>) -> ApiResult<Value> {
-    let m = st.store.multi().ok_or_else(ApiError::not_found)?;
-    Ok(Json(json!({ "base_domain": m.base_domain(), "signup_open": m.signup_open() })))
+    let (base_domain, signup_open) = st.store.platform().ok_or_else(ApiError::not_found)?;
+    Ok(Json(json!({ "base_domain": base_domain, "signup_open": signup_open })))
 }
 
 #[derive(Deserialize)]
@@ -58,8 +58,8 @@ async fn signup(
     headers: axum::http::HeaderMap,
     Json(b): Json<SignupIn>,
 ) -> ApiResult<Value> {
-    let m = st.store.multi().ok_or_else(ApiError::not_found)?;
-    if !m.signup_open() {
+    let (base_domain, signup_open) = st.store.platform().ok_or_else(ApiError::not_found)?;
+    if !signup_open {
         return Err(ApiError::forbidden("New churches are set up by the administrator of this server"));
     }
     // Check everything a person can fix before creating anything.
@@ -70,8 +70,8 @@ async fn signup(
     let email = clean(&b.email, "Email")?;
     db::parse_time_zone(&b.time_zone).map_err(ApiError::bad)?;
     auth::check_new_account(&b.username, &b.password)?;
-    if m.find(&address)?.is_some() {
-        return Err(ApiError::conflict(format!("{address}.{} is already taken", m.base_domain()), None));
+    if st.store.address_taken(&address)? {
+        return Err(ApiError::conflict(format!("{address}.{base_domain} is already taken"), None));
     }
     let created_key = format!("signup:{}", client.0);
     if let Err(wait) = st.limiter.peek(&created_key, limits::SIGNUP) {
@@ -80,7 +80,7 @@ async fn signup(
     }
 
     let password_hash = auth::hash_password(&b.password);
-    let created = m.create(&address, &church_name, |conn| {
+    let created = st.store.create_church(&address, &church_name, |conn| {
         auth::insert_user(conn, &b.username, &your_name, &email, &password_hash, &[Role::Admin]).map_err(|e| e.to_string())?;
         db::set_setting(conn, "time_zone", b.time_zone.trim()).map_err(|e| e.to_string())?;
         if b.demo {
@@ -88,8 +88,8 @@ async fn signup(
         }
         Ok(())
     });
-    let row = match created {
-        Ok(row) => row,
+    let (id, slug) = match created {
+        Ok(created) => created,
         // Someone took it in the meantime.
         Err(e) if e.contains("already taken") => return Err(ApiError::conflict(e, None)),
         Err(e) => {
@@ -98,11 +98,11 @@ async fn signup(
         }
     };
     st.limiter.hit(&created_key, limits::SIGNUP);
-    tracing::info!(address = row.slug, church = row.id, "new church signed up");
+    tracing::info!(address = slug, church = id, "new church signed up");
     // The church's host as the visitor sees it: same port as this page.
     let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
     let port = host.rsplit_once(':').map(|(_, p)| format!(":{p}")).unwrap_or_default();
-    Ok(Json(json!({ "address": row.slug, "host": format!("{}.{}{port}", row.slug, m.base_domain()) })))
+    Ok(Json(json!({ "address": slug, "host": format!("{slug}.{base_domain}{port}") })))
 }
 
 #[derive(Deserialize)]
@@ -114,10 +114,10 @@ struct TlsQuery {
 /// worth getting a certificate for? Stops anyone making us request
 /// certificates for made-up subdomains.
 async fn tls_check(State(st): State<AppState>, Query(q): Query<TlsQuery>) -> Result<&'static str, ApiError> {
-    let m = st.store.multi().ok_or_else(ApiError::not_found)?;
-    match m.site(&q.domain) {
+    st.store.platform().ok_or_else(ApiError::not_found)?;
+    match st.store.site(&q.domain) {
         Site::Platform => Ok("ok"),
-        Site::Church(slug) if m.find(&slug)?.is_some_and(|c| c.status != "creating") => Ok("ok"),
+        Site::Church(slug) if st.store.serves_address(&slug)? => Ok("ok"),
         _ => Err(ApiError::not_found()),
     }
 }

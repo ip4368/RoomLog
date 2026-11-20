@@ -93,6 +93,59 @@ With Docker: `deploy/multi/` has a Compose file and a Caddyfile that gets each c
 certificate on its first visit. That suits tens of churches; for more, use a wildcard
 certificate (see the comments in that Caddyfile).
 
+### Running a cluster
+
+For more churches than one server should hold (roughly 10,000 in use at once per server process),
+or to keep going when a server fails, run RoomLog as a cluster. It's the same binary in three roles:
+
+| Role | Run | Does |
+|---|---|---|
+| Control service | `roomlog control` (one) | Keeps the list of churches and which node serves each. No church data |
+| Node | `roomlog node` (two or more) | Serves the churches it's given |
+| Router | `roomlog router` (one or more, behind your HTTPS proxy or load balancer) | Sends each request to the right node |
+
+Every church is served by exactly one node. Nodes copy every change to `REPLICA_URL`, which is
+also how churches move: the next node starts from the newest copy.
+
+* **A node fails:** after 15 seconds without hearing from it, its churches go to the other nodes,
+  which carry on from the newest copies. Up to the last few seconds of changes can be lost (see
+  "Continuous copies").
+* **Moving a church** (`cluster move`, or `cluster drain <node>` before maintenance): it pauses for
+  a second or two; requests made meanwhile wait, then succeed. Nothing is lost.
+* **The control service is down:** nothing moves, and churches keep working for reading. After 10
+  seconds nodes refuse changes until it's back, because a node can't tell a control service that's
+  down from being cut off itself (in which case its churches may already be elsewhere). Its list
+  is copied to `REPLICA_URL` too, so it can be restarted anywhere.
+* Keep nodes and the control service on a private network: only routers should be reachable from
+  outside.
+
+```sh
+# Everywhere:
+export CLUSTER_SECRET=<the same random string, 24+ characters> CONTROL_URL=http://10.0.0.2:7070
+export REPLICA_URL=s3://my-bucket/roomlog AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...
+export BASE_DOMAIN=rooms.example.org
+
+DATA_DIR=/var/lib/roomlog roomlog control                                       # on 10.0.0.2
+NODE_ID=node1 NODE_ADDR=http://10.0.0.5:8080 DATA_DIR=/var/lib/roomlog roomlog node  # on each node
+roomlog router                                                                  # behind Caddy
+
+roomlog cluster create grace "Grace Church"
+roomlog cluster nodes; roomlog cluster list
+```
+
+`tools/cluster-demo.sh` runs a whole cluster on one machine and checks all of the above, including
+killing a node, freezing one, and stopping the control service.
+
+| Environment variable | Used by | Meaning |
+|---|---|---|
+| `CLUSTER_SECRET` | all | Shared secret for talking to the control service |
+| `CONTROL_URL` | nodes, routers, `cluster` commands | e.g. `http://10.0.0.2:7070` |
+| `NODE_ID` | nodes | Unique name (defaults to the host name) |
+| `NODE_ADDR` | nodes | How routers reach this node, e.g. `http://10.0.0.5:8080` |
+| `DATA_DIR` | control, nodes | The control service's list; a node's working copies |
+| `REPLICA_URL` | nodes (required), control | See "Continuous copies" |
+| `BASE_DOMAIN`, `SIGNUP`, `MAX_OPEN_CHURCHES` | nodes, routers | As when hosting many churches on one server |
+
 ### Backups
 
 The database file is the whole system. `roomlog backup <new-file>` writes a consistent copy,
@@ -288,6 +341,7 @@ DATABASE_PATH=demo.db cargo run -- seed-demo && DATABASE_PATH=demo.db ADMIN_PASS
 * `src/platform.rs`: the main domain in multi-church mode (sign-up)
 * `src/cli.rs`: configuration from the environment, and the admin commands
 * `src/replica.rs`: continuous copies to S3 or a directory, and restoring them
+* `src/cluster/`: the control service, nodes and routers
 * `src/bookings.rs`: room booking API (staff + public)
 * `src/api.rs`: the rest of the JSON API (admin + public)
 * `docs/room-booking.md`: why bookings work the way they do

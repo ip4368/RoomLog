@@ -55,6 +55,8 @@ pub enum Store {
     Single(Arc<ChurchDb>),
     /// Many churches, one file each.
     Multi(Multi),
+    /// One node of a cluster: the churches the control service gives it.
+    Cluster(Arc<crate::cluster::node::Node>),
 }
 
 impl Store {
@@ -66,13 +68,66 @@ impl Store {
                 Site::Church(slug) => m.church_for_request(&slug),
                 Site::Platform | Site::Unknown => Err(no_church()),
             },
+            Store::Cluster(n) => match n.site(request_host(parts)) {
+                Site::Church(slug) => n.church_for_request(&slug, &parts.method),
+                Site::Platform | Site::Unknown => Err(no_church()),
+            },
         }
     }
 
     pub fn multi(&self) -> Option<&Multi> {
         match self {
             Store::Multi(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// The main domain and whether sign-up is open, when hosting many churches.
+    pub fn platform(&self) -> Option<(&str, bool)> {
+        match self {
             Store::Single(_) => None,
+            Store::Multi(m) => Some((m.base_domain(), m.signup_open())),
+            Store::Cluster(n) => Some((n.base_domain(), n.signup_open())),
+        }
+    }
+
+    pub fn site(&self, host: &str) -> Site {
+        match self {
+            Store::Single(_) => Site::Unknown,
+            Store::Multi(m) => m.site(host),
+            Store::Cluster(n) => n.site(host),
+        }
+    }
+
+    /// Is the address taken (by a church, even one being set up)?
+    pub fn address_taken(&self, slug: &str) -> Result<bool, ApiError> {
+        match self {
+            Store::Single(_) => Ok(false),
+            Store::Multi(m) => Ok(m.find(slug)?.is_some()),
+            Store::Cluster(n) => Ok(n.exists(slug)),
+        }
+    }
+
+    /// Is there a church (ready, or suspended) at this address?
+    pub fn serves_address(&self, slug: &str) -> Result<bool, ApiError> {
+        match self {
+            Store::Single(_) => Ok(false),
+            Store::Multi(m) => Ok(m.find(slug)?.is_some_and(|c| c.status != "creating")),
+            Store::Cluster(n) => Ok(n.exists(slug)),
+        }
+    }
+
+    /// Creates a church whose database `setup` fills in. Returns its address.
+    pub fn create_church(
+        &self,
+        slug: &str,
+        name: &str,
+        setup: impl FnOnce(&Connection) -> Result<(), String>,
+    ) -> Result<(i64, String), String> {
+        match self {
+            Store::Single(_) => Err("Not hosting many churches".into()),
+            Store::Multi(m) => m.create(slug, name, setup).map(|r| (r.id, r.slug)),
+            Store::Cluster(n) => n.create(slug, name, setup).map(|c| (c.id, c.slug.unwrap_or_default())),
         }
     }
 
@@ -81,6 +136,13 @@ impl Store {
         match self {
             Store::Single(db) => db.conn().query_row("SELECT 1", [], |_| Ok(())),
             Store::Multi(m) => m.control().query_row("SELECT 1", [], |_| Ok(())),
+            Store::Cluster(n) => {
+                if n.lease_valid() {
+                    Ok(())
+                } else {
+                    Err(rusqlite::Error::InvalidQuery)
+                }
+            }
         }
     }
 
@@ -90,11 +152,10 @@ impl Store {
         match self {
             Store::Single(db) => db.conn().execute_batch(SQL),
             Store::Multi(m) => {
-                for db in m.open_churches() {
-                    db.conn().execute_batch(SQL)?;
-                }
+                m.open.checkpoint()?;
                 m.control().execute_batch(SQL)
             }
+            Store::Cluster(n) => n.checkpoint(),
         }
     }
 }
@@ -199,7 +260,7 @@ struct Entry {
 
 impl Entry {
     /// Nobody is opening or using it, so closing it can't lead to a second
-    /// connection to the same church. Call with the `open` lock held: that's
+    /// connection to the same church. Call with the cache's lock held: that's
     /// the only place `cell` is cloned.
     fn is_idle(&self) -> bool {
         Arc::strong_count(&self.cell) == 1
@@ -207,20 +268,111 @@ impl Entry {
     }
 }
 
+/// Open church databases, at most one per key, closing the least recently
+/// used idle ones beyond `max_open`.
+pub struct OpenCache<K> {
+    open: Mutex<OpenChurches<K>>,
+    max_open: usize,
+}
+
+struct OpenChurches<K> {
+    by_key: HashMap<K, Entry>,
+    clock: u64,
+}
+
+impl<K: std::hash::Hash + Eq + Copy> OpenCache<K> {
+    pub fn new(max_open: usize) -> Self {
+        OpenCache { open: Mutex::new(OpenChurches { by_key: HashMap::new(), clock: 0 }), max_open: max_open.max(1) }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, OpenChurches<K>> {
+        self.open.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The database for `key`, opened with `open` if it isn't already.
+    pub fn get(&self, key: K, label: &str, open: impl FnOnce() -> Result<Connection, String>) -> Result<Arc<ChurchDb>, String> {
+        let cell = {
+            let mut open = self.lock();
+            open.clock += 1;
+            let clock = open.clock;
+            let e = open.by_key.entry(key).or_insert_with(|| Entry { cell: Arc::default(), last_used: 0 });
+            e.last_used = clock;
+            e.cell.clone()
+        };
+        let mut slot = cell.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(db) = &*slot {
+            return Ok(db.clone());
+        }
+        let db = Arc::new(ChurchDb::new(label, open()?));
+        *slot = Some(db.clone());
+        drop(slot);
+        drop(cell);
+        self.evict_idle();
+        Ok(db)
+    }
+
+    /// Closes the least recently used churches beyond `max_open`, but never
+    /// one that is in use or being opened (that could mean two connections to
+    /// one church).
+    fn evict_idle(&self) {
+        let mut open = self.lock();
+        if open.by_key.len() <= self.max_open {
+            return;
+        }
+        // Evict down to 90%, so this runs once per many opens.
+        let target = self.max_open * 9 / 10;
+        let mut idle: Vec<(u64, K)> =
+            open.by_key.iter().filter(|(_, e)| e.is_idle()).map(|(&k, e)| (e.last_used, k)).collect();
+        idle.sort_unstable_by_key(|(t, _)| *t);
+        let excess = open.by_key.len().saturating_sub(target);
+        let closing: Vec<Entry> = idle.into_iter().take(excess).filter_map(|(_, k)| open.by_key.remove(&k)).collect();
+        // Closing a database checkpoints it to disk: do that after letting go
+        // of the lock, so other requests aren't kept waiting.
+        drop(open);
+        drop(closing);
+    }
+
+    /// Closes a church's database now, unless something is using it. Returns
+    /// whether it's closed (or wasn't open).
+    pub fn forget(&self, key: K) -> bool {
+        let mut open = self.lock();
+        let idle = open.by_key.get(&key).is_none_or(Entry::is_idle);
+        let closing = if idle { open.by_key.remove(&key) } else { None };
+        drop(open);
+        drop(closing);
+        idle
+    }
+
+    /// Keys currently open.
+    pub fn keys(&self) -> Vec<K> {
+        self.lock().by_key.keys().copied().collect()
+    }
+
+    fn open_churches(&self) -> Vec<Arc<ChurchDb>> {
+        self.lock().by_key.values().filter_map(|e| e.cell.try_lock().ok().and_then(|s| s.clone())).collect()
+    }
+
+    /// Before exiting: fold write-ahead logs back into the database files.
+    pub fn checkpoint(&self) -> rusqlite::Result<()> {
+        for db in self.open_churches() {
+            db.conn().execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.lock().by_key.len()
+    }
+}
+
 pub struct Multi {
     data_dir: PathBuf,
     base_domain: String,
     control: Mutex<Connection>,
-    open: Mutex<OpenChurches>,
-    max_open: usize,
+    open: OpenCache<i64>,
     signup_open: bool,
     replicator: Option<Arc<Replicator>>,
-}
-
-#[derive(Default)]
-struct OpenChurches {
-    by_id: HashMap<i64, Entry>,
-    clock: u64,
 }
 
 impl Multi {
@@ -262,8 +414,7 @@ impl Multi {
             data_dir,
             base_domain,
             control: Mutex::new(control),
-            open: Mutex::default(),
-            max_open: max_open.max(1),
+            open: OpenCache::new(max_open),
             signup_open: false,
             replicator,
         })
@@ -329,24 +480,7 @@ impl Multi {
 
     /// A church's database, opening (and upgrading) it if needed.
     pub fn church(&self, id: i64) -> Result<Arc<ChurchDb>, String> {
-        let cell = {
-            let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
-            open.clock += 1;
-            let clock = open.clock;
-            let e = open.by_id.entry(id).or_insert_with(|| Entry { cell: Arc::default(), last_used: 0 });
-            e.last_used = clock;
-            e.cell.clone()
-        };
-        let mut slot = cell.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(db) = &*slot {
-            return Ok(db.clone());
-        }
-        let db = Arc::new(ChurchDb::new(id.to_string(), self.open_file(id)?));
-        *slot = Some(db.clone());
-        drop(slot);
-        drop(cell);
-        self.evict_idle();
-        Ok(db)
+        self.open.get(id, &id.to_string(), || self.open_file(id))
     }
 
     pub fn replicator(&self) -> Option<&Arc<Replicator>> {
@@ -393,43 +527,14 @@ impl Multi {
         Ok(churches.len())
     }
 
-    /// Closes the least recently used churches beyond `max_open`, but never
-    /// one that is in use or being opened (that could mean two connections to
-    /// one church).
-    fn evict_idle(&self) {
-        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
-        if open.by_id.len() <= self.max_open {
-            return;
-        }
-        // Evict down to 90%, so this runs once per many opens.
-        let target = self.max_open * 9 / 10;
-        let mut idle: Vec<(u64, i64)> =
-            open.by_id.iter().filter(|(_, e)| e.is_idle()).map(|(&id, e)| (e.last_used, id)).collect();
-        idle.sort_unstable();
-        let excess = open.by_id.len().saturating_sub(target);
-        let closing: Vec<Entry> = idle.into_iter().take(excess).filter_map(|(_, id)| open.by_id.remove(&id)).collect();
-        // Closing a database checkpoints it to disk: do that after letting go
-        // of the lock, so other requests aren't kept waiting.
-        drop(open);
-        drop(closing);
-    }
-
     /// Closes a church's database now, unless something is using it.
     pub fn forget(&self, id: i64) {
-        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
-        let closing = open.by_id.get(&id).is_some_and(Entry::is_idle).then(|| open.by_id.remove(&id));
-        drop(open);
-        drop(closing);
-    }
-
-    fn open_churches(&self) -> Vec<Arc<ChurchDb>> {
-        let open = self.open.lock().unwrap_or_else(|e| e.into_inner());
-        open.by_id.values().filter_map(|e| e.cell.try_lock().ok().and_then(|s| s.clone())).collect()
+        self.open.forget(id);
     }
 
     #[cfg(test)]
     fn open_count(&self) -> usize {
-        self.open.lock().unwrap().by_id.len()
+        self.open.len()
     }
 
     /// Adds a church: its control row and a fresh database, which `setup` fills
@@ -545,7 +650,7 @@ impl Multi {
             conn.execute("VACUUM INTO ?1", [copy.to_string_lossy()]).map_err(|e| format!("Couldn't copy it to the trash: {e}"))?;
         }
         self.control().execute("DELETE FROM churches WHERE id = ?1", [row.id]).map_err(|e| e.to_string())?;
-        self.open.lock().unwrap_or_else(|e| e.into_inner()).by_id.remove(&row.id);
+        self.open.forget(row.id);
         remove_db_files(&path);
         Ok(copy)
     }

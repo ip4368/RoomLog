@@ -1,7 +1,6 @@
 # Scaling to 100k churches, keeping self-hosting simple: plan
 
-Status: **proposal** (2026-11-19). Phases 0 and 1 built (2026-11-20). Phase 2 in progress:
-replication built; the cluster (control service, nodes, router, failover) is next.
+Status: **proposal** (2026-11-19). Phases 0, 1 and 2 built (2026-11-20); Phase 3 isn't started.
 
 ## Goals
 
@@ -225,7 +224,29 @@ What we learned:
 9. **Load test** with 100k synthetic churches (generated with `seed-demo`) and a realistic
    traffic mix. **If one node holds up, stop here** until availability needs Phase 2.
 
-### Phase 2: cluster and high availability
+### Phase 2: cluster and high availability — built
+
+How it was built (`src/cluster/`, `tools/cluster-demo.sh`), where that differs from below:
+
+* **The control service is RoomLog** (`roomlog control`, SQLite, copied to `REPLICA_URL` like
+  everything else) rather than managed Postgres. It's off the request path, small, and restarts
+  anywhere from its copy. On restart it gives every node a fresh grace period, so being down for
+  a while never triggers a mass failover.
+* **Timings:** heartbeat 2 s, node lease 10 s, failover after 15 s of silence. Measured failover
+  (SIGKILL to served again): 14–15 s.
+* **The lease needs an up-to-date map.** A heartbeat reply carries the map version, and a node
+  renews its lease only after catching up to it. Otherwise a node resuming from a pause (or a
+  healed split) could serve, for up to a second, churches that had moved away.
+* **Control service down:** nodes keep serving reads and refuse changes once their leases expire.
+  A node can't tell "control is down" from "I'm cut off", so this is the price of never having two
+  writers. A standby control service (or one restarted from its copy) keeps this short.
+* **Moves:** the church is marked `moving`; its node stops serving it, waits for requests in
+  progress, stores a final copy, and reports `released`; the next node starts from that copy at
+  the next epoch. Routers hold its requests meanwhile (up to 8 s).
+* Rate limits stay per node. A church lives on one node, so its per-account limits still hold;
+  per-address limits are per node.
+* Not built: routers terminate no TLS (put Caddy or a load balancer in front); no automatic
+  rebalancing when nodes are added (use `cluster move`/`drain`); no standby control service.
 
 1. **Continuous replication** of every church file to object storage, giving an RPO of seconds.
    **Built** (`src/replica.rs`, `REPLICA_URL`), in every mode, as **full snapshots** rather than

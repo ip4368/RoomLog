@@ -300,6 +300,15 @@ impl Replicator {
         d.generation += 1;
     }
 
+    /// Drops any unsaved-changes note for `name` (e.g. after storing a final
+    /// copy by hand).
+    pub fn forget(&self, name: &str) {
+        let mut st = self.state();
+        if st.dirty.get(name).is_some_and(|d| !d.in_flight) {
+            st.dirty.remove(name);
+        }
+    }
+
     /// Watches `conn` (a database at `path`): every commit marks it. This
     /// replaces SQLite's automatic checkpoints (which use the same hook), so
     /// it checkpoints too.
