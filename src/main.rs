@@ -7,6 +7,7 @@ mod db;
 mod demo;
 mod engine;
 mod limits;
+mod platform;
 mod recurrence;
 mod tenancy;
 #[cfg(test)]
@@ -234,12 +235,17 @@ async fn serve(mode: cli::Mode) {
             bootstrap_admin(&conn);
             (tenancy::Store::Single(Arc::new(tenancy::ChurchDb::new("", conn))), format!("database: {db_path}"))
         }
-        cli::Mode::Multi { data_dir, base_domain, max_open } => {
+        cli::Mode::Multi { data_dir, base_domain, max_open, signup } => {
             if std::env::var("ADMIN_PASSWORD").is_ok() {
                 tracing::warn!("ADMIN_PASSWORD is ignored when hosting many churches; each church gets its own admin");
             }
-            let multi = cli::open_multi(&data_dir, &base_domain, max_open);
-            let serving = format!("churches at *.{base_domain}, data in {}", data_dir.display());
+            let max_open = cli::fit_open_files(max_open);
+            let multi = cli::open_multi(&data_dir, &base_domain, max_open).with_signup(signup);
+            let serving = format!(
+                "churches at *.{base_domain}, data in {}, sign-up {}",
+                data_dir.display(),
+                if signup { "open" } else { "closed" }
+            );
             (tenancy::Store::Multi(multi), serving)
         }
     };

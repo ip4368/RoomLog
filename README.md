@@ -52,6 +52,47 @@ browser's). Until you do, RoomLog uses the server's, which on most servers and i
 | `LOG_FORMAT`         | text           | `json` for one JSON object per line                           |
 | `RUST_LOG`           | `info`         | Log detail, e.g. `debug` or `roomlog=debug,info`              |
 
+### Hosting many churches
+
+One RoomLog server can also host many churches, e.g. for a diocese or network, or as a service.
+Each church gets its own address (`grace.rooms.example.org`) and its own database file; churches
+never see each other's data. A church's file is the same as a self-hosted `roomlog.db`, so a church
+can move between a shared server and its own in either direction.
+
+Set `DATA_DIR` (instead of `DATABASE_PATH`) and `BASE_DOMAIN`:
+
+```sh
+export DATA_DIR=/var/lib/roomlog BASE_DOMAIN=rooms.example.org
+roomlog church create grace "Grace Church"           # asks for the `admin` password
+roomlog church import hope ./roomlog.db "Hope Chapel"  # bring in a self-hosted church
+roomlog                                              # serve them all
+```
+
+For local testing, `BASE_DOMAIN=roomlog.localhost` works without DNS: browsers send
+`grace.roomlog.localhost` to your own machine.
+
+| Environment variable | Default  | Meaning |
+|----------------------|----------|---------|
+| `DATA_DIR`           | *(unset)* | Where the churches live: `control.db` (the list of churches), `churches/<id>.db`, `backups/` (copies made before upgrades, newest two per church) and `trash/` (copies of deleted churches) |
+| `BASE_DOMAIN`        | *(required)* | Churches are at `<address>.BASE_DOMAIN`. `BASE_DOMAIN` itself shows sign-up or a short notice |
+| `SIGNUP`             | `closed` | `open` lets anyone create a church at `https://BASE_DOMAIN` (limited per visitor). Otherwise use `roomlog church create` |
+| `MAX_OPEN_CHURCHES`  | `10000`  | Databases kept open at once; idle ones beyond this are closed (and reopened when needed). Each open church uses about 230 KB and 3 open files; RoomLog raises its open-file limit as far as the system allows, and keeps fewer open if that isn't enough. Above about 20,000 per process, opening churches gets slow |
+
+Commands (all safe while the server is running):
+
+* `roomlog church list`, `church create <address> <name> [--demo] [--time-zone <zone>]`,
+  `church import <address> <file> <name>`, `church suspend|resume <address>`,
+  `church delete <address> --yes` (a copy goes to `trash/`).
+* `roomlog backup <file> --church <address>`; likewise `reset-password` and `seed-demo`.
+* `roomlog migrate-all [--sample <n>] [--jobs <n>]`: churches are upgraded when they're next
+  used after a new release; this does it for all of them now (or a random sample first).
+
+Each church's admins can download their data (Settings → *Your data*).
+
+With Docker: `deploy/multi/` has a Compose file and a Caddyfile that gets each church's
+certificate on its first visit. That suits tens of churches; for more, use a wildcard
+certificate (see the comments in that Caddyfile).
+
 ### Backups
 
 The database file is the whole system. `roomlog backup <new-file>` writes a consistent copy,
@@ -209,10 +250,13 @@ DATABASE_PATH=demo.db cargo run -- seed-demo && DATABASE_PATH=demo.db ADMIN_PASS
 * `src/db.rs`: SQLite schema, migrations (`PRAGMA user_version`) and snapshot loading
 * `src/auth.rs`: staff accounts, roles and sessions
 * `src/limits.rs`: rate limits on login and the public forms
+* `src/tenancy.rs`: which church a request is for; one database per church in multi-church mode
+* `src/platform.rs`: the main domain in multi-church mode (sign-up)
+* `src/cli.rs`: configuration from the environment, and the admin commands
 * `src/bookings.rs`: room booking API (staff + public)
 * `src/api.rs`: the rest of the JSON API (admin + public)
 * `docs/room-booking.md`: why bookings work the way they do
 * `docs/equipment-kinds.md`: equipment kinds (the tree) and how availability works over it
 * `static/`: the PWA (vanilla JS, no build step), embedded into the binary at compile time
-* `deploy/`, `Dockerfile`: Docker Compose with Caddy, and a systemd unit
+* `deploy/`, `Dockerfile`: Docker Compose with Caddy (one church, or many in `deploy/multi/`), and a systemd unit
 * `docs/scaling-and-deployment.md`: the plan for hosting many churches while keeping self-hosting simple

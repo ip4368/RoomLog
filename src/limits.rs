@@ -32,6 +32,11 @@ pub const LOGIN: Rule = Rule { burst: 10, every: Duration::from_secs(30) };
 pub const LOGIN_FAILURES: Rule = Rule { burst: 10, every: Duration::from_secs(60) };
 /// Submitting a public loan or booking request.
 pub const SUBMIT: Rule = Rule { burst: 5, every: Duration::from_secs(6 * 60) };
+/// Churches created per address (multi-church mode, when sign-up is open).
+/// Only successful sign-ups count, so typos in the form don't lock anyone out.
+pub const SIGNUP: Rule = Rule { burst: 3, every: Duration::from_secs(20 * 60) };
+/// Sign-up attempts, successful or not.
+pub const SIGNUP_ATTEMPTS: Rule = Rule { burst: 20, every: Duration::from_secs(30) };
 /// Public availability checks: organisers click these a lot, bots more.
 pub const CHECK: Rule = Rule { burst: 60, every: Duration::from_secs(2) };
 
@@ -41,6 +46,7 @@ fn rule_for(method: &Method, path: &str) -> Option<(&'static str, Rule)> {
     match (method.as_str(), path) {
         ("POST", "/api/login" | "/api/me/password") => Some(("login", LOGIN)),
         ("POST", "/api/public/requests" | "/api/public/bookings") => Some(("submit", SUBMIT)),
+        ("POST", "/api/platform/signup") => Some(("signup-attempts", SIGNUP_ATTEMPTS)),
         ("POST", "/api/public/check" | "/api/public/bookings/check") | ("GET", "/api/public/availability") => {
             Some(("check", CHECK))
         }
@@ -49,8 +55,13 @@ fn rule_for(method: &Method, path: &str) -> Option<(&'static str, Rule)> {
 }
 
 /// Above this many buckets, full ones (idle long enough to have refilled) are
-/// dropped before adding another.
+/// dropped before adding another. The next sweep waits until the map has
+/// doubled, so a flood of new clients costs O(1) per request on average.
 const PRUNE_AT: usize = 10_000;
+/// Never keep more than this many (about 20 MB). Reaching it means a flood from
+/// very many addresses; the buckets are then cleared, briefly forgetting limits
+/// rather than running out of memory.
+const MAX_BUCKETS: usize = 200_000;
 
 struct Bucket {
     tokens: f64,
@@ -71,7 +82,14 @@ impl Bucket {
 
 #[derive(Default)]
 pub struct RateLimiter {
-    buckets: Mutex<HashMap<String, Bucket>>,
+    buckets: Mutex<Buckets>,
+}
+
+#[derive(Default)]
+struct Buckets {
+    map: HashMap<String, Bucket>,
+    /// Sweep again when the map reaches this size.
+    next_prune: usize,
 }
 
 impl RateLimiter {
@@ -91,14 +109,20 @@ impl RateLimiter {
     }
 
     fn take(&self, key: &str, rule: Rule, now: Instant, consume: bool) -> Result<(), Duration> {
-        let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
-        if map.len() >= PRUNE_AT && !map.contains_key(key) {
-            map.retain(|_, b| {
+        let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let buckets = &mut *guard;
+        if buckets.map.len() >= buckets.next_prune.max(PRUNE_AT) && !buckets.map.contains_key(key) {
+            buckets.map.retain(|_, b| {
                 b.refill(now);
                 b.tokens < f64::from(b.rule.burst)
             });
+            if buckets.map.len() >= MAX_BUCKETS {
+                tracing::warn!("rate limiter: {} clients being limited at once; starting afresh", buckets.map.len());
+                buckets.map.clear();
+            }
+            buckets.next_prune = buckets.map.len() * 2;
         }
-        let b = map.entry(key.to_string()).or_insert(Bucket { tokens: f64::from(rule.burst), at: now, rule });
+        let b = buckets.map.entry(key.to_string()).or_insert(Bucket { tokens: f64::from(rule.burst), at: now, rule });
         b.refill(now);
         if b.tokens < 1.0 {
             return Err(b.wait());
@@ -184,10 +208,17 @@ pub fn too_many(wait: Duration) -> Response {
     resp
 }
 
-/// Middleware: apply `rule_for` limits per client.
-pub async fn limit(State(st): State<AppState>, req: Request, next: Next) -> Response {
+/// Who is asking (see `client_key`), for handlers with limits of their own.
+#[derive(Clone, Debug)]
+pub struct Client(pub String);
+
+/// Middleware: apply `rule_for` limits per client, and tell handlers who the
+/// client is.
+pub async fn limit(State(st): State<AppState>, mut req: Request, next: Next) -> Response {
+    let client = client_key(&req, st.trust_proxy);
+    req.extensions_mut().insert(Client(client.clone()));
     if let Some((name, rule)) = rule_for(req.method(), req.uri().path()) {
-        let key = format!("{name}:{}", client_key(&req, st.trust_proxy));
+        let key = format!("{name}:{client}");
         if let Err(wait) = st.limiter.check(&key, rule) {
             tracing::warn!(limit = name, client = %key, "rate limited");
             return too_many(wait);
@@ -237,7 +268,23 @@ mod tests {
             let _ = l.take(&i.to_string(), rule, t0, true);
         }
         let _ = l.take("new", rule, t0 + Duration::from_secs(5), true);
-        assert_eq!(l.buckets.lock().unwrap().len(), 1);
+        assert_eq!(l.buckets.lock().unwrap().map.len(), 1);
+    }
+
+    #[test]
+    fn a_flood_of_new_clients_sweeps_rarely() {
+        let l = RateLimiter::default();
+        let rule = Rule { burst: 5, every: Duration::from_secs(3600) };
+        let t0 = Instant::now();
+        // None of these refill in time, so a sweep frees nothing...
+        for i in 0..PRUNE_AT {
+            let _ = l.take(&i.to_string(), rule, t0, true);
+        }
+        let _ = l.take("one more", rule, t0, true);
+        // ...and the next one waits until the map has doubled.
+        assert_eq!(l.buckets.lock().unwrap().next_prune, 2 * PRUNE_AT);
+        let _ = l.take("and another", rule, t0, true);
+        assert_eq!(l.buckets.lock().unwrap().map.len(), PRUNE_AT + 2);
     }
 
     fn req(peer: Option<&str>, xff: Option<&str>) -> Request {

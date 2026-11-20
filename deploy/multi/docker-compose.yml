@@ -1,0 +1,40 @@
+# Many churches on one server, each at <address>.<BASE_DOMAIN>, behind Caddy.
+#
+#   cd deploy/multi
+#   printf 'BASE_DOMAIN=rooms.example.org\nSIGNUP=closed\n' > .env
+#   docker compose up -d
+#   docker compose exec roomlog roomlog church create grace "Grace Church"
+#
+# DNS: point BASE_DOMAIN and *.BASE_DOMAIN at this machine; open ports 80 and 443.
+# SIGNUP=open lets anyone create a church at https://BASE_DOMAIN.
+services:
+  roomlog:
+    build: ../..
+    restart: unless-stopped
+    environment:
+      DATABASE_PATH: ""          # the image's single-church default; not used here
+      DATA_DIR: /data
+      BASE_DOMAIN: ${BASE_DOMAIN:?Set BASE_DOMAIN in deploy/multi/.env}
+      SIGNUP: ${SIGNUP:-closed}
+      COOKIE_SECURE: "1"
+    volumes:
+      - roomlog-data:/data
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - roomlog
+
+volumes:
+  roomlog-data:
+  caddy-data:
+  caddy-config:

@@ -15,7 +15,7 @@ pub enum Mode {
     /// One church in one file (`DATABASE_PATH`): self-hosting, the default.
     Single { db_path: String },
     /// Many churches in `DATA_DIR`, told apart by subdomain of `BASE_DOMAIN`.
-    Multi { data_dir: PathBuf, base_domain: String, max_open: usize },
+    Multi { data_dir: PathBuf, base_domain: String, max_open: usize, signup: bool },
 }
 
 const DEFAULT_DB: &str = "roomlog.db";
@@ -47,7 +47,62 @@ pub fn mode_from_env() -> Result<Mode, String> {
         Some(v) => v.trim().parse().map_err(|_| format!("MAX_OPEN_CHURCHES must be a number, not {v:?}"))?,
         None => DEFAULT_MAX_OPEN,
     };
-    Ok(Mode::Multi { data_dir: data_dir.into(), base_domain, max_open })
+    let signup = match var("SIGNUP").map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("closed") => false,
+        Some("open") => true,
+        Some(other) => return Err(format!("SIGNUP must be open or closed, not {other:?}")),
+    };
+    Ok(Mode::Multi { data_dir: data_dir.into(), base_domain, max_open, signup })
+}
+
+/// Each open church holds three files (database, write-ahead log, shared
+/// memory). Many systems allow a process only 1024 open files by default, so
+/// raise the soft limit as far as allowed (as Go's runtime does), and if it's
+/// still too low, keep fewer churches open rather than fail under load.
+pub fn fit_open_files(max_open: usize) -> usize {
+    if max_open > crate::tenancy::ADVISED_MAX_OPEN {
+        tracing::warn!(
+            "MAX_OPEN_CHURCHES={max_open}: beyond {} open churches per process, opening more gets slow \
+             (SQLite searches all open files on each open). Run several RoomLog processes instead.",
+            crate::tenancy::ADVISED_MAX_OPEN
+        );
+    }
+    const PER_CHURCH: u64 = 3;
+    const SPARE: u64 = 256; // sockets, control.db, logs
+    let Some(limit) = raise_open_file_limit() else { return max_open };
+    let fits = usize::try_from(limit.saturating_sub(SPARE) / PER_CHURCH).unwrap_or(usize::MAX).max(1);
+    if fits < max_open {
+        tracing::warn!(
+            "This process may only open {limit} files, enough for {fits} churches at once; using MAX_OPEN_CHURCHES={fits}. \
+             Raise the limit (e.g. LimitNOFILE= in the systemd unit) to keep more open."
+        );
+        return fits;
+    }
+    max_open
+}
+
+/// Raises the soft open-file limit to the hard limit; returns the new soft limit.
+#[cfg(unix)]
+fn raise_open_file_limit() -> Option<u64> {
+    let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: getrlimit/setrlimit only read and write the struct we pass.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) != 0 {
+            return None;
+        }
+        if lim.rlim_cur < lim.rlim_max {
+            let raised = libc::rlimit { rlim_cur: lim.rlim_max, rlim_max: lim.rlim_max };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &raised) == 0 {
+                lim = raised;
+            }
+        }
+    }
+    Some(u64::try_from(lim.rlim_cur).unwrap_or(u64::MAX))
+}
+
+#[cfg(not(unix))]
+fn raise_open_file_limit() -> Option<u64> {
+    None
 }
 
 pub fn open_multi(data_dir: &Path, base_domain: &str, max_open: usize) -> Multi {
@@ -127,7 +182,7 @@ pub fn run(mode: &Mode, mut args: Vec<String>) {
             church_command(&cmd, &args[1..], &db, &label);
         }
         "church" | "migrate-all" => {
-            let Mode::Multi { data_dir, base_domain, max_open } = mode else {
+            let Mode::Multi { data_dir, base_domain, max_open, .. } = mode else {
                 fail(format!("`{cmd}` is for hosting many churches: set DATA_DIR and BASE_DOMAIN"));
             };
             if church.is_some() {
@@ -153,7 +208,7 @@ fn church_db(mode: &Mode, church: Option<&str>) -> (Arc<ChurchDb>, String) {
         }
         (Mode::Single { .. }, Some(_)) => fail("--church is for hosting many churches (DATA_DIR and BASE_DOMAIN)"),
         (Mode::Multi { .. }, None) => usage_error("Which church? Add --church <address>"),
-        (Mode::Multi { data_dir, base_domain, max_open }, Some(slug)) => {
+        (Mode::Multi { data_dir, base_domain, max_open, .. }, Some(slug)) => {
             let m = open_multi(data_dir, base_domain, *max_open);
             let row = m.find(slug).unwrap_or_else(|e| fail(e)).unwrap_or_else(|| fail(format!("No church called {slug}")));
             let db = m.church(row.id).unwrap_or_else(|e| fail(e));

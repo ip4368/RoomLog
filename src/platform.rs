@@ -1,0 +1,130 @@
+//! The main domain in multi-church mode (`BASE_DOMAIN` itself): information,
+//! and sign-up when it's open (`SIGNUP=open`). Everywhere else these routes
+//! don't exist.
+
+use axum::extract::{FromRequestParts, Query, State};
+use axum::Extension;
+use axum::http::header;
+use axum::http::request::Parts;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::api::{ApiError, ApiResult, AppState, clean, required};
+use crate::auth::{self, Role};
+use crate::tenancy::{Site, check_slug, request_host};
+use crate::{db, demo, limits};
+
+/// Extractor: the request is for the main domain of a multi-church server.
+struct OnPlatform;
+
+impl FromRequestParts<AppState> for OnPlatform {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        let m = state.store.multi().ok_or_else(ApiError::not_found)?;
+        match m.site(request_host(parts)) {
+            Site::Platform => Ok(OnPlatform),
+            _ => Err(ApiError::not_found()),
+        }
+    }
+}
+
+async fn info(_: OnPlatform, State(st): State<AppState>) -> ApiResult<Value> {
+    let m = st.store.multi().ok_or_else(ApiError::not_found)?;
+    Ok(Json(json!({ "base_domain": m.base_domain(), "signup_open": m.signup_open() })))
+}
+
+#[derive(Deserialize)]
+struct SignupIn {
+    church_name: String,
+    address: String,
+    your_name: String,
+    username: String,
+    #[serde(default)]
+    email: String,
+    password: String,
+    #[serde(default)]
+    time_zone: String,
+    #[serde(default)]
+    demo: bool,
+}
+
+async fn signup(
+    _: OnPlatform,
+    State(st): State<AppState>,
+    Extension(client): Extension<limits::Client>,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<SignupIn>,
+) -> ApiResult<Value> {
+    let m = st.store.multi().ok_or_else(ApiError::not_found)?;
+    if !m.signup_open() {
+        return Err(ApiError::forbidden("New churches are set up by the administrator of this server"));
+    }
+    // Check everything a person can fix before creating anything.
+    let church_name = required(&b.church_name, "Church name")?;
+    let address = b.address.trim().to_ascii_lowercase();
+    check_slug(&address).map_err(ApiError::bad)?;
+    let your_name = required(&b.your_name, "Your name")?;
+    let email = clean(&b.email, "Email")?;
+    db::parse_time_zone(&b.time_zone).map_err(ApiError::bad)?;
+    auth::check_new_account(&b.username, &b.password)?;
+    if m.find(&address)?.is_some() {
+        return Err(ApiError::conflict(format!("{address}.{} is already taken", m.base_domain()), None));
+    }
+    let created_key = format!("signup:{}", client.0);
+    if let Err(wait) = st.limiter.peek(&created_key, limits::SIGNUP) {
+        let mins = wait.as_secs().div_ceil(60);
+        return Err(ApiError::too_many(format!("You've set up several churches already. Please wait {mins} minutes.")));
+    }
+
+    let password_hash = auth::hash_password(&b.password);
+    let created = m.create(&address, &church_name, |conn| {
+        auth::insert_user(conn, &b.username, &your_name, &email, &password_hash, &[Role::Admin]).map_err(|e| e.to_string())?;
+        db::set_setting(conn, "time_zone", b.time_zone.trim()).map_err(|e| e.to_string())?;
+        if b.demo {
+            demo::seed(conn).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    });
+    let row = match created {
+        Ok(row) => row,
+        // Someone took it in the meantime.
+        Err(e) if e.contains("already taken") => return Err(ApiError::conflict(e, None)),
+        Err(e) => {
+            tracing::error!(address, "sign-up failed: {e}");
+            return Err(ApiError::unavailable("Sorry, something went wrong setting up your church. Please try again."));
+        }
+    };
+    st.limiter.hit(&created_key, limits::SIGNUP);
+    tracing::info!(address = row.slug, church = row.id, "new church signed up");
+    // The church's host as the visitor sees it: same port as this page.
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
+    let port = host.rsplit_once(':').map(|(_, p)| format!(":{p}")).unwrap_or_default();
+    Ok(Json(json!({ "address": row.slug, "host": format!("{}.{}{port}", row.slug, m.base_domain()) })))
+}
+
+#[derive(Deserialize)]
+struct TlsQuery {
+    domain: String,
+}
+
+/// For Caddy's on-demand TLS (`ask`): is this a host name we serve, so it's
+/// worth getting a certificate for? Stops anyone making us request
+/// certificates for made-up subdomains.
+async fn tls_check(State(st): State<AppState>, Query(q): Query<TlsQuery>) -> Result<&'static str, ApiError> {
+    let m = st.store.multi().ok_or_else(ApiError::not_found)?;
+    match m.site(&q.domain) {
+        Site::Platform => Ok("ok"),
+        Site::Church(slug) if m.find(&slug)?.is_some_and(|c| c.status != "creating") => Ok("ok"),
+        _ => Err(ApiError::not_found()),
+    }
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/platform/info", get(info))
+        .route("/api/platform/signup", post(signup))
+        .route("/api/platform/tls-check", get(tls_check))
+}

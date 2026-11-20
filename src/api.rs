@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::extract::{Path, Query};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
@@ -67,6 +67,9 @@ impl ApiError {
     }
     pub fn not_found_msg(msg: impl Into<String>) -> Self {
         ApiError(StatusCode::NOT_FOUND, msg.into(), None)
+    }
+    pub fn too_many(msg: impl Into<String>) -> Self {
+        ApiError(StatusCode::TOO_MANY_REQUESTS, msg.into(), None)
     }
     pub fn unavailable(msg: impl Into<String>) -> Self {
         ApiError(StatusCode::SERVICE_UNAVAILABLE, msg.into(), None)
@@ -172,6 +175,38 @@ async fn put_settings(staff: Staff, church: Church, Json(b): Json<SettingsIn>) -
         db::set_setting(&conn, "time_zone", tz.trim())?;
     }
     Ok(Json(db::get_settings(&conn)?))
+}
+
+/// A copy of the whole church as a RoomLog database file: a backup, or a
+/// way to move to a self-hosted RoomLog (it runs there unchanged). Login
+/// sessions are left out; accounts and passwords come along so staff can log
+/// in wherever it runs.
+async fn export(staff: Staff, church: Church) -> Result<Response, ApiError> {
+    staff.require(Role::Admin)?;
+    let tmp = std::env::temp_dir().join(format!("roomlog-export-{}.db", random_token(16)));
+    let result = (|| -> Result<Vec<u8>, ApiError> {
+        church.conn().execute("VACUUM INTO ?1", [tmp.to_string_lossy()])?;
+        let copy = Connection::open(&tmp)?;
+        copy.execute("DELETE FROM sessions", [])?;
+        copy.execute_batch("VACUUM")?;
+        drop(copy);
+        std::fs::read(&tmp).map_err(|e| {
+            tracing::error!("reading export {}: {e}", tmp.display());
+            ApiError::unavailable("The export couldn't be prepared. Please try again.")
+        })
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    let bytes = result?;
+    let name = format!("roomlog-{}.db", now(&church.conn()).format("%Y-%m-%d"));
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/vnd.sqlite3".to_string()),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\"")),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 // ------------------------------------------------------------------- rooms
@@ -1675,8 +1710,10 @@ async fn public_cancel(church: Church, Path(token): Path<String>) -> ApiResult<V
 pub fn router(state: AppState) -> Router {
     Router::new()
         .merge(auth::routes())
+        .merge(crate::platform::routes())
         .merge(bookings::routes())
         .route("/api/settings", get(get_settings).put(put_settings))
+        .route("/api/export", get(export))
         .route("/api/rooms", get(list_rooms).post(create_room))
         .route("/api/rooms/{id}", put(update_room).delete(delete_room))
         .route("/api/kinds", get(list_kinds).post(create_kind))

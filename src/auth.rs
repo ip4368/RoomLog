@@ -192,12 +192,31 @@ pub fn create_user(
     password: &str,
     roles: &[Role],
 ) -> Result<Id, ApiError> {
+    check_new_account(username, password)?;
+    insert_user(conn, username, display_name, "", &hash_password(password), roles)
+}
+
+/// Would this username and password be accepted for a new account?
+pub fn check_new_account(username: &str, password: &str) -> Result<(), ApiError> {
+    check_username(username)?;
+    check_password_strength(password)
+}
+
+/// Adds an account whose password is already hashed (hashing is slow, so
+/// callers may want to do it first).
+pub fn insert_user(
+    conn: &Connection,
+    username: &str,
+    display_name: &str,
+    email: &str,
+    password_hash: &str,
+    roles: &[Role],
+) -> Result<Id, ApiError> {
     let username = check_username(username)?;
-    check_password_strength(password)?;
     check_roles(roles)?;
     conn.execute(
-        "INSERT INTO users(username, display_name, password_hash, roles, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![username, required(display_name, "Name")?, hash_password(password), roles_to_db(roles), fmt_dt(now(conn))],
+        "INSERT INTO users(username, display_name, email, password_hash, roles, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![username, required(display_name, "Name")?, email, password_hash, roles_to_db(roles), fmt_dt(now(conn))],
     )?;
     Ok(conn.last_insert_rowid())
 }

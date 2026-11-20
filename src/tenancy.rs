@@ -103,7 +103,7 @@ fn no_church() -> ApiError {
 }
 
 /// The host the client asked for: the URI authority (HTTP/2) or `Host`.
-fn request_host(parts: &Parts) -> &str {
+pub fn request_host(parts: &Parts) -> &str {
     parts
         .uri
         .host()
@@ -179,8 +179,14 @@ pub struct ChurchRow {
     pub created_at: String,
 }
 
-/// Default for `MAX_OPEN_CHURCHES`.
-pub const DEFAULT_MAX_OPEN: usize = 1000;
+/// Default for `MAX_OPEN_CHURCHES`. Measured with 100,000 churches
+/// (examples/loadtest.rs): 10,000 open is fast (~17k requests/s) and takes
+/// ~2.3 GB if that many are in use. Far fewer means constant reopening, which
+/// is slow; far more is slower still, because SQLite walks a process-wide list
+/// of open files on every open.
+pub const DEFAULT_MAX_OPEN: usize = 10_000;
+/// Above this, opening churches gets markedly slower (see `DEFAULT_MAX_OPEN`).
+pub const ADVISED_MAX_OPEN: usize = 20_000;
 /// Pre-upgrade copies kept per church.
 const BACKUPS_KEPT: usize = 2;
 
@@ -206,6 +212,7 @@ pub struct Multi {
     control: Mutex<Connection>,
     open: Mutex<OpenChurches>,
     max_open: usize,
+    signup_open: bool,
 }
 
 #[derive(Default)]
@@ -240,7 +247,17 @@ impl Multi {
             control: Mutex::new(control),
             open: Mutex::default(),
             max_open: max_open.max(1),
+            signup_open: false,
         })
+    }
+
+    /// Let anyone create a church on the main domain.
+    pub fn with_signup(self, open: bool) -> Self {
+        Multi { signup_open: open, ..self }
+    }
+
+    pub fn signup_open(&self) -> bool {
+        self.signup_open
     }
 
     pub fn base_domain(&self) -> &str {
@@ -343,17 +360,19 @@ impl Multi {
             open.by_id.iter().filter(|(_, e)| e.is_idle()).map(|(&id, e)| (e.last_used, id)).collect();
         idle.sort_unstable();
         let excess = open.by_id.len().saturating_sub(target);
-        for (_, id) in idle.into_iter().take(excess) {
-            open.by_id.remove(&id);
-        }
+        let closing: Vec<Entry> = idle.into_iter().take(excess).filter_map(|(_, id)| open.by_id.remove(&id)).collect();
+        // Closing a database checkpoints it to disk: do that after letting go
+        // of the lock, so other requests aren't kept waiting.
+        drop(open);
+        drop(closing);
     }
 
     /// Closes a church's database now, unless something is using it.
     pub fn forget(&self, id: i64) {
         let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
-        if open.by_id.get(&id).is_some_and(Entry::is_idle) {
-            open.by_id.remove(&id);
-        }
+        let closing = open.by_id.get(&id).is_some_and(Entry::is_idle).then(|| open.by_id.remove(&id));
+        drop(open);
+        drop(closing);
     }
 
     fn open_churches(&self) -> Vec<Arc<ChurchDb>> {

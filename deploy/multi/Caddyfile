@@ -1,0 +1,28 @@
+# Gets a certificate for each church's address the first time someone visits,
+# after asking RoomLog that the address is real. Fine for tens of churches.
+{
+	on_demand_tls {
+		ask http://roomlog:8080/api/platform/tls-check
+	}
+}
+
+https:// {
+	tls {
+		on_demand
+	}
+	encode zstd gzip
+	reverse_proxy roomlog:8080
+}
+
+# For hundreds of churches or more, use one wildcard certificate instead:
+# Let's Encrypt issues at most 50 new certificates per domain per week.
+# Wildcards need the DNS challenge, so Caddy must be built with your DNS
+# provider's module (https://caddyserver.com/download, e.g. caddy-dns/cloudflare):
+#
+# {$BASE_DOMAIN}, *.{$BASE_DOMAIN} {
+# 	tls {
+# 		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+# 	}
+# 	encode zstd gzip
+# 	reverse_proxy roomlog:8080
+# }

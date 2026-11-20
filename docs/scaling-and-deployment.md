@@ -1,6 +1,6 @@
 # Scaling to 100k churches, keeping self-hosting simple: plan
 
-Status: **proposal** (2026-11-19). Phase 0 built (2026-11-20); the rest isn't started.
+Status: **proposal** (2026-11-19). Phases 0 and 1 built (2026-11-20); the rest isn't started.
 
 ## Goals
 
@@ -144,7 +144,59 @@ How it was built, where that differs from the list below:
    (automatic HTTPS), a systemd unit, and a short "backups" section (the file plus
    `VACUUM INTO` / `sqlite3 .backup`).
 
-### Phase 1: multi-tenant on one node
+### Phase 1: multi-tenant on one node — built
+
+How it was built, where that differs from the list below:
+
+* Multi mode is chosen with `DATA_DIR` + `BASE_DOMAIN` (environment, like the rest of the
+  configuration) rather than `serve --multi`.
+* Church files are `churches/<id>.db`, named by id rather than slug, and ids are never reused
+  (`AUTOINCREMENT`). A deleted church's address can be reused without ever reaching its old file.
+* New churches are listed as `creating` (invisible to requests) while their file is built, so
+  creating one never holds the control database's lock.
+* The control plane has no plan, custom domain, node or operator-account columns yet: nothing
+  uses them. The CLI is the operator interface for now.
+* Sign-up is off unless `SIGNUP=open` (open question 4). Only successful sign-ups count
+  against the per-visitor limit.
+* Import is CLI-only (`church import`); the UI only exports.
+* TLS: `deploy/multi/` uses Caddy's on-demand certificates, checked with
+  `/api/platform/tls-check`. That suits tens of churches. Let's Encrypt allows 50 new
+  certificates per domain per week, so hosting at scale needs a wildcard certificate (DNS
+  challenge), described in that Caddyfile.
+
+#### Load test results
+
+`examples/loadtest.rs`: 100,000 churches (17 GB, each a copy of the demo church), public
+traffic (40% page info, 30% availability, 15% equipment checks, 12% room checks, 3% booking
+requests), 128 connections, on a 166-core machine (btrfs).
+
+| Scenario | Requests/s | p50 | p99 | Server memory |
+|---|---|---|---|---|
+| 10,000 active churches, all kept open (steady state) | 17,300 | 7 ms | 33 ms | 2.4 GB |
+| All 100,000 active, 1,000 kept open (constant reopening) | 1,000 | 108 ms | 910 ms | 0.5 GB |
+| All 100,000 active, all allowed open | collapses (94/s after 3 min, ~28,000 open) | | | 5.8 GB |
+
+What we learned:
+
+* **Opening and closing churches is the cost that matters.** Serving an open church is about
+  0.4 ms of CPU per request (one core does ~2,600 requests/s). The estimated peak for 100,000
+  churches is ~550 requests/s, so one ordinary machine has room to spare, **as long as the
+  churches in use stay open**.
+* **One process can't usefully keep more than ~10,000–20,000 churches open.** SQLite's Unix VFS
+  walks a process-wide list of open files, under a global lock, on every open, so each open
+  gets slower as more are open. Hence `MAX_OPEN_CHURCHES` defaults to 10,000 (about 230 KB and 3
+  file descriptors each), with a warning above 20,000.
+* That changes Phase 2: **spreading churches over several processes is needed for capacity,
+  not just availability**. The router design already allows that, and it can run as several
+  processes on one machine.
+* Fixed along the way: evicted databases were closed (a disk checkpoint) while holding the cache
+  lock; every open re-ran the whole schema script; the rate limiter swept its whole table for
+  every new visitor once it held 10,000 (now only after the table doubles, with a hard cap).
+  RoomLog also raises its own open-file limit at startup, and keeps fewer churches open if the
+  system won't allow enough.
+* Not measured: staff traffic (logged-in pages), churches much larger than the demo, and
+  ordinary disks or smaller machines. Idle churches stay open until the limit is reached;
+  closing them after a quiet period would keep memory proportional to activity.
 
 1. **Tenant store.** Replace `AppState.db` with a store:
    * `Single { conn }`: today's behaviour.
@@ -180,6 +232,8 @@ How it was built, where that differs from the list below:
    ship on idle). Choose based on what the spike finds.
 2. **Placement:** the control plane assigns each church to a node. Nodes are disposable. A
    node fetches a church's file from object storage on first open if it doesn't have it.
+   Size nodes by **active churches per process** (~10,000, see the Phase 1 load test), not by
+   machine: several node processes can share one machine.
 3. **Routing:** a routing tier sends each request to the node that owns the church. See
    [Routing and shard mapping](#routing-and-shard-mapping) below.
 4. **Failover and rebalancing**: leases and epochs, described in the same section.

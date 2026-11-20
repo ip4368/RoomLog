@@ -217,6 +217,7 @@ async function route() {
   const path = location.pathname.replace(/\/+$/, '') || '/';
   const m = (re) => path.match(re);
   let r;
+  if (site !== 'church') return pagePlatform();
   try {
     // Refresh who is logged in (and pending counts) on every console page.
     if (path.startsWith('/admin') && path !== '/admin/login') await loadMe();
@@ -254,12 +255,96 @@ async function route() {
 // ------------------------------------------------------------------ public
 
 let churchName = 'RoomLog';
+/**
+ * What this address is: 'church' (the usual case, and single-church servers),
+ * 'platform' (the main domain of a server hosting many churches) or 'none'
+ * (an address on such a server with no church).
+ */
+let site = 'church';
+let platform = null;
 async function loadInfo() {
   try {
     const info = await GET('/api/public/info');
     churchName = info.church_name;
     document.getElementById('brand-name').textContent = churchName;
-  } catch (_) { /* offline */ }
+  } catch (e) {
+    if (e.status !== 404) return; // offline
+    try {
+      platform = await GET('/api/platform/info');
+      site = 'platform';
+    } catch (_) {
+      site = 'none';
+    }
+  }
+}
+
+// --------------------------------------------------------------- platform
+
+/** "St Mary's, Oxford" -> "st-marys-oxford" */
+const slugify = (s) => s.toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f']/g, '')
+  .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40).replace(/-+$/, '');
+
+function pagePlatform() {
+  showNav('/');
+  if (site === 'none') {
+    return render(h('div', { class: 'hero' },
+      h('h1', {}, "There's no church at this address"),
+      h('p', { class: 'muted' }, 'Check the link you were given, or ask the church office for the right one.')));
+  }
+  const intro = h('div', { class: 'hero' },
+    h('h1', {}, 'RoomLog'),
+    h('p', { class: 'muted' }, 'Room bookings, AV equipment and loans for your church, in one place.'));
+  if (!platform.signup_open) {
+    return render(intro, h('div', { class: 'card', style: 'max-width:520px;margin:0 auto' },
+      h('p', {}, 'New churches are set up by the administrator of this server.'),
+      h('p', { class: 'muted small' }, "Already using RoomLog? Go to your church's own address, e.g. ",
+        h('code', {}, `your-church.${platform.base_domain}`), '.')));
+  }
+
+  const churchNameInput = h('input', { autocomplete: 'organization', required: true });
+  const address = h('input', { autocapitalize: 'none', spellcheck: 'false', required: true, pattern: '[a-z0-9]+(-[a-z0-9]+)*', minlength: 3, maxlength: 40 });
+  const preview = h('strong', {}, `your-church.${platform.base_domain}`);
+  const showAddress = () => { preview.textContent = `${address.value || 'your-church'}.${platform.base_domain}`; };
+  let addressEdited = false;
+  churchNameInput.addEventListener('input', () => {
+    if (!addressEdited) address.value = slugify(churchNameInput.value);
+    showAddress();
+  });
+  address.addEventListener('input', () => { addressEdited = true; address.value = address.value.toLowerCase(); showAddress(); });
+  const yourName = h('input', { autocomplete: 'name', required: true });
+  const email = h('input', { type: 'email', autocomplete: 'email' });
+  const username = h('input', { value: 'admin', autocomplete: 'username', autocapitalize: 'none', spellcheck: 'false', required: true });
+  const password = h('input', { type: 'password', autocomplete: 'new-password', minlength: 8, required: true });
+  const zones = typeof Intl.supportedValuesOf === 'function' ? Intl.supportedValuesOf('timeZone') : [];
+  const zone = h('input', { value: Intl.DateTimeFormat().resolvedOptions().timeZone || '', list: 'signup-zones', autocomplete: 'off' });
+  const demo = h('input', { type: 'checkbox' });
+  const btn = h('button', { class: 'primary', type: 'submit' }, 'Create our RoomLog');
+  const form = h('form', { class: 'card', style: 'max-width:520px;margin:0 auto' },
+    h('h2', {}, 'Set up your church'),
+    field('Church name', churchNameInput, { required: true }),
+    field('Address', address, { required: true, hint: h('span', {}, 'Staff and organisers will find you at ', preview,
+      '. Lowercase letters, digits and hyphens.') }),
+    field('Time zone', zone, { hint: 'All dates and times are in this zone.' }),
+    h('datalist', { id: 'signup-zones' }, zones.map((z) => h('option', { value: z }))),
+    h('h2', {}, 'Your admin account'),
+    field('Your name', yourName, { required: true }),
+    field('Email', email),
+    field('Username', username, { required: true }),
+    field('Password', password, { required: true, hint: 'At least 8 characters.' }),
+    h('label', { class: 'check' }, demo, ' Start with sample rooms, equipment and events to try it out'),
+    btn);
+  form.addEventListener('submit', busy(btn, async () => {
+    const r = await POST('/api/platform/signup', {
+      church_name: churchNameInput.value, address: address.value, your_name: yourName.value, email: email.value,
+      username: username.value, password: password.value, time_zone: zone.value.trim(), demo: demo.checked,
+    });
+    const login = `${location.protocol}//${r.host}/admin/login`;
+    render(intro, h('div', { class: 'card', style: 'max-width:520px;margin:0 auto' },
+      h('div', { class: 'banner ok' }, `${churchNameInput.value} is ready`),
+      h('p', {}, 'Your address is ', h('strong', {}, r.host), '. Log in there as ', h('strong', {}, username.value), ' to add rooms, equipment and staff.'),
+      h('a', { class: 'btn primary', href: login }, 'Go to your RoomLog')));
+  }));
+  render(intro, form);
 }
 
 const MY_REQUESTS_KEY = 'roomlog.myRequests';
@@ -1896,10 +1981,14 @@ async function pageSettings() {
   }));
 
   const links = [['Book a room', '/book'], ['Room availability', '/rooms'], ['Borrow equipment', '/request']];
+  const dataCard = isAdmin ? h('div', { class: 'card' }, h('h2', {}, 'Your data'),
+    h('p', {}, "Download everything (rooms, equipment, bookings, loans and staff accounts) as one RoomLog database file. Keep it as a backup, or run it with your own copy of RoomLog."),
+    h('a', { class: 'btn', href: '/api/export', download: '' }, 'Download a copy')) : null;
   render(
     h('h1', {}, 'Settings'),
     accountCard(),
     form,
+    dataCard,
     h('div', { class: 'card' }, h('h2', {}, 'Links for organisers'),
       links.map(([label, path]) => {
         const link = `${location.origin}${path}`;

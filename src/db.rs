@@ -327,6 +327,13 @@ pub fn open_with_backup(path: &str, backup_path: impl Fn(i64) -> String) -> rusq
     // Other processes (the CLI next to a running server) may hold the lock
     // briefly; wait rather than fail.
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if usize::try_from(version).is_ok_and(|v| v == MIGRATIONS.len()) {
+        // Up to date (the usual case): only the per-connection setting is
+        // needed. Multi-church servers open databases often.
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        return Ok(conn);
+    }
     backup_before_upgrade(&conn, path, backup_path)?;
     conn.execute_batch(SCHEMA)?;
     migrate(&mut conn)?;

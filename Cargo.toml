@@ -8,6 +8,7 @@ argon2 = "0.5"
 axum = "0.8"
 chrono = { version = "0.4.45", features = ["serde"] }
 chrono-tz = "0.10"
+libc = "0.2"
 mime_guess = "2.0.5"
 rand = "0.8"
 rusqlite = { version = "0.43.0", features = ["bundled"] }

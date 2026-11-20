@@ -1069,9 +1069,13 @@ async fn public_submissions_are_rate_limited() {
 /// A multi-church server in a temporary directory with churches `grace` and
 /// `hope`, each with an `admin` account (`correct horse`).
 fn multi_server(name: &str) -> (Router, std::sync::Arc<crate::tenancy::Store>, std::path::PathBuf) {
+    multi_server_with_signup(name, false)
+}
+
+fn multi_server_with_signup(name: &str, signup: bool) -> (Router, std::sync::Arc<crate::tenancy::Store>, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("roomlog-multi-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let m = crate::tenancy::Multi::open(&dir, "roomlog.test", 100).unwrap();
+    let m = crate::tenancy::Multi::open(&dir, "roomlog.test", 100).unwrap().with_signup(signup);
     for (slug, church) in [("grace", "Grace Church"), ("hope", "Hope Chapel")] {
         m.create(slug, church, |conn| {
             auth::create_user(conn, "admin", "Admin", "correct horse", &[Role::Admin]).map(|_| ()).map_err(|e| e.to_string())
@@ -1112,6 +1116,12 @@ async fn churches_are_found_by_subdomain_and_kept_apart() {
         let (s, v) = client_at(&app, host).call("GET", "/api/public/info", None).await;
         assert_eq!(s, StatusCode::NOT_FOUND, "{host}: {v}");
     }
+    // Caddy asks before getting a certificate.
+    let mut caddy = client_at(&app, "roomlog:8080");
+    for (domain, status) in [("grace.roomlog.test", 200), ("roomlog.test", 200), ("nowhere.roomlog.test", 404), ("evil.test", 404)] {
+        let (s, _) = caddy.call("GET", &format!("/api/platform/tls-check?domain={domain}"), None).await;
+        assert_eq!(s.as_u16(), status, "{domain}");
+    }
     // Health checks don't depend on a church.
     assert_eq!(client_at(&app, "roomlog.test").call("GET", "/readyz", None).await.0, StatusCode::OK);
 
@@ -1124,4 +1134,93 @@ async fn churches_are_found_by_subdomain_and_kept_apart() {
     m.set_status("grace", "active").unwrap();
     assert_eq!(grace.ok("GET", "/api/rooms", None).await[0]["name"], "Grace Hall");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn churches_can_sign_up_on_the_main_domain() {
+    let (app, _store, dir) = multi_server_with_signup("signup", true);
+    let mut main = client_at(&app, "roomlog.test:8080");
+    assert_eq!(main.ok("GET", "/api/platform/info", None).await["signup_open"], true);
+    let form = |address: &str, password: &str| {
+        json!({
+            "church_name": "St Peter's", "address": address, "your_name": "Pat Vicar", "username": "pat",
+            "email": "pat@example.org", "password": password, "time_zone": "Europe/London", "demo": true,
+        })
+    };
+
+    for (address, password, status) in [
+        ("ab", "long enough", StatusCode::BAD_REQUEST),
+        ("admin", "long enough", StatusCode::BAD_REQUEST),
+        ("st-peters", "short", StatusCode::BAD_REQUEST),
+        ("grace", "long enough", StatusCode::CONFLICT),
+    ] {
+        let (s, v) = main.call("POST", "/api/platform/signup", Some(form(address, password))).await;
+        assert_eq!(s, status, "{address}: {v}");
+    }
+    let v = main.ok("POST", "/api/platform/signup", Some(form("St-Peters", "long enough"))).await;
+    assert_eq!(v["host"], "st-peters.roomlog.test:8080");
+
+    // The new church works straight away, with its admin, settings and sample data.
+    let mut church = client_at(&app, "st-peters.roomlog.test");
+    church.login("pat", "long enough").await;
+    let settings = church.ok("GET", "/api/settings", None).await;
+    assert_eq!((settings["church_name"].as_str(), settings["time_zone"].as_str()), (Some("St Peter's"), Some("Europe/London")));
+    assert!(!church.ok("GET", "/api/rooms", None).await.as_array().unwrap().is_empty());
+    assert_eq!(church.ok("GET", "/api/me", None).await["display_name"], "Pat Vicar");
+
+    // Mistakes above didn't count against the limit; creating churches does.
+    for address in ["second", "third"] {
+        main.ok("POST", "/api/platform/signup", Some(form(address, "long enough"))).await;
+    }
+    let (s, v) = main.call("POST", "/api/platform/signup", Some(form("fourth", "long enough"))).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{v}");
+
+    // Sign-up only exists on the main domain.
+    let (s, _) = church.call("POST", "/api/platform/signup", Some(form("other", "long enough"))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn sign_up_is_closed_by_default_and_absent_in_single_mode() {
+    let (app, _store, dir) = multi_server("closed");
+    let mut main = client_at(&app, "roomlog.test");
+    assert_eq!(main.ok("GET", "/api/platform/info", None).await["signup_open"], false);
+    let body = json!({"church_name": "X", "address": "xyz", "your_name": "X", "username": "x", "password": "long enough"});
+    assert_eq!(main.call("POST", "/api/platform/signup", Some(body)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(Client::new().call("GET", "/api/platform/info", None).await.0, StatusCode::NOT_FOUND);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn admins_can_export_a_working_copy() {
+    let mut c = Client::new();
+    c.login_admin().await;
+    c.ok("POST", "/api/rooms", Some(json!({"name": "Main Hall"}))).await;
+    let resp = c
+        .app
+        .clone()
+        .oneshot(Request::builder().uri("/api/export").header(header::COOKIE, c.cookie.clone().unwrap()).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.headers()[header::CONTENT_DISPOSITION].to_str().unwrap().starts_with("attachment; filename=\"roomlog-"));
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+
+    // It runs as a self-hosted database: same data and accounts, no sessions.
+    let path = std::env::temp_dir().join(format!("roomlog-export-test-{}.db", std::process::id()));
+    std::fs::write(&path, &bytes).unwrap();
+    let conn = db::open(path.to_str().unwrap()).unwrap();
+    let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(count("SELECT COUNT(*) FROM rooms"), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM users"), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM sessions"), 0);
+    drop(conn);
+    remove_db(&path);
+
+    // Only admins.
+    c.ok("POST", "/api/users", Some(json!({"username": "av", "display_name": "AV", "password": "long enough", "roles": ["av"], "active": true}))).await;
+    let mut av = c.same_system();
+    av.login("av", "long enough").await;
+    assert_eq!(av.call("GET", "/api/export", None).await.0, StatusCode::FORBIDDEN);
 }
