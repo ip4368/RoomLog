@@ -1,0 +1,316 @@
+//! Configuration from the environment, and the admin commands
+//! (`roomlog <command>`).
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use rand::seq::SliceRandom;
+
+use crate::auth::{self, Role};
+use crate::tenancy::{ChurchDb, DEFAULT_MAX_OPEN, Multi};
+use crate::{db, demo};
+
+pub enum Mode {
+    /// One church in one file (`DATABASE_PATH`): self-hosting, the default.
+    Single { db_path: String },
+    /// Many churches in `DATA_DIR`, told apart by subdomain of `BASE_DOMAIN`.
+    Multi { data_dir: PathBuf, base_domain: String, max_open: usize },
+}
+
+const DEFAULT_DB: &str = "roomlog.db";
+/// Database file used before the project was renamed from Quippy.
+const LEGACY_DB: &str = "quippy.db";
+
+/// Keep existing installs working: if only the pre-rename database exists,
+/// carry on using it rather than silently starting with an empty one.
+fn default_db_path() -> String {
+    let exists = |p: &str| Path::new(p).exists();
+    if !exists(DEFAULT_DB) && exists(LEGACY_DB) {
+        eprintln!("Using legacy database {LEGACY_DB}; rename it to {DEFAULT_DB} or set DATABASE_PATH");
+        return LEGACY_DB.into();
+    }
+    DEFAULT_DB.into()
+}
+
+pub fn mode_from_env() -> Result<Mode, String> {
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    let Some(data_dir) = var("DATA_DIR") else {
+        return Ok(Mode::Single { db_path: var("DATABASE_PATH").unwrap_or_else(default_db_path) });
+    };
+    if var("DATABASE_PATH").is_some() {
+        return Err("Set DATABASE_PATH (one church) or DATA_DIR (many churches), not both".into());
+    }
+    let base_domain = var("BASE_DOMAIN")
+        .ok_or("DATA_DIR is set, so RoomLog hosts many churches: set BASE_DOMAIN too (e.g. roomlog.example.org)")?;
+    let max_open = match var("MAX_OPEN_CHURCHES") {
+        Some(v) => v.trim().parse().map_err(|_| format!("MAX_OPEN_CHURCHES must be a number, not {v:?}"))?,
+        None => DEFAULT_MAX_OPEN,
+    };
+    Ok(Mode::Multi { data_dir: data_dir.into(), base_domain, max_open })
+}
+
+pub fn open_multi(data_dir: &Path, base_domain: &str, max_open: usize) -> Multi {
+    Multi::open(data_dir, base_domain, max_open).unwrap_or_else(|e| fail(e))
+}
+
+const USAGE: &str = "\
+Usage: roomlog [command]
+
+With no command, runs the server.
+
+  healthcheck                    Exit 0 if the server on BIND is up
+  backup <new-file>              Copy the database (safe while running)
+  seed-demo                      Load sample rooms, equipment and events into an empty database
+  reset-password <username>      Set a staff member's password (read from stdin)
+
+Hosting many churches (DATA_DIR and BASE_DOMAIN set): add --church <address> to
+the three commands above, and:
+
+  church list
+  church create <address> <name> [--demo] [--time-zone <zone>]
+                                 New church with an `admin` account (password from stdin)
+  church import <address> <file> <name>
+                                 New church from a self-hosted RoomLog database
+  church suspend <address>       Stop serving it (its data is kept)
+  church resume <address>
+  church delete <address> --yes  Remove it (a copy goes to DATA_DIR/trash)
+  migrate-all [--sample <n>] [--jobs <n>]
+                                 Upgrade every church's database now, rather than on first use
+";
+
+fn fail(msg: impl std::fmt::Display) -> ! {
+    eprintln!("{msg}");
+    std::process::exit(1);
+}
+
+fn usage_error(msg: &str) -> ! {
+    eprintln!("{msg}\n\n{USAGE}");
+    std::process::exit(2);
+}
+
+/// Removes `--name` from `args`; was it there?
+fn take_flag(args: &mut Vec<String>, name: &str) -> bool {
+    let before = args.len();
+    args.retain(|a| a != name);
+    args.len() != before
+}
+
+/// Removes `--name <value>` from `args`.
+fn take_opt(args: &mut Vec<String>, name: &str) -> Option<String> {
+    let i = args.iter().position(|a| a == name)?;
+    if i + 1 >= args.len() {
+        usage_error(&format!("{name} needs a value"));
+    }
+    let v = args.remove(i + 1);
+    args.remove(i);
+    Some(v)
+}
+
+fn read_password(prompt: &str) -> String {
+    eprint!("{prompt}");
+    let mut password = String::new();
+    if std::io::stdin().read_line(&mut password).is_err() {
+        std::process::exit(1);
+    }
+    password.trim_end_matches(['\r', '\n']).to_string()
+}
+
+/// Runs an admin command. `args` excludes the program name.
+pub fn run(mode: &Mode, mut args: Vec<String>) {
+    let church = take_opt(&mut args, "--church");
+    let cmd = args.first().cloned().unwrap_or_default();
+    match cmd.as_str() {
+        "help" | "--help" | "-h" => print!("{USAGE}"),
+        "backup" | "seed-demo" | "reset-password" => {
+            let (db, label) = church_db(mode, church.as_deref());
+            church_command(&cmd, &args[1..], &db, &label);
+        }
+        "church" | "migrate-all" => {
+            let Mode::Multi { data_dir, base_domain, max_open } = mode else {
+                fail(format!("`{cmd}` is for hosting many churches: set DATA_DIR and BASE_DOMAIN"));
+            };
+            if church.is_some() {
+                usage_error("--church doesn't apply here");
+            }
+            let m = open_multi(data_dir, base_domain, *max_open);
+            if cmd == "church" {
+                church_admin(&m, args.split_off(1));
+            } else {
+                migrate_all(&m, args.split_off(1));
+            }
+        }
+        other => usage_error(&format!("Unknown command {other:?}")),
+    }
+}
+
+/// The database a per-church command acts on.
+fn church_db(mode: &Mode, church: Option<&str>) -> (Arc<ChurchDb>, String) {
+    match (mode, church) {
+        (Mode::Single { db_path }, None) => {
+            let conn = db::open(db_path).unwrap_or_else(|e| fail(format!("Failed to open database {db_path}: {e}")));
+            (Arc::new(ChurchDb::new("", conn)), db_path.clone())
+        }
+        (Mode::Single { .. }, Some(_)) => fail("--church is for hosting many churches (DATA_DIR and BASE_DOMAIN)"),
+        (Mode::Multi { .. }, None) => usage_error("Which church? Add --church <address>"),
+        (Mode::Multi { data_dir, base_domain, max_open }, Some(slug)) => {
+            let m = open_multi(data_dir, base_domain, *max_open);
+            let row = m.find(slug).unwrap_or_else(|e| fail(e)).unwrap_or_else(|| fail(format!("No church called {slug}")));
+            let db = m.church(row.id).unwrap_or_else(|e| fail(e));
+            (db, format!("{slug}.{base_domain}"))
+        }
+    }
+}
+
+fn church_command(cmd: &str, args: &[String], db: &ChurchDb, label: &str) {
+    let conn = db.conn();
+    match cmd {
+        "backup" => {
+            let Some(dest) = args.first() else { usage_error("Usage: roomlog backup <new-file>") };
+            if Path::new(dest).exists() {
+                fail(format!("{dest} already exists; choose a new file name"));
+            }
+            // A consistent, compacted copy, even while the server is writing.
+            conn.execute("VACUUM INTO ?1", [dest]).unwrap_or_else(|e| fail(format!("Backup failed: {e}")));
+            println!("Backed up {label} to {dest}");
+        }
+        "seed-demo" => match demo::seed(&conn) {
+            Ok(true) => println!("Demo data loaded into {label}"),
+            Ok(false) => println!("{label} already has rooms; demo data not loaded"),
+            Err(e) => fail(format!("Failed to seed demo data: {e}")),
+        },
+        "reset-password" => {
+            let Some(username) = args.first() else { usage_error("Usage: roomlog reset-password <username>") };
+            let password = read_password(&format!("New password for {username}: "));
+            match auth::reset_password(&conn, username, &password) {
+                Ok(true) => println!("Password reset for {username}; the account is enabled."),
+                Ok(false) => fail(format!("No account called {username}")),
+                Err(e) => fail(e),
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn church_admin(m: &Multi, mut args: Vec<String>) {
+    let demo = take_flag(&mut args, "--demo");
+    let yes = take_flag(&mut args, "--yes");
+    let time_zone = take_opt(&mut args, "--time-zone");
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let slug = args.get(1).map(String::as_str);
+    let need_slug = || slug.unwrap_or_else(|| usage_error(&format!("Usage: roomlog church {sub} <address>")));
+    let url = |slug: &str| format!("https://{slug}.{}", m.base_domain());
+    match sub {
+        "list" => {
+            let rows = m.list().unwrap_or_else(|e| fail(e));
+            for r in &rows {
+                println!("{:<24} {:<10} {}  {}", r.slug, r.status, &r.created_at[..10.min(r.created_at.len())], r.name);
+            }
+            eprintln!("{} {}", rows.len(), if rows.len() == 1 { "church" } else { "churches" });
+        }
+        "create" => {
+            let slug = need_slug();
+            let name = args[2..].join(" ");
+            if name.trim().is_empty() {
+                usage_error("Usage: roomlog church create <address> <name>");
+            }
+            if let Some(tz) = &time_zone {
+                db::parse_time_zone(tz).unwrap_or_else(|e| fail(e));
+            }
+            // Check what we can before asking for a password.
+            crate::tenancy::check_slug(slug).unwrap_or_else(|e| fail(e));
+            if m.find(slug).unwrap_or_else(|e| fail(e)).is_some() {
+                fail(format!("{slug}.{} is already taken", m.base_domain()));
+            }
+            let password = read_password("Password for the new church's `admin` account: ");
+            let row = m
+                .create(slug, &name, |conn| {
+                    auth::create_user(conn, "admin", "Administrator", &password, &[Role::Admin]).map_err(|e| e.to_string())?;
+                    if let Some(tz) = &time_zone {
+                        db::set_setting(conn, "time_zone", tz.trim()).map_err(|e| e.to_string())?;
+                    }
+                    if demo {
+                        demo::seed(conn).map_err(|e| e.to_string())?;
+                    }
+                    Ok(())
+                })
+                .unwrap_or_else(|e| fail(e));
+            println!("Created {} at {}; log in at {}/admin/login as admin", row.name, url(&row.slug), url(&row.slug));
+        }
+        "import" => {
+            let slug = need_slug();
+            let (Some(file), name) = (args.get(2), args.get(3..).map(|a| a.join(" ")).unwrap_or_default()) else {
+                usage_error("Usage: roomlog church import <address> <file> <name>");
+            };
+            if name.trim().is_empty() {
+                usage_error("Usage: roomlog church import <address> <file> <name>");
+            }
+            let row = m.import(slug, &name, Path::new(file)).unwrap_or_else(|e| fail(e));
+            println!("Imported {file} as {} at {}; staff log in with their existing accounts", row.name, url(&row.slug));
+        }
+        "suspend" | "resume" => {
+            let slug = need_slug();
+            m.set_status(slug, if sub == "suspend" { "suspended" } else { "active" }).unwrap_or_else(|e| fail(e));
+            println!("{} {slug}", if sub == "suspend" { "Suspended" } else { "Resumed" });
+        }
+        "delete" => {
+            let slug = need_slug();
+            if !yes {
+                fail(format!("This removes {slug} from the server. Add --yes if you're sure (a copy is kept in the trash)."));
+            }
+            let copy = m.delete(slug).unwrap_or_else(|e| fail(e));
+            println!("Deleted {slug}; a copy is in {}", copy.display());
+        }
+        _ => usage_error("Usage: roomlog church list|create|import|suspend|resume|delete ..."),
+    }
+}
+
+/// Opens (and so upgrades) every church's database. Safe while the server runs.
+fn migrate_all(m: &Multi, mut args: Vec<String>) {
+    let num = |args: &mut Vec<String>, name: &str| {
+        take_opt(args, name).map(|v| v.parse::<usize>().unwrap_or_else(|_| usage_error(&format!("{name} needs a number"))))
+    };
+    let sample = num(&mut args, "--sample");
+    let jobs = num(&mut args, "--jobs").unwrap_or(4).max(1);
+    if !args.is_empty() {
+        usage_error("Usage: roomlog migrate-all [--sample <n>] [--jobs <n>]");
+    }
+    let mut churches = m.list().unwrap_or_else(|e| fail(e));
+    if let Some(n) = sample {
+        churches.shuffle(&mut rand::thread_rng());
+        churches.truncate(n);
+    }
+    let total = churches.len();
+    let done = AtomicUsize::new(0);
+    let failed = std::sync::Mutex::new(Vec::new());
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..jobs {
+            s.spawn(|| {
+                while let Some(c) = churches.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    // Opened here, then closed straight away (not kept in memory).
+                    if let Err(e) = m.church(c.id).map(|_| m.forget(c.id)) {
+                        failed.lock().unwrap().push(format!("{}: {e}", c.slug));
+                    }
+                    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n % 500 == 0 || n == total {
+                        eprintln!("{n}/{total}");
+                    }
+                }
+            });
+        }
+    });
+    let failed = failed.into_inner().unwrap();
+    for f in &failed {
+        eprintln!("FAILED {f}");
+    }
+    println!(
+        "{} of {total} churches are at schema version {}{}",
+        total - failed.len(),
+        db::schema_version(),
+        if failed.is_empty() { String::new() } else { format!("; {} failed (above)", failed.len()) }
+    );
+    if !failed.is_empty() {
+        std::process::exit(1);
+    }
+}

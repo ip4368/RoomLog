@@ -2,15 +2,30 @@
 //!
 //! Every church has its own SQLite file; nothing in a church's database knows
 //! about other churches. In single mode (self-hosting one church, the default)
-//! there is exactly one. See docs/scaling-and-deployment.md.
+//! there is exactly one. In multi mode, churches live in `DATA_DIR`, are listed
+//! in a small control database, and are told apart by subdomain:
+//! `stmarys.<BASE_DOMAIN>`. See docs/scaling-and-deployment.md.
+//!
+//! ```text
+//! DATA_DIR/
+//!   control.db          which churches exist (no church data)
+//!   churches/<id>.db    one per church, named by id so a slug can be reused or renamed
+//!   backups/            copies made before upgrades (newest two per church)
+//!   trash/              copies of deleted churches
+//! ```
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use axum::extract::FromRequestParts;
+use axum::http::header;
 use axum::http::request::Parts;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
 
 use crate::api::{ApiError, AppState};
+use crate::db;
 
 /// One church's database. There is at most one per church per process: the
 /// mutex is what makes "check, then write" sequences (e.g. approving a booking
@@ -37,13 +52,26 @@ impl ChurchDb {
 pub enum Store {
     /// One church, whatever the request's host name.
     Single(Arc<ChurchDb>),
+    /// Many churches, one file each.
+    Multi(Multi),
 }
 
 impl Store {
-    /// The church a request is for, from its `Host` header.
-    fn for_request(&self, _parts: &Parts) -> Result<Arc<ChurchDb>, ApiError> {
+    /// The church a request is for, from its host name.
+    fn for_request(&self, parts: &Parts) -> Result<Arc<ChurchDb>, ApiError> {
         match self {
             Store::Single(db) => Ok(db.clone()),
+            Store::Multi(m) => match m.site(request_host(parts)) {
+                Site::Church(slug) => m.church_for_request(&slug),
+                Site::Platform | Site::Unknown => Err(no_church()),
+            },
+        }
+    }
+
+    pub fn multi(&self) -> Option<&Multi> {
+        match self {
+            Store::Multi(m) => Some(m),
+            Store::Single(_) => None,
         }
     }
 
@@ -51,14 +79,432 @@ impl Store {
     pub fn ready(&self) -> rusqlite::Result<()> {
         match self {
             Store::Single(db) => db.conn().query_row("SELECT 1", [], |_| Ok(())),
+            Store::Multi(m) => m.control().query_row("SELECT 1", [], |_| Ok(())),
         }
     }
 
     /// Before exiting: fold write-ahead logs back into the database files.
     pub fn checkpoint(&self) -> rusqlite::Result<()> {
+        const SQL: &str = "PRAGMA wal_checkpoint(TRUNCATE)";
         match self {
-            Store::Single(db) => db.conn().execute_batch("PRAGMA wal_checkpoint(TRUNCATE)"),
+            Store::Single(db) => db.conn().execute_batch(SQL),
+            Store::Multi(m) => {
+                for db in m.open_churches() {
+                    db.conn().execute_batch(SQL)?;
+                }
+                m.control().execute_batch(SQL)
+            }
         }
+    }
+}
+
+fn no_church() -> ApiError {
+    ApiError::not_found_msg("There's no church at this address")
+}
+
+/// The host the client asked for: the URI authority (HTTP/2) or `Host`.
+fn request_host(parts: &Parts) -> &str {
+    parts
+        .uri
+        .host()
+        .or_else(|| parts.headers.get(header::HOST).and_then(|h| h.to_str().ok()))
+        .unwrap_or("")
+}
+
+/// What a host name points at, in multi mode.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Site {
+    /// `BASE_DOMAIN` itself (or `www.`): sign-up and information.
+    Platform,
+    /// `<slug>.BASE_DOMAIN`.
+    Church(String),
+    Unknown,
+}
+
+pub fn site_for_host(host: &str, base_domain: &str) -> Site {
+    // Drop the port; IPv6 literals ("[::1]:8080") are never a church.
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.starts_with('[') {
+        return Site::Unknown;
+    }
+    let host = host.rsplit_once(':').map_or(host.as_str(), |(h, _)| h);
+    if host == base_domain || host.strip_prefix("www.") == Some(base_domain) {
+        return Site::Platform;
+    }
+    match host.strip_suffix(base_domain).and_then(|h| h.strip_suffix('.')) {
+        Some(label) if check_slug(label).is_ok() => Site::Church(label.to_string()),
+        _ => Site::Unknown,
+    }
+}
+
+/// Subdomains that aren't churches, now or later.
+const RESERVED_SLUGS: &[&str] = &[
+    "www", "api", "app", "admin", "administrator", "root", "mail", "email", "smtp", "imap", "pop", "ftp", "static",
+    "assets", "cdn", "media", "status", "docs", "help", "support", "blog", "news", "about", "login", "logout",
+    "signup", "register", "account", "accounts", "billing", "pay", "dashboard", "console", "control", "internal",
+    "dev", "test", "staging", "demo", "example", "roomlog", "router", "node", "ns1", "ns2", "localhost",
+];
+
+/// Subdomain rules: 3–40 of a–z, 0–9 and single hyphens, not at the ends.
+pub fn check_slug(slug: &str) -> Result<(), String> {
+    let ok_chars = slug.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if !(3..=40).contains(&slug.len()) || !ok_chars || slug.starts_with('-') || slug.ends_with('-') || slug.contains("--")
+    {
+        return Err("The address must be 3 to 40 lowercase letters, digits and single hyphens (e.g. st-marys)".into());
+    }
+    if RESERVED_SLUGS.contains(&slug) {
+        return Err(format!("\"{slug}\" is reserved; please choose another address"));
+    }
+    Ok(())
+}
+
+const CONTROL_SCHEMA: &str = "
+PRAGMA journal_mode = WAL;
+CREATE TABLE IF NOT EXISTS churches (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,  -- never reused: ids name the files
+    slug        TEXT NOT NULL UNIQUE,
+    name        TEXT NOT NULL,
+    -- 'creating': being set up, not visible yet.
+    status      TEXT NOT NULL DEFAULT 'creating' CHECK (status IN ('creating', 'active', 'suspended')),
+    created_at  TEXT NOT NULL
+);
+";
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ChurchRow {
+    pub id: i64,
+    pub slug: String,
+    pub name: String,
+    pub status: String,
+    pub created_at: String,
+}
+
+/// Default for `MAX_OPEN_CHURCHES`.
+pub const DEFAULT_MAX_OPEN: usize = 1000;
+/// Pre-upgrade copies kept per church.
+const BACKUPS_KEPT: usize = 2;
+
+struct Entry {
+    /// Held while the church is being opened, so it's only opened once.
+    cell: Arc<Mutex<Option<Arc<ChurchDb>>>>,
+    last_used: u64,
+}
+
+impl Entry {
+    /// Nobody is opening or using it, so closing it can't lead to a second
+    /// connection to the same church. Call with the `open` lock held: that's
+    /// the only place `cell` is cloned.
+    fn is_idle(&self) -> bool {
+        Arc::strong_count(&self.cell) == 1
+            && self.cell.try_lock().is_ok_and(|slot| slot.as_ref().is_none_or(|db| Arc::strong_count(db) == 1))
+    }
+}
+
+pub struct Multi {
+    data_dir: PathBuf,
+    base_domain: String,
+    control: Mutex<Connection>,
+    open: Mutex<OpenChurches>,
+    max_open: usize,
+}
+
+#[derive(Default)]
+struct OpenChurches {
+    by_id: HashMap<i64, Entry>,
+    clock: u64,
+}
+
+impl Multi {
+    /// Opens (creating if needed) the data directory.
+    pub fn open(data_dir: impl Into<PathBuf>, base_domain: &str, max_open: usize) -> Result<Multi, String> {
+        let data_dir = data_dir.into();
+        for sub in ["churches", "backups", "trash"] {
+            let d = data_dir.join(sub);
+            std::fs::create_dir_all(&d).map_err(|e| format!("Can't create {}: {e}", d.display()))?;
+        }
+        let path = data_dir.join("control.db");
+        let control = (|| {
+            let c = Connection::open(&path)?;
+            c.busy_timeout(std::time::Duration::from_secs(5))?;
+            c.execute_batch(CONTROL_SCHEMA)?;
+            Ok::<_, rusqlite::Error>(c)
+        })()
+        .map_err(|e| format!("Can't open {}: {e}", path.display()))?;
+        let base_domain = base_domain.trim().trim_matches('.').to_ascii_lowercase();
+        if base_domain.is_empty() {
+            return Err("BASE_DOMAIN must be set in multi-church mode (e.g. roomlog.example.org)".into());
+        }
+        Ok(Multi {
+            data_dir,
+            base_domain,
+            control: Mutex::new(control),
+            open: Mutex::default(),
+            max_open: max_open.max(1),
+        })
+    }
+
+    pub fn base_domain(&self) -> &str {
+        &self.base_domain
+    }
+
+    pub fn site(&self, host: &str) -> Site {
+        site_for_host(host, &self.base_domain)
+    }
+
+    fn control(&self) -> MutexGuard<'_, Connection> {
+        self.control.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn church_path(&self, id: i64) -> PathBuf {
+        self.data_dir.join("churches").join(format!("{id}.db"))
+    }
+
+    pub fn find(&self, slug: &str) -> rusqlite::Result<Option<ChurchRow>> {
+        self.control()
+            .query_row(
+                "SELECT id, slug, name, status, created_at FROM churches WHERE slug = ?1",
+                [slug],
+                row_to_church,
+            )
+            .optional()
+    }
+
+    pub fn list(&self) -> rusqlite::Result<Vec<ChurchRow>> {
+        let conn = self.control();
+        let mut stmt = conn.prepare("SELECT id, slug, name, status, created_at FROM churches ORDER BY slug")?;
+        stmt.query_map([], row_to_church)?.collect()
+    }
+
+    /// Looks the church up on every request, so a suspension (e.g. from the
+    /// CLI, another process) takes effect immediately.
+    fn church_for_request(&self, slug: &str) -> Result<Arc<ChurchDb>, ApiError> {
+        let row = self.find(slug)?.ok_or_else(no_church)?;
+        match row.status.as_str() {
+            "active" => {}
+            "suspended" => {
+                return Err(ApiError::forbidden("This church's RoomLog is suspended. Please contact the church office."));
+            }
+            _ => return Err(no_church()),
+        }
+        self.church(row.id).map_err(|e| {
+            tracing::error!(church = row.id, "can't open church database: {e}");
+            ApiError::unavailable("This church's RoomLog can't be opened right now. Please try again later.")
+        })
+    }
+
+    /// A church's database, opening (and upgrading) it if needed.
+    pub fn church(&self, id: i64) -> Result<Arc<ChurchDb>, String> {
+        let cell = {
+            let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+            open.clock += 1;
+            let clock = open.clock;
+            let e = open.by_id.entry(id).or_insert_with(|| Entry { cell: Arc::default(), last_used: 0 });
+            e.last_used = clock;
+            e.cell.clone()
+        };
+        let mut slot = cell.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(db) = &*slot {
+            return Ok(db.clone());
+        }
+        let db = Arc::new(ChurchDb::new(id.to_string(), self.open_file(id)?));
+        *slot = Some(db.clone());
+        drop(slot);
+        drop(cell);
+        self.evict_idle();
+        Ok(db)
+    }
+
+    fn open_file(&self, id: i64) -> Result<Connection, String> {
+        let path = self.church_path(id);
+        // Never create one by accident: a listed church without a file is a fault.
+        if !path.exists() {
+            return Err(format!("{} is missing", path.display()));
+        }
+        let backups = self.data_dir.join("backups");
+        let conn = db::open_with_backup(&path.to_string_lossy(), |v| {
+            backups.join(format!("{id}.v{v}-backup-{}.db", db::backup_stamp())).to_string_lossy().into_owned()
+        })
+        .map_err(|e| e.to_string())?;
+        prune_backups(&backups, id);
+        Ok(conn)
+    }
+
+    /// Closes the least recently used churches beyond `max_open`, but never
+    /// one that is in use or being opened (that could mean two connections to
+    /// one church).
+    fn evict_idle(&self) {
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        if open.by_id.len() <= self.max_open {
+            return;
+        }
+        // Evict down to 90%, so this runs once per many opens.
+        let target = self.max_open * 9 / 10;
+        let mut idle: Vec<(u64, i64)> =
+            open.by_id.iter().filter(|(_, e)| e.is_idle()).map(|(&id, e)| (e.last_used, id)).collect();
+        idle.sort_unstable();
+        let excess = open.by_id.len().saturating_sub(target);
+        for (_, id) in idle.into_iter().take(excess) {
+            open.by_id.remove(&id);
+        }
+    }
+
+    /// Closes a church's database now, unless something is using it.
+    pub fn forget(&self, id: i64) {
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        if open.by_id.get(&id).is_some_and(Entry::is_idle) {
+            open.by_id.remove(&id);
+        }
+    }
+
+    fn open_churches(&self) -> Vec<Arc<ChurchDb>> {
+        let open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        open.by_id.values().filter_map(|e| e.cell.try_lock().ok().and_then(|s| s.clone())).collect()
+    }
+
+    #[cfg(test)]
+    fn open_count(&self) -> usize {
+        self.open.lock().unwrap().by_id.len()
+    }
+
+    /// Adds a church: its control row and a fresh database, which `setup` fills
+    /// in (first admin, settings). Keep `setup` quick: hash passwords first.
+    pub fn create(
+        &self,
+        slug: &str,
+        name: &str,
+        setup: impl FnOnce(&Connection) -> Result<(), String>,
+    ) -> Result<ChurchRow, String> {
+        self.add(slug, name, |path| {
+            let conn = db::open(path).map_err(|e| e.to_string())?;
+            db::set_setting(&conn, "church_name", name.trim()).map_err(|e| e.to_string())?;
+            setup(&conn)?;
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").map_err(|e| e.to_string())
+        })
+    }
+
+    /// Adds a church from an existing RoomLog database file (e.g. a self-hosted
+    /// one): a consistent copy, upgraded to this version.
+    pub fn import(&self, slug: &str, name: &str, source: &Path) -> Result<ChurchRow, String> {
+        let src = Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| format!("Can't open {}: {e}", source.display()))?;
+        let tables: i64 = src
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('settings', 'rooms', 'events')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if tables != 3 {
+            return Err(format!("{} isn't a RoomLog database", source.display()));
+        }
+        let version: i64 = src.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        if usize::try_from(version).unwrap_or(usize::MAX) > db::schema_version() {
+            return Err(format!("{} is from a newer RoomLog; upgrade this server first", source.display()));
+        }
+        let backups = self.data_dir.join("backups");
+        self.add(slug, name, |path| {
+            src.execute("VACUUM INTO ?1", [path]).map_err(|e| format!("Copying failed: {e}"))?;
+            let conn = db::open_with_backup(path, |v| {
+                backups.join(format!("import-{slug}.v{v}-backup-{}.db", db::backup_stamp())).to_string_lossy().into_owned()
+            })
+            .map_err(|e| format!("Upgrading the copy failed: {e}"))?;
+            // Sessions from the old server mean nothing here.
+            conn.execute("DELETE FROM sessions", []).map_err(|e| e.to_string())?;
+            conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES ('church_name', ?1)", [name.trim()])
+                .map_err(|e| e.to_string())?;
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").map_err(|e| e.to_string())
+        })
+    }
+
+    /// Lists the church as `creating` (invisible to requests), lets `make`
+    /// build its file, then makes it active. If anything fails, nothing is
+    /// left behind. The control database isn't locked while `make` runs.
+    fn add(&self, slug: &str, name: &str, make: impl FnOnce(&str) -> Result<(), String>) -> Result<ChurchRow, String> {
+        check_slug(slug)?;
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("The church name is required".into());
+        }
+        let created_at = db::fmt_dt(chrono::Utc::now().naive_utc());
+        let inserted = self
+            .control()
+            .execute("INSERT INTO churches(slug, name, created_at) VALUES (?1, ?2, ?3)", params![slug, name, created_at]);
+        let id = match inserted {
+            Ok(_) => self.control().query_row("SELECT id FROM churches WHERE slug = ?1", [slug], |r| r.get::<_, i64>(0)),
+            Err(rusqlite::Error::SqliteFailure(f, _)) if f.code == rusqlite::ErrorCode::ConstraintViolation => {
+                return Err(format!("{slug}.{} is already taken", self.base_domain));
+            }
+            Err(e) => Err(e),
+        }
+        .map_err(|e| e.to_string())?;
+        let path = self.church_path(id);
+        let made = if path.exists() { Err(format!("{} already exists", path.display())) } else { make(&path.to_string_lossy()) };
+        let activated = made.and_then(|()| {
+            self.control()
+                .execute("UPDATE churches SET status = 'active' WHERE id = ?1", [id])
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        });
+        if let Err(e) = activated {
+            let _ = self.control().execute("DELETE FROM churches WHERE id = ?1", [id]);
+            remove_db_files(&path);
+            return Err(e);
+        }
+        Ok(ChurchRow { id, slug: slug.into(), name: name.into(), status: "active".into(), created_at })
+    }
+
+    pub fn set_status(&self, slug: &str, status: &str) -> Result<(), String> {
+        let n = self
+            .control()
+            .execute("UPDATE churches SET status = ?1 WHERE slug = ?2", params![status, slug])
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err(format!("No church called {slug}"));
+        }
+        Ok(())
+    }
+
+    /// Removes a church. A copy is kept in `trash/`; the slug can then be reused.
+    pub fn delete(&self, slug: &str) -> Result<PathBuf, String> {
+        let row = self.find(slug).map_err(|e| e.to_string())?.ok_or_else(|| format!("No church called {slug}"))?;
+        let path = self.church_path(row.id);
+        let copy = self.data_dir.join("trash").join(format!("{}-{}-{}.db", row.id, row.slug, db::backup_stamp()));
+        if path.exists() {
+            let conn = Connection::open(&path).map_err(|e| e.to_string())?;
+            conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;
+            conn.execute("VACUUM INTO ?1", [copy.to_string_lossy()]).map_err(|e| format!("Couldn't copy it to the trash: {e}"))?;
+        }
+        self.control().execute("DELETE FROM churches WHERE id = ?1", [row.id]).map_err(|e| e.to_string())?;
+        self.open.lock().unwrap_or_else(|e| e.into_inner()).by_id.remove(&row.id);
+        remove_db_files(&path);
+        Ok(copy)
+    }
+}
+
+fn row_to_church(r: &rusqlite::Row) -> rusqlite::Result<ChurchRow> {
+    Ok(ChurchRow { id: r.get(0)?, slug: r.get(1)?, name: r.get(2)?, status: r.get(3)?, created_at: r.get(4)? })
+}
+
+fn remove_db_files(path: &Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.as_os_str().to_owned();
+        p.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(p));
+    }
+}
+
+/// Keeps the newest `BACKUPS_KEPT` pre-upgrade copies of a church.
+fn prune_backups(dir: &Path, id: i64) {
+    let prefix = format!("{id}.v");
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut copies: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    copies.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    for (_, p) in copies.into_iter().skip(BACKUPS_KEPT) {
+        let _ = std::fs::remove_file(p);
     }
 }
 
@@ -85,5 +531,106 @@ impl FromRequestParts<AppState> for Church {
         let church = Church(state.store.for_request(parts)?);
         parts.extensions.insert(church.clone());
         Ok(church)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hosts_map_to_sites() {
+        let site = |h: &str| site_for_host(h, "roomlog.test");
+        assert_eq!(site("roomlog.test"), Site::Platform);
+        assert_eq!(site("www.roomlog.test:8080"), Site::Platform);
+        assert_eq!(site("St-Marys.RoomLog.test."), Site::Church("st-marys".into()));
+        assert_eq!(site("st-marys.roomlog.test:443"), Site::Church("st-marys".into()));
+        assert_eq!(site("a.b.roomlog.test"), Site::Unknown, "one label only");
+        assert_eq!(site("evilroomlog.test"), Site::Unknown);
+        assert_eq!(site("st-marys.other.test"), Site::Unknown);
+        assert_eq!(site("api.roomlog.test"), Site::Unknown, "reserved");
+        assert_eq!(site("[::1]:8080"), Site::Unknown);
+        assert_eq!(site(""), Site::Unknown);
+    }
+
+    #[test]
+    fn slugs() {
+        assert!(check_slug("st-marys").is_ok());
+        assert!(check_slug("grace2").is_ok());
+        for bad in ["ab", "-abc", "abc-", "a--b", "St-Marys", "st marys", "st.marys", "admin", &"x".repeat(41)] {
+            assert!(check_slug(bad).is_err(), "{bad}");
+        }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("roomlog-tenancy-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn create_suspend_delete_and_reuse_a_slug() {
+        let dir = temp_dir("lifecycle");
+        let m = Multi::open(&dir, "roomlog.test", 10).unwrap();
+        let a = m.create("grace", "Grace Church", |_| Ok(())).unwrap();
+        assert!(m.create("grace", "Another", |_| Ok(())).unwrap_err().contains("already taken"));
+        assert!(m.church_path(a.id).exists());
+        let db = m.church(a.id).unwrap();
+        assert_eq!(db::get_settings(&db.conn()).unwrap().church_name, "Grace Church");
+
+        // A failing setup leaves neither a row nor a file.
+        assert!(m.create("broken", "Broken", |_| Err("nope".into())).is_err());
+        assert!(m.find("broken").unwrap().is_none());
+        assert_eq!(std::fs::read_dir(dir.join("churches")).unwrap().filter(|e| {
+            e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".db")
+        }).count(), 1);
+
+        m.set_status("grace", "suspended").unwrap();
+        assert_eq!(m.find("grace").unwrap().unwrap().status, "suspended");
+        m.set_status("grace", "active").unwrap();
+
+        drop(db);
+        let copy = m.delete("grace").unwrap();
+        assert!(copy.exists() && !m.church_path(a.id).exists());
+        // The slug is free again, and gets a new file: never the old church's.
+        let b = m.create("grace", "Grace Again", |_| Ok(())).unwrap();
+        assert_ne!(a.id, b.id);
+        assert_eq!(db::get_settings(&m.church(b.id).unwrap().conn()).unwrap().church_name, "Grace Again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn idle_churches_are_closed_but_not_ones_in_use() {
+        let dir = temp_dir("evict");
+        let m = Multi::open(&dir, "roomlog.test", 5).unwrap();
+        let ids: Vec<i64> = (0..8).map(|i| m.create(&format!("church{i}"), "C", |_| Ok(())).unwrap().id).collect();
+        let held = m.church(ids[0]).unwrap();
+        for &id in &ids[1..] {
+            m.church(id).unwrap();
+        }
+        assert!(m.open_count() <= 5, "{}", m.open_count());
+        // The one in use is still the same connection.
+        assert!(Arc::ptr_eq(&held, &m.church(ids[0]).unwrap()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_a_self_hosted_database() {
+        let dir = temp_dir("import");
+        let m = Multi::open(&dir, "roomlog.test", 10).unwrap();
+        let src = dir.join("selfhosted.db");
+        {
+            let conn = db::open(&src.to_string_lossy()).unwrap();
+            conn.execute("INSERT INTO rooms(name) VALUES ('Main Hall')", []).unwrap();
+        }
+        let row = m.import("imported", "Imported", &src).unwrap();
+        let db = m.church(row.id).unwrap();
+        let rooms: i64 = db.conn().query_row("SELECT COUNT(*) FROM rooms", [], |r| r.get(0)).unwrap();
+        assert_eq!(rooms, 1);
+
+        std::fs::write(dir.join("junk.db"), b"not a database").unwrap();
+        assert!(m.import("junk", "Junk", &dir.join("junk.db")).is_err());
+        assert!(m.find("junk").unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

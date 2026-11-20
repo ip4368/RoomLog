@@ -63,7 +63,13 @@ impl ApiError {
         ApiError(StatusCode::BAD_REQUEST, msg.into(), None)
     }
     pub fn not_found() -> Self {
-        ApiError(StatusCode::NOT_FOUND, "Not found".into(), None)
+        Self::not_found_msg("Not found")
+    }
+    pub fn not_found_msg(msg: impl Into<String>) -> Self {
+        ApiError(StatusCode::NOT_FOUND, msg.into(), None)
+    }
+    pub fn unavailable(msg: impl Into<String>) -> Self {
+        ApiError(StatusCode::SERVICE_UNAVAILABLE, msg.into(), None)
     }
     pub fn unauthorized() -> Self {
         Self::unauthorized_msg("Please log in")

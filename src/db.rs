@@ -315,18 +315,32 @@ pub fn load_catalog(conn: &Connection) -> rusqlite::Result<Catalog> {
     Ok(cat)
 }
 
+/// Opens (creating if needed) and upgrades a church database. Before an
+/// upgrade, a copy is saved next to it as `<path>.v<version>-backup-<time>`.
 pub fn open(path: &str) -> rusqlite::Result<Connection> {
+    open_with_backup(path, |version| format!("{path}.v{version}-backup-{}", backup_stamp()))
+}
+
+/// `open`, with the pre-upgrade copy saved where `backup_path(version)` says.
+pub fn open_with_backup(path: &str, backup_path: impl Fn(i64) -> String) -> rusqlite::Result<Connection> {
     let mut conn = Connection::open(path)?;
-    backup_before_upgrade(&conn, path)?;
+    // Other processes (the CLI next to a running server) may hold the lock
+    // briefly; wait rather than fail.
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    backup_before_upgrade(&conn, path, backup_path)?;
     conn.execute_batch(SCHEMA)?;
     migrate(&mut conn)?;
     Ok(conn)
 }
 
+pub fn backup_stamp() -> String {
+    chrono::Local::now().format("%Y%m%d-%H%M%S").to_string()
+}
+
 /// Some upgrades can't be undone (migration 3 drops a column), so before an
-/// existing database is migrated it is copied to `<path>.v<version>-backup-<time>`.
-/// If the copy fails, nothing is migrated.
-fn backup_before_upgrade(conn: &Connection, path: &str) -> rusqlite::Result<()> {
+/// existing database is migrated it is copied. If the copy fails, nothing is
+/// migrated.
+fn backup_before_upgrade(conn: &Connection, path: &str, backup_path: impl Fn(i64) -> String) -> rusqlite::Result<()> {
     if path.is_empty() || path == ":memory:" {
         return Ok(());
     }
@@ -335,10 +349,15 @@ fn backup_before_upgrade(conn: &Connection, path: &str) -> rusqlite::Result<()> 
     if !has_data || usize::try_from(version).unwrap_or(0) >= MIGRATIONS.len() {
         return Ok(());
     }
-    let dest = format!("{path}.v{version}-backup-{}", chrono::Local::now().format("%Y%m%d-%H%M%S"));
+    let dest = backup_path(version);
     conn.execute("VACUUM INTO ?1", [&dest])?;
     tracing::info!("Upgrading {path} from schema version {version}; a copy of the old database is in {dest}");
     Ok(())
+}
+
+/// The schema version this build upgrades databases to.
+pub fn schema_version() -> usize {
+    MIGRATIONS.len()
 }
 
 fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
@@ -357,7 +376,12 @@ pub fn open_at_version(path: &str, version: usize) -> rusqlite::Result<Connectio
 fn migrate_to(conn: &mut Connection, target: usize) -> rusqlite::Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     for (i, sql) in (1..).zip(MIGRATIONS.iter().take(target)).skip(usize::try_from(version).unwrap_or(0)) {
-        let tx = conn.transaction()?;
+        // Take the write lock first, then re-check: another process may have
+        // applied this step since the version was read.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? >= i64::from(i) {
+            continue;
+        }
         tx.execute_batch(sql)?;
         tx.pragma_update(None, "user_version", i64::from(i))?;
         tx.commit()?;

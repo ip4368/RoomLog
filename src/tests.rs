@@ -14,6 +14,8 @@ use crate::{api, app, db};
 struct Client {
     app: Router,
     cookie: Option<String>,
+    /// Sent as `Host` (multi-church mode).
+    host: Option<String>,
 }
 
 impl Client {
@@ -21,12 +23,12 @@ impl Client {
     fn new() -> Self {
         let conn = db::open(":memory:").unwrap();
         auth::create_user(&conn, "admin", "Admin", "correct horse", &[Role::Admin]).unwrap();
-        Client { app: app(api::AppState::new(conn, false)), cookie: None }
+        Client { app: app(api::AppState::new(conn, false)), cookie: None, host: None }
     }
 
     /// Another session against the same system (e.g. a second staff member).
     fn same_system(&self) -> Self {
-        Client { app: self.app.clone(), cookie: None }
+        Client { app: self.app.clone(), cookie: None, host: self.host.clone() }
     }
 
     async fn login(&mut self, username: &str, password: &str) {
@@ -51,6 +53,9 @@ impl Client {
         headers: &[(&str, &str)],
     ) -> (StatusCode, header::HeaderMap, Value) {
         let mut req = Request::builder().method(method).uri(path);
+        if let Some(h) = &self.host {
+            req = req.header(header::HOST, h);
+        }
         for (k, v) in headers {
             req = req.header(*k, *v);
         }
@@ -1059,4 +1064,64 @@ async fn public_submissions_are_rate_limited() {
     assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "loan and booking requests share a budget");
     let (s, _, _) = post_from(&mut c, "6.6.6.6", "/api/public/requests", json!({})).await;
     assert_ne!(s, StatusCode::TOO_MANY_REQUESTS);
+}
+
+/// A multi-church server in a temporary directory with churches `grace` and
+/// `hope`, each with an `admin` account (`correct horse`).
+fn multi_server(name: &str) -> (Router, std::sync::Arc<crate::tenancy::Store>, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("roomlog-multi-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let m = crate::tenancy::Multi::open(&dir, "roomlog.test", 100).unwrap();
+    for (slug, church) in [("grace", "Grace Church"), ("hope", "Hope Chapel")] {
+        m.create(slug, church, |conn| {
+            auth::create_user(conn, "admin", "Admin", "correct horse", &[Role::Admin]).map(|_| ()).map_err(|e| e.to_string())
+        })
+        .unwrap();
+    }
+    let state = api::AppState::with_store(crate::tenancy::Store::Multi(m), false);
+    let store = state.store.clone();
+    (app(state), store, dir)
+}
+
+fn client_at(app: &Router, host: &str) -> Client {
+    Client { app: app.clone(), cookie: None, host: Some(host.into()) }
+}
+
+#[tokio::test]
+async fn churches_are_found_by_subdomain_and_kept_apart() {
+    let (app, store, dir) = multi_server("apart");
+    let mut grace = client_at(&app, "grace.roomlog.test");
+    let mut hope = client_at(&app, "hope.roomlog.test:8080");
+
+    assert_eq!(grace.ok("GET", "/api/public/info", None).await["church_name"], "Grace Church");
+    assert_eq!(hope.ok("GET", "/api/public/info", None).await["church_name"], "Hope Chapel");
+
+    grace.login_admin().await;
+    hope.login_admin().await;
+    grace.ok("POST", "/api/rooms", Some(json!({"name": "Grace Hall"}))).await;
+    let rooms = hope.ok("GET", "/api/rooms", None).await;
+    assert_eq!(rooms, json!([]), "one church never sees another's data");
+
+    // A session belongs to one church: sent to another, it's not a login.
+    let mut stolen = client_at(&app, "hope.roomlog.test");
+    stolen.cookie = grace.cookie.clone();
+    assert_eq!(stolen.call("GET", "/api/rooms", None).await.0, StatusCode::UNAUTHORIZED);
+
+    // Hosts that aren't a church.
+    for host in ["nowhere.roomlog.test", "roomlog.test", "grace.elsewhere.test", "api.roomlog.test"] {
+        let (s, v) = client_at(&app, host).call("GET", "/api/public/info", None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{host}: {v}");
+    }
+    // Health checks don't depend on a church.
+    assert_eq!(client_at(&app, "roomlog.test").call("GET", "/readyz", None).await.0, StatusCode::OK);
+
+    // Suspension takes effect on the next request, sessions or not.
+    let m = store.multi().unwrap();
+    m.set_status("grace", "suspended").unwrap();
+    let (s, v) = grace.call("GET", "/api/rooms", None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("suspended"));
+    m.set_status("grace", "active").unwrap();
+    assert_eq!(grace.ok("GET", "/api/rooms", None).await[0]["name"], "Grace Hall");
+    let _ = std::fs::remove_dir_all(&dir);
 }

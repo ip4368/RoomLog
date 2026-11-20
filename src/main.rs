@@ -1,6 +1,7 @@
 mod api;
 mod auth;
 mod bookings;
+mod cli;
 mod clash;
 mod db;
 mod demo;
@@ -12,6 +13,7 @@ mod tenancy;
 mod tests;
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Request, State};
@@ -144,21 +146,6 @@ async fn shutdown_signal() {
     tracing::info!("Shutting down: finishing requests in progress");
 }
 
-const DEFAULT_DB: &str = "roomlog.db";
-/// Database file used before the project was renamed from Quippy.
-const LEGACY_DB: &str = "quippy.db";
-
-/// Keep existing installs working: if only the pre-rename database exists,
-/// carry on using it rather than silently starting with an empty one.
-fn default_db_path() -> String {
-    let exists = |p: &str| std::path::Path::new(p).exists();
-    if !exists(DEFAULT_DB) && exists(LEGACY_DB) {
-        eprintln!("Using legacy database {LEGACY_DB}; rename it to {DEFAULT_DB} or set DATABASE_PATH");
-        return LEGACY_DB.into();
-    }
-    DEFAULT_DB.into()
-}
-
 /// On first start there are no staff accounts: create an `admin` account from
 /// `ADMIN_PASSWORD`. Upgrades from the shared-password version keep working,
 /// since that variable was already set.
@@ -214,75 +201,23 @@ fn healthcheck() -> ! {
 async fn main() {
     init_logging();
 
-    let args: Vec<String> = std::env::args().collect();
-    // Before opening the database: a health check must never migrate it.
-    if args.get(1).map(String::as_str) == Some("healthcheck") {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Before anything opens a database: a health check must never migrate one.
+    if args.first().map(String::as_str) == Some("healthcheck") {
         healthcheck();
     }
-
-    let db_path = std::env::var("DATABASE_PATH").unwrap_or_else(|_| default_db_path());
-    let conn = db::open(&db_path).unwrap_or_else(|e| {
-        eprintln!("Failed to open database {db_path}: {e}");
-        std::process::exit(1);
+    let mode = cli::mode_from_env().unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
     });
-
-    if args.get(1).map(String::as_str) == Some("backup") {
-        let Some(dest) = args.get(2) else {
-            eprintln!("Usage: roomlog backup <new-file>   (safe while RoomLog is running)");
-            std::process::exit(2);
-        };
-        if std::path::Path::new(dest).exists() {
-            eprintln!("{dest} already exists; choose a new file name");
-            std::process::exit(1);
-        }
-        // A consistent, compacted copy, even while the server is writing.
-        match conn.execute("VACUUM INTO ?1", [dest]) {
-            Ok(_) => println!("Backed up {db_path} to {dest}"),
-            Err(e) => {
-                eprintln!("Backup failed: {e}");
-                std::process::exit(1);
-            }
-        }
+    if !args.is_empty() && args[0] != "serve" {
+        cli::run(&mode, args);
         return;
     }
+    serve(mode).await;
+}
 
-    if args.get(1).map(String::as_str) == Some("seed-demo") {
-        match demo::seed(&conn) {
-            Ok(true) => println!("Demo data loaded into {db_path}"),
-            Ok(false) => println!("{db_path} already has rooms; demo data not loaded"),
-            Err(e) => {
-                eprintln!("Failed to seed demo data: {e}");
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
-
-    if args.get(1).map(String::as_str) == Some("reset-password") {
-        let Some(username) = args.get(2) else {
-            eprintln!("Usage: roomlog reset-password <username>   (new password is read from stdin)");
-            std::process::exit(2);
-        };
-        eprint!("New password for {username}: ");
-        let mut password = String::new();
-        if std::io::stdin().read_line(&mut password).is_err() {
-            std::process::exit(1);
-        }
-        match auth::reset_password(&conn, username, password.trim_end_matches(['\r', '\n'])) {
-            Ok(true) => println!("Password reset for {username}; the account is enabled."),
-            Ok(false) => {
-                eprintln!("No account called {username}");
-                std::process::exit(1);
-            }
-            Err(e) => {
-                eprintln!("{e}");
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
-
-    bootstrap_admin(&conn);
+async fn serve(mode: cli::Mode) {
     let cookie_secure = matches!(std::env::var("COOKIE_SECURE").as_deref(), Ok("1" | "true" | "yes"));
     let bind = std::env::var("BIND").unwrap_or_else(|_| "0.0.0.0:8080".into());
     let trust_proxy = limits::TrustProxy::from_env(std::env::var("TRUST_PROXY").ok().as_deref()).unwrap_or_else(|e| {
@@ -290,19 +225,38 @@ async fn main() {
         std::process::exit(2);
     });
 
-    let state = api::AppState::new(conn, cookie_secure).with_trust_proxy(trust_proxy);
+    let (store, serving) = match mode {
+        cli::Mode::Single { db_path } => {
+            let conn = db::open(&db_path).unwrap_or_else(|e| {
+                eprintln!("Failed to open database {db_path}: {e}");
+                std::process::exit(1);
+            });
+            bootstrap_admin(&conn);
+            (tenancy::Store::Single(Arc::new(tenancy::ChurchDb::new("", conn))), format!("database: {db_path}"))
+        }
+        cli::Mode::Multi { data_dir, base_domain, max_open } => {
+            if std::env::var("ADMIN_PASSWORD").is_ok() {
+                tracing::warn!("ADMIN_PASSWORD is ignored when hosting many churches; each church gets its own admin");
+            }
+            let multi = cli::open_multi(&data_dir, &base_domain, max_open);
+            let serving = format!("churches at *.{base_domain}, data in {}", data_dir.display());
+            (tenancy::Store::Multi(multi), serving)
+        }
+    };
+
+    let state = api::AppState::with_store(store, cookie_secure).with_trust_proxy(trust_proxy);
     let listener = tokio::net::TcpListener::bind(&bind).await.unwrap_or_else(|e| {
         eprintln!("Failed to bind {bind}: {e}");
         std::process::exit(1);
     });
-    tracing::info!("RoomLog listening on http://{bind} (database: {db_path})");
+    tracing::info!("RoomLog listening on http://{bind} ({serving})");
     let service = app(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, service).with_graceful_shutdown(shutdown_signal()).await.expect("server error");
 
-    // Fold the write-ahead log back into the database file, so the file on its
+    // Fold write-ahead logs back into the database files, so each file on its
     // own is a complete copy (e.g. for a backup taken while stopped).
     match state.store.checkpoint() {
-        Ok(()) => tracing::info!("Database checkpointed; stopped"),
-        Err(e) => tracing::warn!("Final checkpoint failed (the database is still safe): {e}"),
+        Ok(()) => tracing::info!("Databases checkpointed; stopped"),
+        Err(e) => tracing::warn!("Final checkpoint failed (the data is still safe): {e}"),
     }
 }
