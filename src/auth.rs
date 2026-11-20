@@ -23,6 +23,7 @@ use crate::api::{ApiError, ApiResult, AppState, clean, now, random_token, requir
 use crate::db::{fmt_dt, parse_dt};
 use crate::engine::Id;
 use crate::limits;
+use crate::tenancy::Church;
 
 const SESSION_COOKIE: &str = "roomlog_session";
 const SESSION_DAYS: i64 = 30;
@@ -107,7 +108,8 @@ impl FromRequestParts<AppState> for Staff {
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
         let token = cookie_value(&parts.headers, SESSION_COOKIE).ok_or_else(ApiError::unauthorized)?;
-        let conn = state.conn();
+        let church = Church::from_request_parts(parts, state).await?;
+        let conn = church.conn();
         conn.query_row(
             "SELECT u.id, u.username, u.display_name, u.roles FROM sessions s JOIN users u ON u.id = s.user_id
              WHERE s.token = ?1 AND s.expires_at > ?2 AND u.active = 1",
@@ -241,15 +243,15 @@ fn session_cookie(token: &str, max_age: i64, secure: bool) -> HeaderValue {
     HeaderValue::from_str(&cookie).expect("ascii cookie")
 }
 
-async fn login(State(st): State<AppState>, Json(body): Json<LoginIn>) -> Result<Response, ApiError> {
+async fn login(State(st): State<AppState>, church: Church, Json(body): Json<LoginIn>) -> Result<Response, ApiError> {
     // Failed attempts per username, wherever they come from (per-address limits
     // are in `limits::limit`). Checked before the password, so a guesser who has
     // used up the budget learns nothing even when they guess right.
-    let failures_key = format!("login-failures:{}", body.username.trim().to_lowercase());
+    let failures_key = format!("login-failures:{}:{}", church.key(), body.username.trim().to_lowercase());
     if let Err(wait) = st.limiter.peek(&failures_key, limits::LOGIN_FAILURES) {
         return Ok(limits::too_many(wait));
     }
-    let found: Option<(Id, String, bool)> = st
+    let found: Option<(Id, String, bool)> = church
         .conn()
         .query_row("SELECT id, password_hash, active FROM users WHERE username = ?1", [body.username.trim()], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -267,7 +269,7 @@ async fn login(State(st): State<AppState>, Json(body): Json<LoginIn>) -> Result<
     };
     let token = random_token(48);
     {
-        let conn = st.conn();
+        let conn = church.conn();
         conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", [fmt_dt(now(&conn))])?;
         conn.execute(
             "INSERT INTO sessions(token, user_id, expires_at) VALUES (?1, ?2, ?3)",
@@ -279,17 +281,17 @@ async fn login(State(st): State<AppState>, Json(body): Json<LoginIn>) -> Result<
     Ok(resp)
 }
 
-async fn logout(State(st): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
+async fn logout(State(st): State<AppState>, church: Church, headers: HeaderMap) -> Result<Response, ApiError> {
     if let Some(t) = cookie_value(&headers, SESSION_COOKIE) {
-        st.conn().execute("DELETE FROM sessions WHERE token = ?1", [t])?;
+        church.conn().execute("DELETE FROM sessions WHERE token = ?1", [t])?;
     }
     let mut resp = Json(json!({ "ok": true })).into_response();
     resp.headers_mut().insert(header::SET_COOKIE, session_cookie("", 0, st.cookie_secure));
     Ok(resp)
 }
 
-async fn me(staff: Staff, State(st): State<AppState>) -> ApiResult<Value> {
-    let conn = st.conn();
+async fn me(staff: Staff, church: Church) -> ApiResult<Value> {
+    let conn = church.conn();
     let count = |sql: &str| -> rusqlite::Result<i64> { conn.query_row(sql, [], |r| r.get(0)) };
     Ok(Json(json!({
         "id": staff.id,
@@ -309,18 +311,18 @@ struct PasswordIn {
 
 async fn change_own_password(
     staff: Staff,
-    State(st): State<AppState>,
+    church: Church,
     headers: HeaderMap,
     Json(b): Json<PasswordIn>,
 ) -> ApiResult<Value> {
     check_password_strength(&b.new_password)?;
-    let hash: String = st.conn().query_row("SELECT password_hash FROM users WHERE id = ?1", [staff.id], |r| r.get(0))?;
+    let hash: String = church.conn().query_row("SELECT password_hash FROM users WHERE id = ?1", [staff.id], |r| r.get(0))?;
     if !verify_async(b.current_password, hash).await {
         return Err(ApiError::bad("Current password is wrong"));
     }
     let new_hash = hash_async(b.new_password).await;
     let current = cookie_value(&headers, SESSION_COOKIE).unwrap_or_default();
-    let conn = st.conn();
+    let conn = church.conn();
     conn.execute("UPDATE users SET password_hash = ?1 WHERE id = ?2", params![new_hash, staff.id])?;
     // Log out other devices, keep this one.
     conn.execute("DELETE FROM sessions WHERE user_id = ?1 AND token != ?2", params![staff.id, current])?;
@@ -356,9 +358,9 @@ fn yes() -> bool {
     true
 }
 
-async fn list_users(staff: Staff, State(st): State<AppState>) -> ApiResult<Vec<UserDto>> {
+async fn list_users(staff: Staff, church: Church) -> ApiResult<Vec<UserDto>> {
     staff.require(Role::Admin)?;
-    let conn = st.conn();
+    let conn = church.conn();
     let mut stmt = conn
         .prepare("SELECT id, username, display_name, email, roles, active, created_at FROM users ORDER BY display_name")?;
     let rows = stmt.query_map([], |r| {
@@ -375,7 +377,7 @@ async fn list_users(staff: Staff, State(st): State<AppState>) -> ApiResult<Vec<U
     Ok(Json(rows.collect::<Result<_, _>>()?))
 }
 
-async fn create_user_handler(staff: Staff, State(st): State<AppState>, Json(b): Json<UserIn>) -> ApiResult<Value> {
+async fn create_user_handler(staff: Staff, church: Church, Json(b): Json<UserIn>) -> ApiResult<Value> {
     staff.require(Role::Admin)?;
     let username = check_username(&b.username)?;
     let display_name = required(&b.display_name, "Name")?;
@@ -383,7 +385,7 @@ async fn create_user_handler(staff: Staff, State(st): State<AppState>, Json(b): 
     check_roles(&b.roles)?;
     check_password_strength(&b.password)?;
     let hash = hash_async(b.password).await;
-    let conn = st.conn();
+    let conn = church.conn();
     conn.execute(
         "INSERT INTO users(username, display_name, email, password_hash, roles, active, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -392,7 +394,7 @@ async fn create_user_handler(staff: Staff, State(st): State<AppState>, Json(b): 
     Ok(Json(json!({ "id": conn.last_insert_rowid() })))
 }
 
-async fn update_user(staff: Staff, State(st): State<AppState>, Path(id): Path<Id>, Json(b): Json<UserIn>) -> ApiResult<Value> {
+async fn update_user(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): Json<UserIn>) -> ApiResult<Value> {
     staff.require(Role::Admin)?;
     let username = check_username(&b.username)?;
     let display_name = required(&b.display_name, "Name")?;
@@ -407,7 +409,7 @@ async fn update_user(staff: Staff, State(st): State<AppState>, Path(id): Path<Id
         check_password_strength(&b.password)?;
         Some(hash_async(b.password).await)
     };
-    let mut conn = st.conn();
+    let mut conn = church.conn();
     let tx = conn.transaction()?;
     let n = tx.execute(
         "UPDATE users SET username = ?1, display_name = ?2, email = ?3, roles = ?4, active = ?5 WHERE id = ?6",
@@ -427,12 +429,12 @@ async fn update_user(staff: Staff, State(st): State<AppState>, Path(id): Path<Id
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn delete_user(staff: Staff, State(st): State<AppState>, Path(id): Path<Id>) -> ApiResult<Value> {
+async fn delete_user(staff: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
     staff.require(Role::Admin)?;
     if id == staff.id {
         return Err(ApiError::bad("You can't delete your own account"));
     }
-    let mut conn = st.conn();
+    let mut conn = church.conn();
     let tx = conn.transaction()?;
     tx.execute("DELETE FROM users WHERE id = ?1", [id])?;
     ensure_an_admin_remains(&tx)?;

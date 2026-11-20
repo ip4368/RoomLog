@@ -7,6 +7,7 @@ mod demo;
 mod engine;
 mod limits;
 mod recurrence;
+mod tenancy;
 #[cfg(test)]
 mod tests;
 
@@ -84,8 +85,8 @@ async fn healthz() -> &'static str {
 
 /// Readiness: the database answers.
 async fn readyz(State(st): State<api::AppState>) -> Response {
-    match st.conn().query_row("SELECT 1", [], |r| r.get::<_, i64>(0)) {
-        Ok(_) => "ok".into_response(),
+    match st.store.ready() {
+        Ok(()) => "ok".into_response(),
         Err(e) => {
             tracing::error!("readiness check failed: {e}");
             (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response()
@@ -300,7 +301,7 @@ async fn main() {
 
     // Fold the write-ahead log back into the database file, so the file on its
     // own is a complete copy (e.g. for a backup taken while stopped).
-    match state.conn().execute_batch("PRAGMA wal_checkpoint(TRUNCATE)") {
+    match state.store.checkpoint() {
         Ok(()) => tracing::info!("Database checkpointed; stopped"),
         Err(e) => tracing::warn!("Final checkpoint failed (the database is still safe): {e}"),
     }

@@ -1,9 +1,9 @@
 //! HTTP API (JSON) for the admin console and the public organiser form.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -21,34 +21,29 @@ use crate::db::{self, OccurrenceView, fmt_dt, parse_dt};
 use crate::engine::{self, Catalog, Evaluation, Id, Line, Want};
 use crate::limits::{RateLimiter, TrustProxy};
 use crate::recurrence::{Recurrence, Span};
+use crate::tenancy::{Church, ChurchDb, Store};
 
 const MAX_TEXT: usize = 4000;
 const MAX_ITEMS: usize = 100;
 
 #[derive(Clone)]
 pub struct AppState {
-    pub db: Arc<Mutex<Connection>>,
+    pub store: Arc<Store>,
     pub cookie_secure: bool,
     pub limiter: Arc<RateLimiter>,
     pub trust_proxy: TrustProxy,
 }
 
 impl AppState {
+    /// Single mode: one church, in `conn`.
     pub fn new(conn: Connection, cookie_secure: bool) -> Self {
-        AppState {
-            db: Arc::new(Mutex::new(conn)),
-            cookie_secure,
-            limiter: Arc::default(),
-            trust_proxy: TrustProxy::Auto,
-        }
+        Self::with_store(Store::Single(Arc::new(ChurchDb::new("", conn))), cookie_secure)
+    }
+    pub fn with_store(store: Store, cookie_secure: bool) -> Self {
+        AppState { store: Arc::new(store), cookie_secure, limiter: Arc::default(), trust_proxy: TrustProxy::Auto }
     }
     pub fn with_trust_proxy(self, trust_proxy: TrustProxy) -> Self {
         AppState { trust_proxy, ..self }
-    }
-    /// Blocks until the database is free. Only call this from code running on
-    /// the blocking pool (all `/api` handlers do, see `main::on_blocking_pool`).
-    pub fn conn(&self) -> MutexGuard<'_, Connection> {
-        self.db.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -143,8 +138,8 @@ pub fn required(s: &str, field: &str) -> Result<String, ApiError> {
 
 // ---------------------------------------------------------------- settings
 
-async fn get_settings(_: Staff, State(st): State<AppState>) -> ApiResult<db::Settings> {
-    Ok(Json(db::get_settings(&st.conn())?))
+async fn get_settings(_: Staff, church: Church) -> ApiResult<db::Settings> {
+    Ok(Json(db::get_settings(&church.conn())?))
 }
 
 #[derive(Deserialize)]
@@ -156,7 +151,7 @@ struct SettingsIn {
     time_zone: Option<String>,
 }
 
-async fn put_settings(staff: Staff, State(st): State<AppState>, Json(b): Json<SettingsIn>) -> ApiResult<db::Settings> {
+async fn put_settings(staff: Staff, church: Church, Json(b): Json<SettingsIn>) -> ApiResult<db::Settings> {
     staff.require(Role::Admin)?;
     if !(0..=24 * 14).contains(&b.buffer_hours) {
         return Err(ApiError::bad("Buffer must be between 0 and 336 hours"));
@@ -164,7 +159,7 @@ async fn put_settings(staff: Staff, State(st): State<AppState>, Json(b): Json<Se
     if let Some(tz) = &b.time_zone {
         db::parse_time_zone(tz).map_err(ApiError::bad)?;
     }
-    let conn = st.conn();
+    let conn = church.conn();
     db::set_setting(&conn, "church_name", &required(&b.church_name, "Church name")?)?;
     db::set_setting(&conn, "buffer_hours", &b.buffer_hours.to_string())?;
     if let Some(tz) = &b.time_zone {
@@ -207,8 +202,8 @@ impl RoomDto {
     }
 }
 
-async fn list_rooms(_: Staff, State(st): State<AppState>) -> ApiResult<Vec<RoomDto>> {
-    let conn = st.conn();
+async fn list_rooms(_: Staff, church: Church) -> ApiResult<Vec<RoomDto>> {
+    let conn = church.conn();
     let mut stmt = conn.prepare("SELECT id, name, notes, bookable, capacity, public_notes FROM rooms ORDER BY name")?;
     let rows = stmt.query_map([], |r| {
         Ok(RoomDto {
@@ -223,8 +218,8 @@ async fn list_rooms(_: Staff, State(st): State<AppState>) -> ApiResult<Vec<RoomD
     Ok(Json(rows.collect::<Result<_, _>>()?))
 }
 
-async fn create_room(_: Staff, State(st): State<AppState>, Json(b): Json<RoomDto>) -> ApiResult<RoomDto> {
-    let conn = st.conn();
+async fn create_room(_: Staff, church: Church, Json(b): Json<RoomDto>) -> ApiResult<RoomDto> {
+    let conn = church.conn();
     let r = b.validated(0)?;
     conn.execute(
         "INSERT INTO rooms(name, notes, bookable, capacity, public_notes) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -233,8 +228,8 @@ async fn create_room(_: Staff, State(st): State<AppState>, Json(b): Json<RoomDto
     Ok(Json(RoomDto { id: conn.last_insert_rowid(), ..r }))
 }
 
-async fn update_room(_: Staff, State(st): State<AppState>, Path(id): Path<Id>, Json(b): Json<RoomDto>) -> ApiResult<RoomDto> {
-    let conn = st.conn();
+async fn update_room(_: Staff, church: Church, Path(id): Path<Id>, Json(b): Json<RoomDto>) -> ApiResult<RoomDto> {
+    let conn = church.conn();
     let r = b.validated(id)?;
     if conn.execute(
         "UPDATE rooms SET name = ?1, notes = ?2, bookable = ?3, capacity = ?4, public_notes = ?5 WHERE id = ?6",
@@ -246,8 +241,8 @@ async fn update_room(_: Staff, State(st): State<AppState>, Path(id): Path<Id>, J
     Ok(Json(r))
 }
 
-async fn delete_room(_: Staff, State(st): State<AppState>, Path(id): Path<Id>) -> ApiResult<Value> {
-    let conn = st.conn();
+async fn delete_room(_: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
+    let conn = church.conn();
     let active: i64 = conn.query_row(
         "SELECT COUNT(*) FROM loan_allocations a JOIN loans l ON l.id = a.loan_id
          WHERE a.room_id = ?1 AND l.status IN ('approved','collected')",
@@ -305,8 +300,8 @@ fn list_kind_rows(conn: &Connection) -> rusqlite::Result<Vec<KindDto>> {
     rows.collect()
 }
 
-async fn list_kinds(_: Staff, State(st): State<AppState>) -> ApiResult<Vec<KindDto>> {
-    Ok(Json(list_kind_rows(&st.conn())?))
+async fn list_kinds(_: Staff, church: Church) -> ApiResult<Vec<KindDto>> {
+    Ok(Json(list_kind_rows(&church.conn())?))
 }
 
 fn kind_exists(conn: &Connection, id: Id) -> rusqlite::Result<bool> {
@@ -332,9 +327,9 @@ fn clean_kind(conn: &Connection, id: Option<Id>, b: &KindDto) -> Result<(String,
     Ok((name, notes))
 }
 
-async fn create_kind(staff: Staff, State(st): State<AppState>, Json(b): Json<KindDto>) -> ApiResult<KindDto> {
+async fn create_kind(staff: Staff, church: Church, Json(b): Json<KindDto>) -> ApiResult<KindDto> {
     staff.require(Role::Av)?;
-    let conn = st.conn();
+    let conn = church.conn();
     let (name, notes) = clean_kind(&conn, None, &b)?;
     conn.execute(
         "INSERT INTO equipment_kinds(name, parent_id, requestable, sort_order, notes) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -343,9 +338,9 @@ async fn create_kind(staff: Staff, State(st): State<AppState>, Json(b): Json<Kin
     Ok(Json(KindDto { id: conn.last_insert_rowid(), name, notes, ..b }))
 }
 
-async fn update_kind(staff: Staff, State(st): State<AppState>, Path(id): Path<Id>, Json(b): Json<KindDto>) -> ApiResult<Value> {
+async fn update_kind(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): Json<KindDto>) -> ApiResult<Value> {
     staff.require(Role::Av)?;
-    let conn = st.conn();
+    let conn = church.conn();
     let (name, notes) = clean_kind(&conn, Some(id), &b)?;
     if conn.execute(
         "UPDATE equipment_kinds SET name = ?1, parent_id = ?2, requestable = ?3, sort_order = ?4, notes = ?5 WHERE id = ?6",
@@ -357,9 +352,9 @@ async fn update_kind(staff: Staff, State(st): State<AppState>, Path(id): Path<Id
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn delete_kind(staff: Staff, State(st): State<AppState>, Path(id): Path<Id>) -> ApiResult<Value> {
+async fn delete_kind(staff: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
     staff.require(Role::Av)?;
-    let conn = st.conn();
+    let conn = church.conn();
     let count = |sql: &str| conn.query_row(sql, [id], |r| r.get::<_, i64>(0));
     if count("SELECT (SELECT COUNT(*) FROM equipment_kinds WHERE parent_id = ?1) + (SELECT COUNT(*) FROM equipment_types WHERE kind_id = ?1)")? > 0 {
         return Err(ApiError::conflict("This kind still has sub-kinds or models; move or delete them first", None));
@@ -418,8 +413,8 @@ fn list_equipment_rows(conn: &Connection) -> rusqlite::Result<Vec<EquipmentDto>>
     rows.collect()
 }
 
-async fn list_equipment(_: Staff, State(st): State<AppState>) -> ApiResult<Vec<EquipmentDto>> {
-    Ok(Json(list_equipment_rows(&st.conn())?))
+async fn list_equipment(_: Staff, church: Church) -> ApiResult<Vec<EquipmentDto>> {
+    Ok(Json(list_equipment_rows(&church.conn())?))
 }
 
 fn clean_equipment(conn: &Connection, b: &EquipmentDto) -> Result<(String, String), ApiError> {
@@ -430,9 +425,9 @@ fn clean_equipment(conn: &Connection, b: &EquipmentDto) -> Result<(String, Strin
     Ok((required(&b.name, "Name")?, clean(&b.notes, "Notes")?))
 }
 
-async fn create_equipment(staff: Staff, State(st): State<AppState>, Json(b): Json<EquipmentDto>) -> ApiResult<EquipmentDto> {
+async fn create_equipment(staff: Staff, church: Church, Json(b): Json<EquipmentDto>) -> ApiResult<EquipmentDto> {
     staff.require(Role::Av)?;
-    let conn = st.conn();
+    let conn = church.conn();
     let (name, notes) = clean_equipment(&conn, &b)?;
     conn.execute(
         "INSERT INTO equipment_types(name, kind_id, notes, lendable) VALUES (?1, ?2, ?3, ?4)",
@@ -443,12 +438,12 @@ async fn create_equipment(staff: Staff, State(st): State<AppState>, Json(b): Jso
 
 async fn update_equipment(
     staff: Staff,
-    State(st): State<AppState>,
+    church: Church,
     Path(id): Path<Id>,
     Json(b): Json<EquipmentDto>,
 ) -> ApiResult<Value> {
     staff.require(Role::Av)?;
-    let conn = st.conn();
+    let conn = church.conn();
     let (name, notes) = clean_equipment(&conn, &b)?;
     if conn.execute(
         "UPDATE equipment_types SET name = ?1, kind_id = ?2, notes = ?3, lendable = ?4 WHERE id = ?5",
@@ -460,9 +455,9 @@ async fn update_equipment(
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn delete_equipment(staff: Staff, State(st): State<AppState>, Path(id): Path<Id>) -> ApiResult<Value> {
+async fn delete_equipment(staff: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
     staff.require(Role::Av)?;
-    let conn = st.conn();
+    let conn = church.conn();
     let active: i64 = conn.query_row(
         "SELECT COUNT(*) FROM loan_items i JOIN loans l ON l.id = i.loan_id
          WHERE i.type_id = ?1 AND l.status IN ('pending','approved','collected')",
@@ -541,19 +536,19 @@ struct StockDto {
     quantity: i64,
 }
 
-async fn list_stock(_: Staff, State(st): State<AppState>) -> ApiResult<Vec<StockDto>> {
-    let conn = st.conn();
+async fn list_stock(_: Staff, church: Church) -> ApiResult<Vec<StockDto>> {
+    let conn = church.conn();
     let mut stmt = conn.prepare("SELECT room_id, type_id, quantity FROM stock")?;
     let rows = stmt.query_map([], |r| Ok(StockDto { room_id: r.get(0)?, type_id: r.get(1)?, quantity: r.get(2)? }))?;
     Ok(Json(rows.collect::<Result<_, _>>()?))
 }
 
-async fn put_stock(staff: Staff, State(st): State<AppState>, Json(b): Json<StockDto>) -> ApiResult<StockDto> {
+async fn put_stock(staff: Staff, church: Church, Json(b): Json<StockDto>) -> ApiResult<StockDto> {
     staff.require(Role::Av)?;
     if !(0..=100_000).contains(&b.quantity) {
         return Err(ApiError::bad("Quantity must be between 0 and 100000"));
     }
-    let conn = st.conn();
+    let conn = church.conn();
     if b.quantity == 0 {
         conn.execute("DELETE FROM stock WHERE room_id = ?1 AND type_id = ?2", params![b.room_id, b.type_id])?;
     } else {
@@ -599,8 +594,8 @@ fn list_group_rows(conn: &Connection) -> rusqlite::Result<Vec<GroupDto>> {
     rows.collect()
 }
 
-async fn list_groups(_: Staff, State(st): State<AppState>) -> ApiResult<Vec<GroupDto>> {
-    Ok(Json(list_group_rows(&st.conn())?))
+async fn list_groups(_: Staff, church: Church) -> ApiResult<Vec<GroupDto>> {
+    Ok(Json(list_group_rows(&church.conn())?))
 }
 
 fn clean_group(b: &GroupDto) -> Result<GroupDto, ApiError> {
@@ -614,8 +609,8 @@ fn clean_group(b: &GroupDto) -> Result<GroupDto, ApiError> {
     })
 }
 
-async fn create_group(_: Staff, State(st): State<AppState>, Json(b): Json<GroupDto>) -> ApiResult<GroupDto> {
-    let conn = st.conn();
+async fn create_group(_: Staff, church: Church, Json(b): Json<GroupDto>) -> ApiResult<GroupDto> {
+    let conn = church.conn();
     let mut g = clean_group(&b)?;
     conn.execute(
         "INSERT INTO groups(name, contact_name, contact_phone, contact_email, notes) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -625,8 +620,8 @@ async fn create_group(_: Staff, State(st): State<AppState>, Json(b): Json<GroupD
     Ok(Json(g))
 }
 
-async fn update_group(_: Staff, State(st): State<AppState>, Path(id): Path<Id>, Json(b): Json<GroupDto>) -> ApiResult<GroupDto> {
-    let conn = st.conn();
+async fn update_group(_: Staff, church: Church, Path(id): Path<Id>, Json(b): Json<GroupDto>) -> ApiResult<GroupDto> {
+    let conn = church.conn();
     let mut g = clean_group(&b)?;
     g.id = id;
     if conn.execute(
@@ -639,8 +634,8 @@ async fn update_group(_: Staff, State(st): State<AppState>, Path(id): Path<Id>, 
     Ok(Json(g))
 }
 
-async fn delete_group(_: Staff, State(st): State<AppState>, Path(id): Path<Id>) -> ApiResult<Value> {
-    st.conn().execute("DELETE FROM groups WHERE id = ?1", [id])?;
+async fn delete_group(_: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
+    church.conn().execute("DELETE FROM groups WHERE id = ?1", [id])?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -702,8 +697,8 @@ fn event_to_dto(e: &db::EventRow) -> EventDto {
     }
 }
 
-async fn list_events(_: Staff, State(st): State<AppState>) -> ApiResult<Vec<EventDto>> {
-    let conn = st.conn();
+async fn list_events(_: Staff, church: Church) -> ApiResult<Vec<EventDto>> {
+    let conn = church.conn();
     let booked = db::booked_events(&conn)?;
     let events = db::load_events(&conn)?
         .iter()
@@ -787,20 +782,20 @@ fn save_event(conn: &mut Connection, id: Option<Id>, b: &EventDto) -> Result<Id,
 
 // Saving an event never fails because of a room clash (overlapping church
 // events may be intended), but the response lists clashes so staff notice.
-async fn create_event(_: Staff, State(st): State<AppState>, Json(b): Json<EventDto>) -> ApiResult<Value> {
-    let mut conn = st.conn();
+async fn create_event(_: Staff, church: Church, Json(b): Json<EventDto>) -> ApiResult<Value> {
+    let mut conn = church.conn();
     let id = save_event(&mut conn, None, &b)?;
     Ok(Json(json!({ "id": id, "clashes": bookings::event_clashes(&conn, id)? })))
 }
 
-async fn update_event(_: Staff, State(st): State<AppState>, Path(id): Path<Id>, Json(b): Json<EventDto>) -> ApiResult<Value> {
-    let mut conn = st.conn();
+async fn update_event(_: Staff, church: Church, Path(id): Path<Id>, Json(b): Json<EventDto>) -> ApiResult<Value> {
+    let mut conn = church.conn();
     save_event(&mut conn, Some(id), &b)?;
     Ok(Json(json!({ "id": id, "clashes": bookings::event_clashes(&conn, id)? })))
 }
 
-async fn delete_event(_: Staff, State(st): State<AppState>, Path(id): Path<Id>) -> ApiResult<Value> {
-    let conn = st.conn();
+async fn delete_event(_: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
+    let conn = church.conn();
     if let Some(booking) = bookings::booking_for_event(&conn, id)? {
         return Err(ApiError::conflict(
             format!("This event comes from room booking #{booking}. Cancel the booking instead."),
@@ -884,8 +879,8 @@ struct ScheduleQuery {
     days: Option<i64>,
 }
 
-async fn schedule(_: Staff, State(st): State<AppState>, Query(q): Query<ScheduleQuery>) -> ApiResult<Value> {
-    let conn = st.conn();
+async fn schedule(_: Staff, church: Church, Query(q): Query<ScheduleQuery>) -> ApiResult<Value> {
+    let conn = church.conn();
     let from = q
         .from
         .as_deref()
@@ -916,7 +911,7 @@ struct OverrideIn {
     loan_id: Option<Id>,
 }
 
-async fn create_override(staff: Staff, State(st): State<AppState>, Json(b): Json<OverrideIn>) -> ApiResult<Value> {
+async fn create_override(staff: Staff, church: Church, Json(b): Json<OverrideIn>) -> ApiResult<Value> {
     if b.kind_id.is_some() && b.type_id.is_some() {
         return Err(ApiError::bad("An override reduces either a kind or a model, not both"));
     }
@@ -927,7 +922,7 @@ async fn create_override(staff: Staff, State(st): State<AppState>, Json(b): Json
     if b.quantity < 0 {
         return Err(ApiError::bad("Quantity cannot be negative"));
     }
-    let conn = st.conn();
+    let conn = church.conn();
     let events = db::load_events(&conn)?;
     let ev = events.iter().find(|e| e.id == b.event_id).ok_or_else(ApiError::not_found)?;
     let probe = Span::new(start, start + Duration::minutes(1));
@@ -948,8 +943,8 @@ async fn create_override(staff: Staff, State(st): State<AppState>, Json(b): Json
     Ok(Json(json!({ "id": conn.last_insert_rowid() })))
 }
 
-async fn delete_override(staff: Staff, State(st): State<AppState>, Path(id): Path<Id>) -> ApiResult<Value> {
-    let conn = st.conn();
+async fn delete_override(staff: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
+    let conn = church.conn();
     let is_equipment: Option<bool> = conn
         .query_row(
             "SELECT type_id IS NOT NULL OR kind_id IS NOT NULL FROM occurrence_overrides WHERE id = ?1",
@@ -1127,8 +1122,8 @@ struct LoanQuery {
     status: Option<String>,
 }
 
-async fn list_loans(_: Staff, State(st): State<AppState>, Query(q): Query<LoanQuery>) -> ApiResult<Vec<LoanSummary>> {
-    let conn = st.conn();
+async fn list_loans(_: Staff, church: Church, Query(q): Query<LoanQuery>) -> ApiResult<Vec<LoanSummary>> {
+    let conn = church.conn();
     let rows = match q.status.as_deref().filter(|s| !s.is_empty() && *s != "all") {
         Some("open") => loan_summaries(&conn, "WHERE l.status IN ('pending','approved','collected')", &[])?,
         Some(s) => loan_summaries(&conn, "WHERE l.status = ?1", &[&s])?,
@@ -1235,14 +1230,14 @@ fn public_check(conn: &Connection, ev: &Evaluation) -> rusqlite::Result<PublicCh
     })
 }
 
-async fn create_loan_admin(staff: Staff, State(st): State<AppState>, Json(b): Json<LoanIn>) -> ApiResult<Value> {
+async fn create_loan_admin(staff: Staff, church: Church, Json(b): Json<LoanIn>) -> ApiResult<Value> {
     staff.require(Role::Av)?;
-    let (id, token, _) = insert_loan(&mut st.conn(), &b, false)?;
+    let (id, token, _) = insert_loan(&mut church.conn(), &b, false)?;
     Ok(Json(json!({ "id": id, "token": token })))
 }
 
-async fn loan_detail(_: Staff, State(st): State<AppState>, Path(id): Path<Id>) -> ApiResult<Value> {
-    let conn = st.conn();
+async fn loan_detail(_: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
+    let conn = church.conn();
     let loan = get_loan(&conn, id)?;
     let s = db::get_settings(&conn)?;
     let now = now(&conn);
@@ -1305,9 +1300,9 @@ struct LoanPatch {
     items: Option<Vec<Line>>,
 }
 
-async fn patch_loan(staff: Staff, State(st): State<AppState>, Path(id): Path<Id>, Json(b): Json<LoanPatch>) -> ApiResult<Value> {
+async fn patch_loan(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): Json<LoanPatch>) -> ApiResult<Value> {
     staff.require(Role::Av)?;
-    let mut conn = st.conn();
+    let mut conn = church.conn();
     let loan = get_loan(&conn, id)?;
     let ts = fmt_dt(now(&conn));
     let tx = conn.transaction()?;
@@ -1411,9 +1406,9 @@ fn check_chosen_allocation(
     Ok(items.iter().zip(&given).map(|((_, want), g)| want - g.iter().map(|p| p.qty).sum::<i64>()).collect())
 }
 
-async fn approve_loan(staff: Staff, State(st): State<AppState>, Path(id): Path<Id>, Json(b): Json<ApproveIn>) -> ApiResult<Value> {
+async fn approve_loan(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): Json<ApproveIn>) -> ApiResult<Value> {
     staff.require(Role::Av)?;
-    let mut conn = st.conn();
+    let mut conn = church.conn();
     let loan = get_loan(&conn, id)?;
     if loan.status != "pending" {
         return Err(ApiError::conflict("Only pending requests can be approved", None));
@@ -1537,17 +1532,17 @@ struct StatusIn {
     message: Option<String>,
 }
 
-async fn change_status(staff: Staff, State(st): State<AppState>, Path(id): Path<Id>, Json(b): Json<StatusIn>) -> ApiResult<Value> {
+async fn change_status(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): Json<StatusIn>) -> ApiResult<Value> {
     staff.require(Role::Av)?;
-    let mut conn = st.conn();
+    let mut conn = church.conn();
     let loan = get_loan(&conn, id)?;
     set_status(&mut conn, &loan, &b.status, b.message.as_deref(), &staff.display_name)?;
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn delete_loan(staff: Staff, State(st): State<AppState>, Path(id): Path<Id>) -> ApiResult<Value> {
+async fn delete_loan(staff: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
     staff.require(Role::Av)?;
-    st.conn().execute("DELETE FROM loans WHERE id = ?1", [id])?;
+    church.conn().execute("DELETE FROM loans WHERE id = ?1", [id])?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1558,8 +1553,8 @@ struct CheckIn {
     items: Vec<Line>,
 }
 
-async fn admin_check(_: Staff, State(st): State<AppState>, Json(b): Json<CheckIn>) -> ApiResult<Value> {
-    let conn = st.conn();
+async fn admin_check(_: Staff, church: Church, Json(b): Json<CheckIn>) -> ApiResult<Value> {
+    let conn = church.conn();
     let v = validate_request_core(&conn, &b.pickup_at, &b.return_at, &b.items, false)?;
     let ev = evaluate_request(&conn, &v, None)?;
     Ok(Json(json!({ "evaluation": ev, "refs": load_refs(&conn)? })))
@@ -1567,15 +1562,15 @@ async fn admin_check(_: Staff, State(st): State<AppState>, Json(b): Json<CheckIn
 
 // ------------------------------------------------------------------ public
 
-async fn public_info(State(st): State<AppState>) -> ApiResult<Value> {
-    let s = db::get_settings(&st.conn())?;
+async fn public_info(church: Church) -> ApiResult<Value> {
+    let s = db::get_settings(&church.conn())?;
     Ok(Json(json!({ "church_name": s.church_name })))
 }
 
 /// What organisers can ask for: lendable models with stock, and the kinds
 /// above them (so they can ask for "any" at a requestable level).
-async fn public_catalog(State(st): State<AppState>) -> ApiResult<Value> {
-    let conn = st.conn();
+async fn public_catalog(church: Church) -> ApiResult<Value> {
+    let conn = church.conn();
     let cat = db::load_catalog(&conn)?;
     let models: Vec<EquipmentDto> = list_equipment_rows(&conn)?.into_iter().filter(|e| e.lendable && e.total > 0).collect();
     let used: HashSet<Id> = models
@@ -1596,22 +1591,22 @@ async fn public_catalog(State(st): State<AppState>) -> ApiResult<Value> {
     Ok(Json(json!({ "kinds": kinds, "models": models })))
 }
 
-async fn public_check_handler(State(st): State<AppState>, Json(b): Json<CheckIn>) -> ApiResult<PublicCheck> {
-    let conn = st.conn();
+async fn public_check_handler(church: Church, Json(b): Json<CheckIn>) -> ApiResult<PublicCheck> {
+    let conn = church.conn();
     let v = validate_request_core(&conn, &b.pickup_at, &b.return_at, &b.items, true)?;
     let ev = evaluate_request(&conn, &v, None)?;
     Ok(Json(public_check(&conn, &ev)?))
 }
 
-async fn public_create(State(st): State<AppState>, Json(b): Json<LoanIn>) -> ApiResult<Value> {
-    let mut conn = st.conn();
+async fn public_create(church: Church, Json(b): Json<LoanIn>) -> ApiResult<Value> {
+    let mut conn = church.conn();
     let (_, token, v) = insert_loan(&mut conn, &b, true)?;
     let ev = evaluate_request(&conn, &v, None)?;
     Ok(Json(json!({ "token": token, "check": public_check(&conn, &ev)? })))
 }
 
-async fn public_status(State(st): State<AppState>, Path(token): Path<String>) -> ApiResult<Value> {
-    let conn = st.conn();
+async fn public_status(church: Church, Path(token): Path<String>) -> ApiResult<Value> {
+    let conn = church.conn();
     let loan = get_loan_by_token(&conn, &token)?;
     let refs = load_refs(&conn)?;
     // Collection list (which room to collect from) once approved.
@@ -1659,8 +1654,8 @@ async fn public_status(State(st): State<AppState>, Path(token): Path<String>) ->
     })))
 }
 
-async fn public_cancel(State(st): State<AppState>, Path(token): Path<String>) -> ApiResult<Value> {
-    let mut conn = st.conn();
+async fn public_cancel(church: Church, Path(token): Path<String>) -> ApiResult<Value> {
+    let mut conn = church.conn();
     let loan = get_loan_by_token(&conn, &token)?;
     if !matches!(loan.status.as_str(), "pending" | "approved") {
         return Err(ApiError::conflict("This request can no longer be cancelled online", None));

@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
@@ -22,6 +22,7 @@ use crate::clash::{self, Busy, Clash};
 use crate::db::{self, fmt_dt, parse_dt, recurrence_from_db, recurrence_to_db};
 use crate::engine::{self, Id, Line, Occurrence, Want};
 use crate::recurrence::{Recurrence, Rule, Span, nth_weekday_of_month};
+use crate::tenancy::Church;
 
 /// One-off bookings can run overnight or over several days.
 const MAX_ONE_OFF_MINUTES: i64 = 7 * 24 * 60;
@@ -560,9 +561,9 @@ struct ApproveIn {
     message: Option<String>,
 }
 
-async fn approve(staff: Staff, State(st): State<AppState>, Path(id): Path<Id>, Json(b): Json<ApproveIn>) -> ApiResult<Value> {
+async fn approve(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): Json<ApproveIn>) -> ApiResult<Value> {
     staff.require(Role::Bookings)?;
-    let mut conn = st.conn();
+    let mut conn = church.conn();
     let bk = get_booking(&conn, id)?;
     if bk.status != "pending" {
         return Err(ApiError::conflict("Only pending bookings can be approved", None));
@@ -640,9 +641,9 @@ struct StatusIn {
     message: Option<String>,
 }
 
-async fn change_status(staff: Staff, State(st): State<AppState>, Path(id): Path<Id>, Json(b): Json<StatusIn>) -> ApiResult<Value> {
+async fn change_status(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): Json<StatusIn>) -> ApiResult<Value> {
     staff.require(Role::Bookings)?;
-    let mut conn = st.conn();
+    let mut conn = church.conn();
     let bk = get_booking(&conn, id)?;
     set_status(&mut conn, &bk, &b.status, b.message.as_deref(), &staff.display_name)?;
     Ok(Json(json!({ "ok": true })))
@@ -655,8 +656,8 @@ struct ListQuery {
     status: Option<String>,
 }
 
-async fn list(_: Staff, State(st): State<AppState>, Query(q): Query<ListQuery>) -> ApiResult<Vec<BookingDto>> {
-    let conn = st.conn();
+async fn list(_: Staff, church: Church, Query(q): Query<ListQuery>) -> ApiResult<Vec<BookingDto>> {
+    let conn = church.conn();
     let today = now(&conn).date().format("%Y-%m-%d").to_string();
     let rows = match q.status.as_deref().filter(|s| !s.is_empty() && *s != "all") {
         // Waiting for a decision, or approved and not over yet.
@@ -671,9 +672,9 @@ async fn list(_: Staff, State(st): State<AppState>, Query(q): Query<ListQuery>) 
     Ok(Json(rows))
 }
 
-async fn create(staff: Staff, State(st): State<AppState>, Json(b): Json<BookingIn>) -> ApiResult<Value> {
+async fn create(staff: Staff, church: Church, Json(b): Json<BookingIn>) -> ApiResult<Value> {
     staff.require(Role::Bookings)?;
-    let mut conn = st.conn();
+    let mut conn = church.conn();
     let slot = validate_slot(&conn, &b, false)?;
     let contact = validate_contact(&b, false)?;
     let tx = conn.transaction()?;
@@ -682,9 +683,9 @@ async fn create(staff: Staff, State(st): State<AppState>, Json(b): Json<BookingI
     Ok(Json(json!({ "id": id, "token": token })))
 }
 
-async fn update(staff: Staff, State(st): State<AppState>, Path(id): Path<Id>, Json(b): Json<BookingIn>) -> ApiResult<Value> {
+async fn update(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): Json<BookingIn>) -> ApiResult<Value> {
     staff.require(Role::Bookings)?;
-    let mut conn = st.conn();
+    let mut conn = church.conn();
     if get_booking(&conn, id)?.status != "pending" {
         return Err(ApiError::conflict("Only pending bookings can be edited. Move it back to pending first.", None));
     }
@@ -702,9 +703,9 @@ struct NotesIn {
     message_to_organiser: Option<String>,
 }
 
-async fn patch_notes(staff: Staff, State(st): State<AppState>, Path(id): Path<Id>, Json(b): Json<NotesIn>) -> ApiResult<Value> {
+async fn patch_notes(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): Json<NotesIn>) -> ApiResult<Value> {
     staff.require(Role::Bookings)?;
-    let conn = st.conn();
+    let conn = church.conn();
     get_booking(&conn, id)?;
     let ts = fmt_dt(now(&conn));
     if let Some(n) = &b.admin_notes {
@@ -719,9 +720,9 @@ async fn patch_notes(staff: Staff, State(st): State<AppState>, Path(id): Path<Id
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn delete(staff: Staff, State(st): State<AppState>, Path(id): Path<Id>) -> ApiResult<Value> {
+async fn delete(staff: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
     staff.require(Role::Bookings)?;
-    let conn = st.conn();
+    let conn = church.conn();
     if get_booking(&conn, id)?.status == "approved" {
         return Err(ApiError::conflict("Cancel the booking before deleting it", None));
     }
@@ -729,8 +730,8 @@ async fn delete(staff: Staff, State(st): State<AppState>, Path(id): Path<Id>) ->
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn detail(_: Staff, State(st): State<AppState>, Path(id): Path<Id>) -> ApiResult<Value> {
-    let conn = st.conn();
+async fn detail(_: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
+    let conn = church.conn();
     let bk = get_booking(&conn, id)?;
     let check = check_clashes(&conn, bk.room_id, &bk.rule, bk.event_id)?;
     let pending = bk.status == "pending";
@@ -780,8 +781,8 @@ struct PublicKind {
     quantity: i64,
 }
 
-async fn public_rooms(State(st): State<AppState>) -> ApiResult<Value> {
-    let conn = st.conn();
+async fn public_rooms(church: Church) -> ApiResult<Value> {
+    let conn = church.conn();
     let cat = db::load_catalog(&conn)?;
     let mut stmt = conn.prepare(
         "SELECT s.room_id, t.id, t.name, t.kind_id, s.quantity FROM stock s
@@ -835,8 +836,8 @@ struct AvailabilityQuery {
 }
 
 /// Busy times per bookable room: the public replacement for the old spreadsheet.
-async fn public_availability(State(st): State<AppState>, Query(q): Query<AvailabilityQuery>) -> ApiResult<Value> {
-    let conn = st.conn();
+async fn public_availability(church: Church, Query(q): Query<AvailabilityQuery>) -> ApiResult<Value> {
+    let conn = church.conn();
     let from = q
         .from
         .as_deref()
@@ -860,15 +861,15 @@ async fn public_availability(State(st): State<AppState>, Query(q): Query<Availab
     Ok(Json(json!({ "from": from, "days": days, "busy": busy })))
 }
 
-async fn public_check(State(st): State<AppState>, Json(b): Json<BookingIn>) -> ApiResult<Value> {
-    let conn = st.conn();
+async fn public_check(church: Church, Json(b): Json<BookingIn>) -> ApiResult<Value> {
+    let conn = church.conn();
     let slot = validate_slot(&conn, &b, true)?;
     let check = check_clashes(&conn, slot.room_id, &slot.rule, None)?;
     Ok(Json(public_check_json(&conn, &check)?))
 }
 
-async fn public_create(State(st): State<AppState>, Json(b): Json<BookingIn>) -> ApiResult<Value> {
-    let mut conn = st.conn();
+async fn public_create(church: Church, Json(b): Json<BookingIn>) -> ApiResult<Value> {
+    let mut conn = church.conn();
     let slot = validate_slot(&conn, &b, true)?;
     let contact = validate_contact(&b, true)?;
     let check = check_clashes(&conn, slot.room_id, &slot.rule, None)?;
@@ -878,8 +879,8 @@ async fn public_create(State(st): State<AppState>, Json(b): Json<BookingIn>) -> 
     Ok(Json(json!({ "token": token, "check": public_check_json(&conn, &check)? })))
 }
 
-async fn public_status(State(st): State<AppState>, Path(token): Path<String>) -> ApiResult<Value> {
-    let conn = st.conn();
+async fn public_status(church: Church, Path(token): Path<String>) -> ApiResult<Value> {
+    let conn = church.conn();
     let bk = get_booking_by_token(&conn, &token)?;
     let refs = load_refs(&conn)?;
     // Once approved, staff may have adjusted the live event; show that.
@@ -917,8 +918,8 @@ async fn public_status(State(st): State<AppState>, Path(token): Path<String>) ->
     })))
 }
 
-async fn public_cancel(State(st): State<AppState>, Path(token): Path<String>) -> ApiResult<Value> {
-    let mut conn = st.conn();
+async fn public_cancel(church: Church, Path(token): Path<String>) -> ApiResult<Value> {
+    let mut conn = church.conn();
     let bk = get_booking_by_token(&conn, &token)?;
     if !matches!(bk.status.as_str(), "pending" | "approved") {
         return Err(ApiError::conflict("This booking can no longer be cancelled online", None));
