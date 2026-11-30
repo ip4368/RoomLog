@@ -156,6 +156,9 @@ server. To restore, stop RoomLog and put the copy in place of the database file.
 stops normally it folds its write-ahead log back into the file, so a stopped database is a single
 file you can just copy.
 
+`roomlog check-database <file>` checks that a file is an undamaged RoomLog database this version
+can use, without changing it. Importing a church runs the same check.
+
 ### Continuous copies (replication)
 
 Set `REPLICA_URL` and RoomLog copies the database somewhere else a couple of seconds after every
@@ -169,6 +172,7 @@ export REPLICA_URL=s3://my-bucket/roomlog AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCES
 roomlog replicate-all            # first copy of everything (also happens on first start)
 roomlog snapshots                # list the copies (add --church <address> when hosting many)
 roomlog restore old.db --at "2026-11-20 14:00"   # the newest copy at or before then (UTC)
+roomlog restore-drill            # prove the newest copy restores (e.g. weekly from cron)
 ```
 
 * Copies are made once a church has been quiet for 2 seconds, or at most 10 seconds after its
@@ -179,6 +183,9 @@ roomlog restore old.db --at "2026-11-20 14:00"   # the newest copy at or before 
   same `REPLICA_URL` picks up where the old one left off.
 * RoomLog keeps the newest 10 copies of each church, plus the newest of each day for 30 days.
   Copies of deleted churches stay until you remove them (e.g. with a bucket lifecycle rule).
+* A copy nobody has restored is a guess. `roomlog restore-drill` fetches the newest copy into a
+  scratch directory, checks it, upgrades it as this version would, and compares its contents with
+  the live database, which it only reads. It exits non-zero if anything fails, so cron can alert.
 * The bucket must exist already. Give RoomLog's key permission to list, read, write and delete in
   it, and nothing else.
 

@@ -1224,3 +1224,60 @@ async fn admins_can_export_a_working_copy() {
     av.login("av", "long enough").await;
     assert_eq!(av.call("GET", "/api/export", None).await.0, StatusCode::FORBIDDEN);
 }
+
+#[test]
+fn check_file_accepts_usable_databases_and_rejects_the_rest() {
+    let dir = std::env::temp_dir().join(format!("roomlog-checkfile-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str| dir.join(name);
+    let err = |name: &str| db::check_file(&file(name)).unwrap_err();
+
+    // A current database, with counts.
+    {
+        let conn = db::open(file("good.db").to_str().unwrap()).unwrap();
+        conn.execute("INSERT INTO rooms(name) VALUES ('Main Hall'), ('Chapel')", []).unwrap();
+    }
+    let check = db::check_file(&file("good.db")).unwrap();
+    assert_eq!(check.version, db::schema_version());
+    assert_eq!(check.counts.0.iter().find(|(t, _)| *t == "rooms"), Some(&("rooms", 2)));
+    assert!(check.counts.to_string().contains("2 rooms"));
+
+    // An older release's file is fine (it's upgraded when opened) and isn't changed by checking.
+    drop(db::open_at_version(file("old.db").to_str().unwrap(), 0).unwrap());
+    assert_eq!(db::check_file(&file("old.db")).unwrap().version, 0);
+    assert_eq!(db::check_file(&file("old.db")).unwrap().version, 0);
+
+    assert!(err("missing.db").contains("doesn't exist"));
+
+    std::fs::write(file("junk.db"), b"not a database at all, just some text that is long enough").unwrap();
+    assert!(err("junk.db").contains("isn't a RoomLog database"), "{}", err("junk.db"));
+
+    // Some other SQLite database.
+    rusqlite::Connection::open(file("other.db")).unwrap().execute_batch("CREATE TABLE notes(x)").unwrap();
+    assert!(err("other.db").contains("no settings table"), "{}", err("other.db"));
+
+    // From a newer RoomLog.
+    {
+        let conn = db::open(file("newer.db").to_str().unwrap()).unwrap();
+        conn.pragma_update(None, "user_version", db::schema_version() as i64 + 1).unwrap();
+    }
+    assert!(err("newer.db").contains("newer RoomLog"), "{}", err("newer.db"));
+
+    // Damaged: overwrite part of a table's pages.
+    {
+        let conn = db::open(file("damaged.db").to_str().unwrap()).unwrap();
+        conn.execute_batch("PRAGMA journal_mode = DELETE").unwrap();
+        for i in 0..2000 {
+            conn.execute("INSERT INTO rooms(name) VALUES (?1)", [format!("Room number {i} with a longish name")]).unwrap();
+        }
+    }
+    let mut bytes = std::fs::read(file("damaged.db")).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid..mid + 4096].fill(0xA5);
+    std::fs::write(file("damaged.db"), bytes).unwrap();
+    let e = err("damaged.db");
+    assert!(e.contains("damaged") || e.contains("malformed"), "{e}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

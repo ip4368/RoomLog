@@ -209,6 +209,9 @@ async fn main() {
     if args.first().map(String::as_str) == Some("healthcheck") {
         healthcheck();
     }
+    if args.first().map(String::as_str) == Some("check-database") {
+        cli::check_database(&args);
+    }
     match args.first().map(String::as_str) {
         Some("control") => return run_control().await,
         Some("node") => return run_node().await,

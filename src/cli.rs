@@ -146,6 +146,8 @@ With no command, runs the server.
   backup <new-file>              Copy the database (safe while running)
   seed-demo                      Load sample rooms, equipment and events into an empty database
   reset-password <username>      Set a staff member's password (read from stdin)
+  check-database <file>          Check a database file is undamaged and usable by this
+                                 RoomLog (e.g. before importing it); changes nothing
 
 With REPLICA_URL set (continuous copies; also with --church):
 
@@ -154,9 +156,12 @@ With REPLICA_URL set (continuous copies; also with --church):
   restore <new-file> [--at <time>]
                                  Restore the newest copy (or the newest at or before a UTC
                                  time like \"2026-11-20 14:00\") to a new file
+  restore-drill [--at <time>]    Prove the newest copy restores: fetch it to a scratch
+                                 file, check it, upgrade it, and compare it with the live
+                                 database (which isn't touched)
 
 Hosting many churches (DATA_DIR and BASE_DOMAIN set): add --church <address> to
-the three commands above, and:
+the commands above, and:
 
   church list
   church create <address> <name> [--demo] [--time-zone <zone>]
@@ -220,6 +225,20 @@ fn read_password(prompt: &str) -> String {
     password.trim_end_matches(['\r', '\n']).to_string()
 }
 
+/// `roomlog check-database <file>`. Needs no configuration and opens nothing
+/// else, so it runs before the environment is read. `args` excludes the program name.
+pub fn check_database(args: &[String]) -> ! {
+    let [_, file] = args else { usage_error("Usage: roomlog check-database <file>") };
+    let check = db::check_file(Path::new(file)).unwrap_or_else(|e| fail(e));
+    let upgrade = if check.version < db::schema_version() {
+        format!(", upgraded to v{} when this RoomLog opens it", db::schema_version())
+    } else {
+        String::new()
+    };
+    println!("{file} is a usable RoomLog database: schema v{}{upgrade}; {}", check.version, check.counts);
+    std::process::exit(0);
+}
+
 /// Runs an admin command. `args` excludes the program name.
 pub fn run(mode: &Mode, mut args: Vec<String>) {
     let church = take_opt(&mut args, "--church");
@@ -232,7 +251,7 @@ pub fn run(mode: &Mode, mut args: Vec<String>) {
             let (db, label) = church_db(mode, church.as_deref(), rep.clone());
             church_command(&cmd, &args[1..], &db, &label);
         }
-        "replicate-all" | "snapshots" | "restore" => {
+        "replicate-all" | "snapshots" | "restore" | "restore-drill" => {
             let rep = rep.clone().unwrap_or_else(|| fail(format!("`{cmd}` needs REPLICA_URL")));
             replica_command(mode, &cmd, &args[1..], church.as_deref(), at.as_deref(), &rep);
         }
@@ -307,7 +326,68 @@ fn replica_command(mode: &Mode, cmd: &str, args: &[String], church: Option<&str>
                 None => fail(format!("No copy of {name} in {}{}", rep.describe(), if at.is_some() { " from then" } else { "" })),
             }
         }
+        "restore-drill" => {
+            let at = at.map(|t| parse_at(t).unwrap_or_else(|| usage_error(&format!("--at {t:?}: use a UTC time like \"2026-11-20 14:00\""))));
+            let label = church.map_or_else(|| path.display().to_string(), str::to_string);
+            match restore_drill(rep, &name, &path, at) {
+                Ok(report) => println!("Restore drill passed for {label}\n{report}"),
+                Err(e) => fail(format!("Restore drill FAILED for {label}: {e}")),
+            }
+        }
         _ => unreachable!(),
+    }
+}
+
+/// Restores the newest copy of `name` (at or before `at`) into a scratch
+/// directory, checks it, upgrades it to this version and compares it with the
+/// live file at `live`, which is only read. Returns a report for people.
+fn restore_drill(rep: &Replicator, name: &str, live: &Path, at: Option<chrono::NaiveDateTime>) -> Result<String, String> {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let scratch = std::env::temp_dir().join(format!("roomlog-drill-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&scratch).map_err(|e| format!("Can't make a scratch directory: {e}"))?;
+    let result = (|| {
+        let restored = scratch.join("restored.db");
+        let snap = rep
+            .restore(name, None, at, &restored)?
+            .ok_or_else(|| format!("no copy in {}{}", rep.describe(), if at.is_some() { " from then" } else { "" }))?;
+        let check = db::check_file(&restored).map_err(|e| format!("copy {}: {e}", snap.key))?;
+        let path = restored.to_string_lossy();
+        let upgraded = db::open_with_backup(&path, |v| scratch.join(format!("pre-upgrade-v{v}.db")).to_string_lossy().into_owned())
+            .map_err(|e| format!("copy {} doesn't open on this RoomLog: {e}", snap.key))?;
+        drop(upgraded);
+        let age = chrono::Utc::now().naive_utc() - snap.at;
+        let mut report = format!(
+            "  copy:  taken {} UTC ({} ago), epoch {}, schema v{}{}\n  copy:  {}",
+            snap.at.format("%Y-%m-%d %H:%M:%S"),
+            human_age(age),
+            snap.epoch,
+            check.version,
+            if check.version < db::schema_version() { format!(" (upgrades to v{})", db::schema_version()) } else { String::new() },
+            check.counts,
+        );
+        // The live file may be ahead by whatever was written since the copy.
+        let live_counts = rusqlite::Connection::open_with_flags(live, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .and_then(|c| db::row_counts(&c))
+            .ok()
+            .filter(|_| live.is_file());
+        match live_counts {
+            Some(now) if now == check.counts => report.push_str("\n  live:  the same"),
+            Some(now) => report.push_str(&format!("\n  live:  {now} (changes since the copy are normal)")),
+            None => report.push_str(&format!("\n  live:  {} can't be read, so not compared", live.display())),
+        }
+        Ok(report)
+    })();
+    let _ = std::fs::remove_dir_all(&scratch);
+    result
+}
+
+fn human_age(d: chrono::Duration) -> String {
+    let s = d.num_seconds().max(0);
+    match s {
+        0..120 => format!("{s} s"),
+        120..7200 => format!("{} min", s / 60),
+        7200..172_800 => format!("{} h", s / 3600),
+        _ => format!("{} days", s / 86_400),
     }
 }
 
@@ -331,6 +411,45 @@ fn at_times_include_the_whole_unit() {
     assert_eq!(parse_at("2026-11-20T14:25Z"), Some(dt("2026-11-20 14:25:59.999")));
     assert_eq!(parse_at("2026-11-20 14:25:22.047"), Some(dt("2026-11-20 14:25:22.047")));
     assert_eq!(parse_at("yesterday"), None);
+}
+
+#[cfg(test)]
+#[test]
+fn restore_drills_check_a_copy_without_touching_the_live_file() {
+    let dir = std::env::temp_dir().join(format!("roomlog-drill-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let rep = Replicator::new(Backend::Dir(dir.join("replicas")));
+    let live = dir.join("live.db");
+    let mut conn = db::open(live.to_str().unwrap()).unwrap();
+
+    assert!(restore_drill(&rep, SINGLE, &live, None).unwrap_err().contains("no copy"));
+
+    rep.watch(&mut conn, SINGLE, &live, 0).unwrap();
+    conn.execute("INSERT INTO rooms(name) VALUES ('Main Hall')", []).unwrap();
+    rep.flush().unwrap();
+    let report = restore_drill(&rep, SINGLE, &live, None).unwrap();
+    assert!(report.contains("1 rooms") && report.contains("live:  the same"), "{report}");
+
+    // Written since the copy: still passes, and says how they differ.
+    conn.execute("INSERT INTO rooms(name) VALUES ('Chapel')", []).unwrap();
+    let report = restore_drill(&rep, SINGLE, &live, None).unwrap();
+    assert!(report.contains("live:  2 rooms"), "{report}");
+
+    // A damaged copy fails the drill.
+    let snap = rep.snapshots(SINGLE).unwrap().pop().unwrap();
+    std::fs::write(dir.join("replicas").join(&snap.key), b"garbage").unwrap();
+    assert!(restore_drill(&rep, SINGLE, &live, None).is_err());
+
+    // Nothing left behind, and the live file is untouched.
+    let rooms: i64 = conn.query_row("SELECT COUNT(*) FROM rooms", [], |r| r.get(0)).unwrap();
+    assert_eq!(rooms, 2);
+    let leftovers = std::fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .filter_map(Result::ok)
+        .any(|e| e.file_name().to_string_lossy().starts_with(&format!("roomlog-drill-{}-", std::process::id())));
+    assert!(!leftovers);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The database a per-church command acts on.
@@ -519,9 +638,7 @@ fn cluster_admin(mut args: Vec<String>, rep: Option<Arc<Replicator>>) {
             if name.trim().is_empty() {
                 usage_error("Usage: roomlog cluster import <address> <file> <name>");
             }
-            if !Path::new(file).exists() {
-                fail(format!("{file} doesn't exist"));
-            }
+            db::check_file(Path::new(file)).unwrap_or_else(|e| fail(e));
             let rep = need_rep();
             let c = create_church(&client, &rep, &tmp, slug, &name, |path| {
                 let src = rusqlite::Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;

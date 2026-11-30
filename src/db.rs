@@ -373,6 +373,79 @@ fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
     migrate_to(conn, MIGRATIONS.len())
 }
 
+/// What [`check_file`] found.
+#[derive(Debug)]
+pub struct FileCheck {
+    pub version: usize,
+    pub counts: RowCounts,
+}
+
+/// Rows in the main tables (those that exist at the file's version).
+#[derive(Debug, PartialEq, Eq)]
+pub struct RowCounts(pub Vec<(&'static str, i64)>);
+
+impl std::fmt::Display for RowCounts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let parts: Vec<String> = self.0.iter().map(|(t, n)| format!("{n} {t}")).collect();
+        f.write_str(&parts.join(", "))
+    }
+}
+
+/// Tables every version has had; a file without them isn't RoomLog's.
+const CORE_TABLES: [&str; 4] = ["settings", "rooms", "events", "loans"];
+const COUNTED_TABLES: [&str; 5] = ["rooms", "events", "bookings", "loans", "users"];
+
+pub fn row_counts(conn: &Connection) -> rusqlite::Result<RowCounts> {
+    let mut counts = Vec::new();
+    for table in COUNTED_TABLES {
+        let exists: bool =
+            conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)", [table], |r| r.get(0))?;
+        if exists {
+            counts.push((table, conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?));
+        }
+    }
+    Ok(RowCounts(counts))
+}
+
+/// Checks that `path` is a RoomLog database this build can use: undamaged (a
+/// full integrity check), not from a newer RoomLog, and with the tables every
+/// version has had. Read-only, so it's safe on a live database.
+pub fn check_file(path: &std::path::Path) -> Result<FileCheck, String> {
+    let shown = path.display();
+    if !path.is_file() {
+        return Err(format!("{shown} doesn't exist"));
+    }
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| format!("Can't open {shown}: {e}"))?;
+    conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;
+    // The first read is where a file that isn't SQLite at all shows up.
+    let problems: Vec<String> = conn
+        .prepare("PRAGMA integrity_check(10)")
+        .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
+        .map_err(|e| format!("{shown} isn't a RoomLog database: {e}"))?;
+    if problems != ["ok"] {
+        return Err(format!("{shown} is damaged: {}", problems.join("; ")));
+    }
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+    let version = usize::try_from(version).map_err(|_| format!("{shown} has an invalid schema version {version}"))?;
+    if version > schema_version() {
+        return Err(format!(
+            "{shown} is from a newer RoomLog (schema v{version}; this one understands up to v{}); upgrade RoomLog first",
+            schema_version()
+        ));
+    }
+    for table in CORE_TABLES {
+        let exists: bool = conn
+            .query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)", [table], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if !exists {
+            return Err(format!("{shown} isn't a RoomLog database (no {table} table)"));
+        }
+    }
+    let counts = row_counts(&conn).map_err(|e| e.to_string())?;
+    Ok(FileCheck { version, counts })
+}
+
 /// Opens a database as an older release would have left it (tests only).
 #[cfg(test)]
 pub fn open_at_version(path: &str, version: usize) -> rusqlite::Result<Connection> {

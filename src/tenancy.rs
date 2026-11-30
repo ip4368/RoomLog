@@ -556,22 +556,9 @@ impl Multi {
     /// Adds a church from an existing RoomLog database file (e.g. a self-hosted
     /// one): a consistent copy, upgraded to this version.
     pub fn import(&self, slug: &str, name: &str, source: &Path) -> Result<ChurchRow, String> {
+        db::check_file(source)?;
         let src = Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| format!("Can't open {}: {e}", source.display()))?;
-        let tables: i64 = src
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('settings', 'rooms', 'events')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        if tables != 3 {
-            return Err(format!("{} isn't a RoomLog database", source.display()));
-        }
-        let version: i64 = src.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(|e| e.to_string())?;
-        if usize::try_from(version).unwrap_or(usize::MAX) > db::schema_version() {
-            return Err(format!("{} is from a newer RoomLog; upgrade this server first", source.display()));
-        }
         let backups = self.data_dir.join("backups");
         self.add(slug, name, |path| {
             src.execute("VACUUM INTO ?1", [path]).map_err(|e| format!("Copying failed: {e}"))?;
