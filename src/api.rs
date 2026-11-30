@@ -941,6 +941,80 @@ async fn schedule(_: Staff, church: Church, Query(q): Query<ScheduleQuery>) -> A
     Ok(Json(json!({ "occurrences": occ, "loans": loans, "booked_events": booked, "refs": load_refs(&conn)? })))
 }
 
+/// Everything the staff calendar draws for a period: every room, church
+/// events (approved bookings included, cancelled dates marked), pending
+/// requests where they would go, and equipment loans out in the period.
+/// Pending dates are flagged if they overlap something already in the room
+/// (`clash`) or another pending request (`competing`).
+async fn calendar(_: Staff, church: Church, Query(q): Query<ScheduleQuery>) -> ApiResult<Value> {
+    let conn = church.conn();
+    let today = now(&conn);
+    let from = q
+        .from
+        .as_deref()
+        .and_then(|f| NaiveDate::parse_from_str(f, "%Y-%m-%d").ok())
+        .unwrap_or_else(|| today.date());
+    let days = q.days.unwrap_or(7).clamp(1, 62);
+    let start = from.and_time(NaiveTime::MIN);
+    let window = Span::new(start, start + Duration::days(days));
+
+    let rooms: Vec<Value> = conn
+        .prepare("SELECT id, name, bookable, capacity FROM rooms ORDER BY name")?
+        .query_map([], |r| {
+            Ok(json!({ "id": r.get::<_, Id>(0)?, "name": r.get::<_, String>(1)?,
+                       "bookable": r.get::<_, bool>(2)?, "capacity": r.get::<_, Option<i64>>(3)? }))
+        })?
+        .collect::<Result<_, _>>()?;
+    let groups: HashMap<Id, String> = list_group_rows(&conn)?.into_iter().map(|g| (g.id, g.name)).collect();
+    let booked = db::booked_events(&conn)?;
+    let occ = db::expand_occurrences(&conn, &window)?;
+    let events: Vec<Value> = occ
+        .iter()
+        .map(|o| {
+            let cancel = o.overrides.iter().find(|x| x.type_id.is_none() && x.kind_id.is_none());
+            json!({
+                "event_id": o.event_id,
+                "booking_id": booked.get(&o.event_id).map(|b| b.0),
+                "title": o.title,
+                "room_id": o.room_id,
+                "group": o.group_id.and_then(|g| groups.get(&g)),
+                "start": o.start,
+                "end": o.end,
+                "cancelled": o.cancelled,
+                "cancel_override_id": cancel.map(|c| c.id),
+                "cancel_note": cancel.map(|c| c.note.as_str()),
+            })
+        })
+        .collect();
+
+    let pending = bookings::pending_occurrences(&conn, &window)?;
+    let span = |start, end| Span::new(start, end);
+    let pending: Vec<Value> = pending
+        .iter()
+        .map(|p| {
+            let s = span(p.start, p.end);
+            let clash = occ.iter().any(|o| !o.cancelled && o.room_id == p.room_id && s.overlaps(&span(o.start, o.end)));
+            let competing = pending
+                .iter()
+                .any(|x| x.booking_id != p.booking_id && x.room_id == p.room_id && s.overlaps(&span(x.start, x.end)));
+            let mut v = serde_json::to_value(p).unwrap_or(Value::Null);
+            v["clash"] = json!(clash);
+            v["competing"] = json!(competing);
+            v
+        })
+        .collect();
+
+    Ok(Json(json!({
+        "from": from,
+        "days": days,
+        "now": today,
+        "rooms": rooms,
+        "events": events,
+        "pending": pending,
+        "loans": loans_overlapping(&conn, &window)?,
+    })))
+}
+
 #[derive(Deserialize)]
 struct OverrideIn {
     event_id: Id,
@@ -1731,6 +1805,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/events", get(list_events).post(create_event))
         .route("/api/events/{id}", put(update_event).delete(delete_event))
         .route("/api/schedule", get(schedule))
+        .route("/api/calendar", get(calendar))
         .route("/api/overrides", post(create_override))
         .route("/api/overrides/{id}", delete(delete_override))
         .route("/api/check", post(admin_check))

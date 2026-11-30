@@ -1281,3 +1281,85 @@ fn check_file_accepts_usable_databases_and_rejects_the_rest() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn calendar_shows_events_pending_requests_and_clashes() {
+    let mut admin = Client::new();
+    admin.login_admin().await;
+    let hall = admin.ok("POST", "/api/rooms", Some(json!({"name": "Main Hall"}))).await["id"].as_i64().unwrap();
+    let lounge = admin.ok("POST", "/api/rooms", Some(json!({"name": "Lounge"}))).await["id"].as_i64().unwrap();
+    let office = admin.ok("POST", "/api/rooms", Some(json!({"name": "Office", "bookable": false}))).await["id"].as_i64().unwrap();
+    let sunday = next_sunday();
+    let service = admin
+        .ok(
+            "POST",
+            "/api/events",
+            Some(json!({"title": "Sunday Service", "room_id": hall, "start_date": sunday.to_string(),
+                        "start_time": "09:00", "duration_minutes": 180, "recurrence": "weekly"})),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    // Staff cancel next week's service; it stays on the calendar, marked.
+    let next = sunday + Duration::days(7);
+    admin
+        .ok("POST", "/api/overrides", Some(json!({"event_id": service, "occurrence_start": at(next, "09:00"), "note": "Away day"})))
+        .await;
+
+    let mut public = admin.same_system();
+    let request = |room: i64, title: &str, start: String, end: String| {
+        json!({"room_id": room, "title": title, "organiser_name": "Casey", "email": "c@example.org",
+               "start_at": start, "end_at": end})
+    };
+    // Overlaps the service; two requests competing for the lounge; one free.
+    for (room, title, s, e) in [
+        (hall, "Clashing", "11:00", "13:00"),
+        (lounge, "First", "14:00", "16:00"),
+        (lounge, "Second", "15:00", "17:00"),
+        (hall, "Free", "13:00", "14:00"),
+    ] {
+        public.ok("POST", "/api/public/bookings", Some(request(room, title, at(sunday, s), at(sunday, e)))).await;
+    }
+
+    let (s, _) = public.call("GET", "/api/calendar", None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "the staff calendar needs a login");
+
+    let cal = admin.ok("GET", &format!("/api/calendar?from={sunday}&days=14"), None).await;
+    assert_eq!(cal["days"], 14);
+    assert!(cal["now"].is_string());
+    let rooms = cal["rooms"].as_array().unwrap();
+    assert_eq!(rooms.len(), 3, "every room, store rooms and offices too");
+    assert!(rooms.iter().any(|r| r["id"] == office && r["bookable"] == false));
+
+    let events = cal["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2, "two Sundays of the service: {events:?}");
+    assert_eq!(events[0]["cancelled"], false);
+    assert_eq!(events[1]["cancelled"], true);
+    assert_eq!(events[1]["cancel_note"], "Away day");
+    assert!(events[1]["cancel_override_id"].is_i64());
+
+    let pending = cal["pending"].as_array().unwrap();
+    let flags = |title: &str| {
+        let p = pending.iter().find(|p| p["title"] == title).unwrap();
+        (p["clash"].as_bool().unwrap(), p["competing"].as_bool().unwrap())
+    };
+    assert_eq!(pending.len(), 4);
+    assert_eq!(flags("Clashing"), (true, false));
+    assert_eq!(flags("First"), (false, true));
+    assert_eq!(flags("Second"), (false, true));
+    assert_eq!(flags("Free"), (false, false), "back-to-back with the service isn't a clash");
+    assert_eq!(pending[0]["organiser"], "Casey");
+
+    // Once approved, a request is a church event linked to its booking.
+    let free = admin.ok("GET", "/api/bookings?status=pending", None).await;
+    let free = free.as_array().unwrap().iter().find(|b| b["title"] == "Free").unwrap()["id"].as_i64().unwrap();
+    admin.ok("POST", &format!("/api/bookings/{free}/approve"), Some(json!({}))).await;
+    let cal = admin.ok("GET", &format!("/api/calendar?from={sunday}&days=1"), None).await;
+    assert_eq!(cal["pending"].as_array().unwrap().len(), 3);
+    let booked = cal["events"].as_array().unwrap().iter().find(|e| e["title"] == "Free").unwrap().clone();
+    assert_eq!(booked["booking_id"], free);
+
+    // The public availability carries the church's clock for the "now" line.
+    let avail = public.ok("GET", &format!("/api/public/availability?from={sunday}"), None).await;
+    assert!(avail["now"].is_string());
+}

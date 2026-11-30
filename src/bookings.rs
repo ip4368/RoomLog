@@ -858,7 +858,7 @@ async fn public_availability(church: Church, Query(q): Query<AvailabilityQuery>)
         .map(|o| json!({ "room_id": o.room_id, "start": o.start, "end": o.end,
                          "title": public_title(o.event_id, &o.title, &booked) }))
         .collect();
-    Ok(Json(json!({ "from": from, "days": days, "busy": busy })))
+    Ok(Json(json!({ "from": from, "days": days, "now": now(&conn), "busy": busy })))
 }
 
 async fn public_check(church: Church, Json(b): Json<BookingIn>) -> ApiResult<Value> {
@@ -952,6 +952,39 @@ pub fn event_clashes(conn: &Connection, event_id: Id) -> Result<Vec<Clash>, ApiE
     let busy: Vec<Busy> =
         others.into_iter().map(|o| Busy { event_id: o.event_id, title: o.title, start: o.start, end: o.end }).collect();
     Ok(clash::find_clashes(&dates, &busy))
+}
+
+/// One date of a pending request, drawn on the staff calendar where it would go.
+#[derive(Serialize)]
+pub struct PendingOccurrence {
+    pub booking_id: Id,
+    pub title: String,
+    pub room_id: Id,
+    /// The organisation, or the organiser's name.
+    pub organiser: String,
+    pub start: NaiveDateTime,
+    pub end: NaiveDateTime,
+    pub repeats: bool,
+}
+
+/// Every date of every pending request that falls in `window`.
+pub fn pending_occurrences(conn: &Connection, window: &Span) -> rusqlite::Result<Vec<PendingOccurrence>> {
+    let mut out = Vec::new();
+    for b in load_bookings(conn, "WHERE status = 'pending'", &[])? {
+        let organiser = if b.organisation.is_empty() { &b.organiser_name } else { &b.organisation };
+        for s in occurrences(&b.rule).into_iter().filter(|s| s.overlaps(window)) {
+            out.push(PendingOccurrence {
+                booking_id: b.id,
+                title: b.title.clone(),
+                room_id: b.room_id,
+                organiser: organiser.clone(),
+                start: s.start,
+                end: s.end,
+                repeats: b.rule.recurrence != Recurrence::None,
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// The booking an event came from, if any.

@@ -16,7 +16,7 @@ the next person who asked was also told yes. Nothing was racing; the record was 
 date.
 
 **Fix:** approving a booking *is* recording it, so there's no second step to forget. The
-public availability page (`/rooms`) reads the same data, so it can't fall behind.
+public calendar (`/rooms`) reads the same data, so it can't fall behind.
 
 ## Decisions (2026-11-17)
 
@@ -79,6 +79,24 @@ Consequences, all handled:
 * While a booking is pending, its detail page shows any **approved loan it would leave
   short** (`engine::check_allocation` with and without the booking), so the office can talk
   to the AV team first.
+
+## Calendar (2026-11-29)
+
+`/rooms` (public) and `/admin/calendar` (staff) are one calendar (`static/calendar.js`) with
+day, week (rooms × days), room (one room's week), month and list views.
+
+* The public version reads `/api/public/availability` as before: busy times only, no pending
+  requests, the same title rules.
+* Staff read `/api/calendar`: every room, church events (with `booking_id` for approved
+  bookings, and cancelled dates marked), **pending requests expanded to their dates** and
+  flagged `clash` (overlaps something not cancelled in the room) or `competing` (overlaps
+  another pending request), and loans in the period. This is the "check it at a glance" view
+  the bookings list couldn't give: a request is seen next to what it would collide with.
+* Times are church-local wall-clock times throughout. The browser handles them as UTC
+  milliseconds so its own time zone and DST never move anything, and the "now" line uses
+  the server's clock (the church's time zone), returned as `now`.
+* Choosing a time on the calendar opens the normal booking form prefilled
+  (`?room=&start=&end=`), so all the validation and clash checks stay in one place.
 
 ## Data model
 

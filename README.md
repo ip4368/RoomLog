@@ -253,7 +253,8 @@ HTTPS or on `localhost`.
 
 ### Room bookings
 
-**Organisers** use `/rooms` to see what's already booked, then `/book` to ask for a room:
+**Organisers** use `/rooms` (the calendar, below) to see what's already booked, then `/book`
+to ask for a room, or just drag across a free time on the calendar to start a request for it:
 date and exact times (any start and end; include set-up and pack-down), optionally repeating
 weekly, every N weeks or monthly (up to a year), the equipment they'd like to use from that
 room, and whether they'd like AV help. **Check availability** shows any clashes date by date
@@ -274,6 +275,36 @@ Bookings that arrive by phone or email go in through **+ New booking** (*Save & 
 
 The public calendar shows church events by name and external bookings as "Booked", unless the
 organiser ticked *show the event name*. Pending requests aren't shown.
+
+### The calendar
+
+Staff have **Calendar** (`/admin/calendar`); the public get the same calendar at `/rooms`.
+Its views:
+
+* **Day**: rooms side by side, hour by hour, with a line at the current time. The daily sheet
+  for the office or caretaker (it prints).
+* **Week**: rooms down the side, days across, each cell with a bar of the day's busy times.
+  The quickest way to compare rooms and spot a free evening.
+* **Room**: one room's week, a day per column, for "when is the hall free?".
+* **Month**: what's on each day, for planning ahead (dots on a phone).
+* **List**: day by day; the default on phones.
+
+Drag across free time in the Day or Room view (or tap it) to book it. You're warned if the
+time overlaps something. **Find a free time** lists free slots of a given length across rooms,
+by number of people, time of day and days of the week, each with a *Book* button.
+Rooms can be hidden or shown (double-click to show just one); the view and hidden rooms are
+remembered on the device. Keys: ←/→ move, T today, D/W/R/M/L change view.
+
+Staff also see:
+
+* **pending requests** drawn where they would go (hatched), outlined in red when they clash
+  with something already booked and marked when they compete with another request;
+* **cancelled dates**, struck through with the reason;
+* **equipment loans** going out, out, and due back (overdue in red).
+
+Click an entry for details and a link to the booking or loan. Staff can also cancel or restore
+a single date of an event from there. Each of these can be switched off, and store rooms start
+hidden.
 
 ### Equipment loans
 
@@ -299,7 +330,8 @@ which room to collect each item from. They never see group contact details.
   you're warned and must confirm before church events in that room are left short.
 
 Other tools: **Quick check** (ad-hoc "can we lend X on these dates?"), **Schedule**
-(upcoming church events, cancel a single date such as school holidays, see what's out on loan).
+(upcoming church events with the equipment each needs, cancel a single date such as school
+holidays, see what's out on loan).
 
 ## How availability is worked out
 

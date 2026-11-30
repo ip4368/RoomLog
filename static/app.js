@@ -186,6 +186,7 @@ const needsRoleNote = (role) => h('p', { class: 'muted small' },
 // [href, label, role needed to see it (null = all staff), pending-count key]
 const ADMIN_NAV = [
   ['/admin/bookings', 'Bookings', null, 'pending_bookings'],
+  ['/admin/calendar', 'Calendar', null],
   ['/admin/loans', 'Loans', null, 'pending_loans'],
   ['/admin/check', 'Quick check', null],
   ['/admin/schedule', 'Schedule', null],
@@ -224,13 +225,14 @@ async function route() {
     showNav(path);
     if (path === '/') return await pageHome();
     if (path === '/request') return await pageRequestForm();
-    if (path === '/rooms') return await pageAvailability();
+    if (path === '/rooms') return await pageCalendar(false);
     if (path === '/book') return await pageBookRoom();
     if ((r = m(/^\/booking\/([A-Za-z0-9]+)$/))) return await pageBookingStatus(r[1]);
     if ((r = m(/^\/status\/([A-Za-z0-9]+)$/))) return await pageStatus(r[1]);
     if (path === '/admin/login') return pageLogin();
     if (path === '/admin') return navigate(adminHome(), true);
     if (path === '/admin/loans') return await pageLoans();
+    if (path === '/admin/calendar') return await pageCalendar(true);
     if (path === '/admin/bookings') return await pageBookings();
     if (path === '/admin/bookings/new') return await pageBookingEdit(null);
     if ((r = m(/^\/admin\/bookings\/(\d+)\/edit$/))) return await pageBookingEdit(+r[1]);
@@ -610,61 +612,6 @@ async function pageStatus(token) {
 
 // ------------------------------------------------------------ room booking
 
-/** Split busy blocks into per-day pieces (a booking can run past midnight). */
-function busyOnDay(busy, day) {
-  const dayStart = new Date(`${day}T00:00`);
-  const dayEnd = new Date(dayStart.getTime() + 86400000);
-  return busy
-    .map((b) => ({ ...b, s: toDate(b.start), e: toDate(b.end) }))
-    .filter((b) => b.s < dayEnd && b.e > dayStart)
-    .map((b) => ({ ...b, s: b.s < dayStart ? dayStart : b.s, e: b.e > dayEnd ? dayEnd : b.e, dayStart }))
-    .sort((a, b) => a.s - b.s);
-}
-
-function timeline(pieces) {
-  const pct = (d, start) => ((d - start) / 86400000) * 100;
-  return h('div', { class: 'timeline', 'aria-hidden': 'true' },
-    pieces.map((p) => h('span', { style: `left:${pct(p.s, p.dayStart)}%;width:${Math.max(0.6, pct(p.e, p.dayStart) - pct(p.s, p.dayStart))}%`, title: p.title })));
-}
-
-async function pageAvailability() {
-  const params = new URLSearchParams(location.search);
-  const from = params.get('from') || isoDate(new Date());
-  const roomFilter = params.get('room') || '';
-  const [rooms, avail] = await Promise.all([GET('/api/public/rooms'), GET(`/api/public/availability?from=${from}&days=7`)]);
-  const shift = (days) => isoDate(new Date(new Date(`${from}T00:00`).getTime() + days * 86400000));
-  const go = (f, r) => navigate(`/rooms?from=${f}${r ? `&room=${r}` : ''}`);
-  const fromIn = h('input', { type: 'date', value: from, onchange: () => go(fromIn.value, roomSel.value) });
-  const roomSel = h('select', { onchange: () => go(from, roomSel.value) }, h('option', { value: '' }, 'All rooms'),
-    rooms.map((r) => h('option', { value: r.id }, r.name)));
-  roomSel.value = roomFilter;
-  const shown = rooms.filter((r) => !roomFilter || String(r.id) === roomFilter);
-  const days = [...Array(7)].map((_, i) => shift(i));
-  render(
-    h('div', { class: 'row' }, h('h1', {}, 'Room availability'), h('span', { class: 'spacer' }),
-      h('a', { class: 'btn primary', href: '/book', 'data-link': true }, 'Book a room')),
-    h('p', { class: 'muted' }, 'Times shown are already taken. Requests waiting for a decision are not shown, so a free time could still be requested by someone else.'),
-    h('div', { class: 'card row' },
-      h('button', { class: 'small', onclick: () => go(shift(-7), roomFilter) }, '← Previous week'),
-      fromIn,
-      h('button', { class: 'small', onclick: () => go(shift(7), roomFilter) }, 'Next week →'),
-      h('span', { class: 'spacer' }), roomSel),
-    rooms.length === 0 ? h('p', { class: 'muted' }, 'No rooms are available to book online.') :
-      h('div', { class: 'card' }, days.map((day) => [
-        h('div', { class: 'day' }, fmtDate(`${day}T00:00`)),
-        shown.map((room) => {
-          const pieces = busyOnDay(avail.busy.filter((b) => b.room_id === room.id), day);
-          return h('div', { class: 'avail-row' },
-            h('div', { class: 'avail-room' }, room.name),
-            h('div', { class: 'avail-busy' },
-              timeline(pieces),
-              pieces.length ? pieces.map((p) => h('span', { class: 'pill busy' }, `${fmtTime(p.s)}–${p.e.getTime() === p.dayStart.getTime() + 86400000 ? '24:00' : fmtTime(p.e)} ${p.title}`))
-                : h('span', { class: 'muted small' }, 'Free all day')),
-            h('a', { class: 'btn small', href: `/book?room=${room.id}&date=${day}`, 'data-link': true }, 'Book'));
-        })])),
-  );
-}
-
 /** Options for the "Repeats" select, which depend on the first date. */
 function repeatOptions(dateStr) {
   const opts = [['none', 'Just once'], ['weekly:1', 'Every week'], ['weekly:2', 'Every 2 weeks'], ['weekly:3', 'Every 3 weeks'], ['weekly:4', 'Every 4 weeks']];
@@ -815,16 +762,28 @@ function bookingCheckView(check) {
     h('p', {}, 'Try a different time or room. For repeating bookings you can still send the request, and the office can approve just the free dates.'));
 }
 
+/** Room and times from ?room=&start=&end= (the calendar) or ?date= links. */
+function slotFromParams(params) {
+  const slot = {};
+  const dt = (s) => (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(s || '') ? s : null);
+  if (params.get('room')) slot.room_id = +params.get('room');
+  if (dt(params.get('start')) && dt(params.get('end'))) {
+    slot.start_at = params.get('start');
+    slot.end_at = params.get('end');
+  } else if (/^\d{4}-\d{2}-\d{2}$/.test(params.get('date') || '')) {
+    slot.start_at = `${params.get('date')}T10:00`;
+    slot.end_at = `${params.get('date')}T12:00`;
+  }
+  return slot;
+}
+
 async function pageBookRoom() {
   const rooms = await GET('/api/public/rooms');
   if (!rooms.length) return render(h('h1', {}, 'Book a room'), h('p', { class: 'muted' }, 'No rooms are available to book online at the moment.'));
   const params = new URLSearchParams(location.search);
   const initial = {};
   if (params.get('room')) initial.room_id = +params.get('room');
-  if (params.get('date')) {
-    initial.start_at = `${params.get('date')}T10:00`;
-    initial.end_at = `${params.get('date')}T12:00`;
-  }
+  Object.assign(initial, slotFromParams(params));
   const form = bookingForm(rooms, initial);
   const submit = h('button', { type: 'submit', class: 'primary' }, 'Send booking request');
   const wrap = h('form', {}, form.el, h('div', { class: 'row' }, submit));
@@ -845,7 +804,7 @@ async function pageBookRoom() {
   render(
     h('h1', {}, 'Book a room'),
     h('p', { class: 'muted' }, 'Ask to use a room at ', churchName, '. Every request is reviewed by the church office. ',
-      h('a', { href: '/rooms', 'data-link': true }, 'See what is already booked.')),
+      h('a', { href: '/rooms', 'data-link': true }, 'See what is already booked'), ', or choose a free time on the calendar.'),
     wrap,
   );
 }
@@ -940,7 +899,7 @@ async function pageBookings() {
   const rName = Object.fromEntries(rooms.map((r) => [r.id, r.name]));
   render(
     h('div', { class: 'row' }, h('h1', {}, 'Room bookings'), h('span', { class: 'spacer' }),
-      h('a', { class: 'btn', href: '/rooms', 'data-link': true }, 'Availability'),
+      h('a', { class: 'btn', href: '/admin/calendar', 'data-link': true }, 'Calendar'),
       hasRole('bookings') ? h('a', { class: 'btn primary', href: '/admin/bookings/new', 'data-link': true }, '+ New booking') : null),
     h('div', { class: 'row', style: 'margin-bottom:0.8rem' }, BOOKING_FILTERS.map(([k, label]) =>
       h('a', { class: 'btn small' + (k === status ? ' primary' : ''), href: `/admin/bookings?status=${k}`, 'data-link': true }, label))),
@@ -960,7 +919,7 @@ async function pageBookings() {
 async function pageBookingEdit(id) {
   if (!hasRole('bookings')) return render(h('h1', {}, 'Room booking'), needsRoleNote('bookings'));
   const [rooms, existing] = await Promise.all([GET('/api/public/rooms'), id ? GET(`/api/bookings/${id}`) : null]);
-  const initial = existing ? existing.booking : {};
+  const initial = existing ? existing.booking : slotFromParams(new URLSearchParams(location.search));
   const form = bookingForm(rooms, initial, { staff: true });
   const save = h('button', { type: 'submit', class: id ? 'primary' : '' }, id ? 'Save changes' : 'Save as pending');
   const saveApprove = id ? null : h('button', { type: 'button', class: 'primary' }, 'Save & approve');
@@ -1105,7 +1064,7 @@ async function pageBooking(id) {
         h('a', { href: `/booking/${b.token}`, target: '_blank', class: 'small' }, 'open'),
         h('button', { class: 'small', onclick: () => copyText(statusLink) }, 'Copy'),
         canEdit && b.status === 'pending' ? h('a', { class: 'btn small', href: `/admin/bookings/${id}/edit`, 'data-link': true }, 'Edit request') : null,
-        b.event_id ? h('a', { class: 'btn small', href: `/admin/schedule?from=${isoDate(toDate(b.start_at))}`, 'data-link': true }, 'View on schedule') : null)),
+        ['pending', 'approved'].includes(b.status) ? h('a', { class: 'btn small', href: `/admin/calendar?view=day&date=${b.start_at.slice(0, 10)}`, 'data-link': true }, 'See on calendar') : null)),
 
     clashCount ? h('div', { class: b.status === 'pending' ? 'banner bad' : 'banner warn' },
       b.status === 'pending'
@@ -1539,8 +1498,9 @@ async function pageSchedule() {
   const byDay = groupBy(d.occurrences, (o) => o.start.slice(0, 10));
   const reload = () => pageSchedule();
   render(
-    h('h1', {}, 'Church schedule'),
-    h('p', { class: 'muted' }, 'Church events and approved room bookings.'),
+    h('div', { class: 'row' }, h('h1', {}, 'Church schedule'), h('span', { class: 'spacer' }),
+      h('a', { class: 'btn', href: `/admin/calendar?view=agenda&date=${from}`, 'data-link': true }, 'Calendar view')),
+    h('p', { class: 'muted' }, 'Church events and approved room bookings, with the equipment each needs.'),
     h('div', { class: 'row card' }, field('From', fromIn), field('Show', daysIn)),
     d.loans.length ? h('div', { class: 'card' }, h('h2', { style: 'margin-top:0' }, 'Loans in this period'),
       d.loans.map((l) => h('div', { class: 'row' }, statusBadge(l.status),
