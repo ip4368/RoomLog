@@ -95,6 +95,9 @@ day, week (rooms × days), room (one room's week), month and list views.
 * Times are church-local wall-clock times throughout. The browser handles them as UTC
   milliseconds so its own time zone and DST never move anything, and the "now" line uses
   the server's clock (the church's time zone), returned as `now`.
+* Colour means **room** (assigned in id order, bookable rooms first, so the public and staff
+  calendars agree); the fill means the kind of entry (solid event, light booking, hatched
+  request). Red is kept for clashes and the "now" line.
 * Choosing a time on the calendar opens the normal booking form prefilled
   (`?room=&start=&end=`), so all the validation and clash checks stay in one place.
 

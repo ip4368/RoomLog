@@ -289,13 +289,17 @@ Its views:
 * **Month**: what's on each day, for planning ahead (dots on a phone).
 * **List**: day by day; the default on phones.
 
+Each room has its own colour, used everywhere it appears (dots on a phone's month view), and
+the calendar uses the whole window: the hours stretch to fill the screen.
+
 Drag across free time in the Day or Room view (or tap it) to book it. You're warned if the
 time overlaps something. **Find a free time** lists free slots of a given length across rooms,
 by number of people, time of day and days of the week, each with a *Book* button.
 Rooms can be hidden or shown (double-click to show just one); the view and hidden rooms are
 remembered on the device. Keys: ←/→ move, T today, D/W/R/M/L change view.
 
-Staff also see:
+Staff also see (the fill shows what kind of entry it is: solid for church events, light for
+bookings):
 
 * **pending requests** drawn where they would go (hatched), outlined in red when they clash
   with something already booked and marked when they compete with another request;

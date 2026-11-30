@@ -17,8 +17,10 @@
 const CAL_MIN = 60000;
 const CAL_HOUR = 60 * CAL_MIN;
 const CAL_DAY = 24 * CAL_HOUR;
-/** Pixels per hour in the time grids. */
-const CAL_PX = 44;
+/** Pixels per hour in the time grids: at least this, more if the window has room. */
+const CAL_PX = 40;
+/** Room colours (.rc0 … in style.css). */
+const CAL_COLOURS = 10;
 
 function nv(s) {
   const [d, t = '00:00'] = String(s).split('T');
@@ -80,7 +82,7 @@ function calStep(view, date, dir) {
 }
 
 function calTitle(view, date, range) {
-  if (view === 'day') return nvLongDay(range.from);
+  if (view === 'day') return nvFmt(range.from, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
   if (view === 'month') return nvFmt(nvAddMonths(nv(date), 0), { month: 'long', year: 'numeric' });
   const last = range.from + (range.days - 1) * CAL_DAY;
   const sameMonth = new Date(range.from).getUTCMonth() === new Date(last).getUTCMonth();
@@ -103,6 +105,61 @@ function calPrefs(staff) {
 function calSavePrefs(staff, prefs) {
   try { localStorage.setItem(calPrefsKey(staff), JSON.stringify(prefs)); } catch (_) { /* private mode */ }
 }
+
+/**
+ * Gives each room a colour class (r.rc) and each item its room's. Bookable
+ * rooms come first, in id order, so a room has the same colour on the public
+ * calendar (bookable rooms only) as on the staff one.
+ */
+function calColourRooms(rooms, items) {
+  const order = [...rooms].sort((a, b) => (b.bookable - a.bookable) || a.id - b.id);
+  order.forEach((r, i) => { r.rc = `rc${i % CAL_COLOURS}`; });
+  const byId = new Map(rooms.map((r) => [r.id, r.rc]));
+  for (const it of items) it.rc = byId.get(it.room_id) || '';
+}
+
+/** A coloured dot for a room. */
+const calDot = (room) => h('span', { class: `dot ${room ? room.rc : ''}`, 'aria-hidden': 'true' });
+
+// Redraws the calendar when the window changes size enough to matter.
+let calRedraw = null;
+let calSize = [window.innerWidth, window.innerHeight];
+let calResizeTimer = 0;
+window.addEventListener('resize', () => {
+  clearTimeout(calResizeTimer);
+  calResizeTimer = setTimeout(() => {
+    if (!calRedraw || !document.querySelector('.cal-page')) return;
+    const [w, ht] = calSize;
+    // A phone's address bar sliding in and out only needs a refit.
+    if (w === window.innerWidth && Math.abs(ht - window.innerHeight) < 120) return calFit();
+    calSize = [window.innerWidth, window.innerHeight];
+    calRedraw();
+  }, 200);
+});
+
+/** Height left in the window below `el` (as if the page were scrolled to the top). */
+const calRoomBelow = (el) => window.innerHeight - (el.getBoundingClientRect().top + window.scrollY) - 14;
+
+/**
+ * Sizes the shown view to the window once it's on screen: the hours of a time
+ * grid stretch to fill the height, and week and month grids fill it too.
+ */
+function calFit() {
+  const grid = document.querySelector('.cal-page .tg');
+  if (grid) {
+    const head = grid.querySelector('.tg-head');
+    const room = calRoomBelow(grid) - (head ? head.offsetHeight : 0);
+    const hour = Math.max(CAL_PX, Math.min(96, Math.floor(room / +grid.dataset.hours)));
+    grid.style.setProperty('--hour', `${hour}px`);
+  }
+  // A table's height works as a minimum (min-height doesn't apply to tables).
+  const fill = (el, prop) => { el.style[prop] = window.innerWidth > 640 ? `${Math.max(0, calRoomBelow(el))}px` : ''; };
+  for (const el of document.querySelectorAll('.cal-page .cal-week')) fill(el, 'height');
+  for (const el of document.querySelectorAll('.cal-page .cal-month')) fill(el, 'minHeight');
+}
+
+/** Rough room for entries per cell before calFit has run: the window less the toolbar and filters. */
+const calSpare = () => window.innerHeight - 235;
 
 /**
  * Rooms, items and loans for `days` days from `from` (YYYY-MM-DD).
@@ -205,6 +262,7 @@ async function pageCalendar(staff) {
   const range = calRange(view, date);
   const data = await calLoad(staff, nvDate(range.from), range.days);
   const rooms = data.rooms;
+  calColourRooms(rooms, data.items);
   const roomById = new Map(rooms.map((r) => [r.id, r]));
   // Store rooms and offices start hidden on the staff calendar.
   const hidden = new Set(prefs.hidden || (staff ? rooms.filter((r) => !r.bookable).map((r) => r.id) : []));
@@ -223,14 +281,32 @@ async function pageCalendar(staff) {
   };
 
   const dateIn = h('input', { type: 'date', value: date, 'aria-label': 'Go to date', onchange: () => dateIn.value && go({ date: dateIn.value }) });
-  const toolbar = h('div', { class: 'cal-toolbar no-print' },
-    h('div', { class: 'row' },
+  const finder = rooms.length ? calFind(ctx) : null;
+  const findBtn = finder ? h('button', {
+    'aria-expanded': 'false', title: 'Free slots of a given length across rooms',
+    onclick: () => {
+      finder.hidden = !finder.hidden;
+      findBtn.setAttribute('aria-expanded', String(!finder.hidden));
+      findBtn.classList.toggle('active', !finder.hidden);
+      if (!finder.hidden) finder.querySelector('select').focus();
+    },
+  }, 'Find a free time') : null;
+  const toolbar = h('div', { class: 'cal-toolbar' },
+    // Staff already see "Calendar" highlighted in the menu.
+    h('h1', { class: staff ? 'sr-only' : '' }, staff ? 'Calendar' : 'Room availability'),
+    h('div', { class: 'row no-print' },
       h('button', { 'data-cal-key': 'today', title: 'Today (T)', onclick: () => go({ date: nvDate(data.now) }) }, 'Today'),
       h('button', { class: 'cal-arrow', 'data-cal-key': 'prev', title: 'Previous (←)', 'aria-label': 'Previous', onclick: () => go({ date: calStep(view, date, -1) }) }, '‹'),
       h('button', { class: 'cal-arrow', 'data-cal-key': 'next', title: 'Next (→)', 'aria-label': 'Next', onclick: () => go({ date: calStep(view, date, 1) }) }, '›'),
       dateIn),
-    h('div', { class: 'seg', role: 'tablist' }, CAL_VIEWS.map(([v, label, key]) =>
-      h('button', { class: v === view ? 'active' : '', role: 'tab', 'aria-selected': String(v === view), 'data-cal-key': v, title: `${label} (${key.toUpperCase()})`, onclick: () => go({ view: v }) }, label))));
+    h('h2', { class: 'cal-title' }, view === 'room' && room ? [calDot(room), `${room.name} · `] : '', calTitle(view, date, range)),
+    h('span', { class: 'spacer' }),
+    h('div', { class: 'seg no-print', role: 'tablist' }, CAL_VIEWS.map(([v, label, key]) =>
+      h('button', { class: v === view ? 'active' : '', role: 'tab', 'aria-selected': String(v === view), 'data-cal-key': v, title: `${label} (${key.toUpperCase()})`, onclick: () => go({ view: v }) }, label))),
+    h('div', { class: 'row no-print' }, findBtn,
+      staff ? h('a', { class: 'btn', href: '/admin/schedule', 'data-link': true }, 'Schedule') : null,
+      staff && ctx.canBook ? h('a', { class: 'btn primary', href: '/admin/bookings/new', 'data-link': true }, '+ New booking') : null,
+      staff ? null : h('a', { class: 'btn primary', href: '/book', 'data-link': true }, 'Book a room')));
 
   const filters = h('div', { class: 'cal-filters no-print' });
   const body = h('div', { class: 'cal-body' });
@@ -254,51 +330,36 @@ async function pageCalendar(staff) {
       content = { day: calDayView, week: calWeekView, month: calMonthView, agenda: calAgendaView }[view](ctx);
     }
     body.replaceChildren(...[content].flat().filter(Boolean));
+    requestAnimationFrame(calFit);
   };
   draw();
+  calRedraw = draw;
 
-  const heading = staff
-    ? h('div', { class: 'row' }, h('h1', {}, 'Calendar'), h('span', { class: 'spacer' }),
-      h('a', { class: 'btn no-print', href: '/admin/schedule', 'data-link': true }, 'Schedule & equipment'),
-      ctx.canBook ? h('a', { class: 'btn primary no-print', href: '/admin/bookings/new', 'data-link': true }, '+ New booking') : null)
-    : h('div', { class: 'row' }, h('h1', {}, 'Room availability'), h('span', { class: 'spacer' }),
-      h('a', { class: 'btn primary no-print', href: '/book', 'data-link': true }, 'Book a room'));
-  const intro = staff
-    ? h('p', { class: 'muted no-print' }, ctx.canBook ? 'Click an entry for details. Drag across free time (or click it) to book it.' : 'Click an entry for details.')
-    : h('p', { class: 'muted no-print' }, 'Shaded times are already taken. Drag across a free time (or tap it) to book it. ',
-      'Requests waiting for a decision are not shown, so a free time could still be requested by someone else.');
-
-  render(h('div', { class: 'cal-page' },
-    heading, intro, toolbar,
-    h('h2', { class: 'cal-title' }, view === 'room' && room ? `${room.name} · ` : '', calTitle(view, date, range)),
-    filters,
-    rooms.length ? calFind(ctx) : null,
-    body));
+  render(h('div', { class: 'cal-page' }, toolbar, filters, finder, body));
 }
 
 // ---------------------------------------------------------------- filters
 
 function calFilters(ctx, { rooms, hidden, prefs, room, draw, saveHidden }) {
-  const out = [];
+  const top = [];
   if (ctx.view === 'room') {
     const sel = h('select', { 'aria-label': 'Room', onchange: () => ctx.go({ room: +sel.value }) },
       rooms.map((r) => h('option', { value: r.id }, r.name + (r.capacity ? ` (up to ${r.capacity})` : ''))));
     if (room) sel.value = room.id;
-    out.push(h('div', { class: 'row' }, h('strong', { class: 'small' }, 'Room'), sel,
-      room && room.public_notes ? h('span', { class: 'muted small' }, room.public_notes) : null));
+    top.push(h('strong', { class: 'small' }, 'Room'), sel,
+      room && room.public_notes ? h('span', { class: 'muted small' }, room.public_notes) : null);
   } else if (rooms.length > 1) {
     const toggle = (id) => { if (hidden.has(id)) hidden.delete(id); else hidden.add(id); saveHidden(); draw(); };
     const only = (id) => { hidden.clear(); rooms.forEach((r) => r.id !== id && hidden.add(r.id)); saveHidden(); draw(); };
     const hiddenCount = ctx.items.filter((it) => hidden.has(it.room_id)).length;
-    out.push(h('div', { class: 'row cal-rooms' },
-      h('strong', { class: 'small' }, 'Rooms'),
+    top.push(
       rooms.map((r) => h('button', {
-        class: 'chip' + (hidden.has(r.id) ? '' : ' on'), 'aria-pressed': String(!hidden.has(r.id)),
+        class: `chip ${r.rc}${hidden.has(r.id) ? '' : ' on'}`, 'aria-pressed': String(!hidden.has(r.id)),
         title: 'Click to show or hide. Double-click to show only this room.',
         onclick: () => toggle(r.id), ondblclick: () => only(r.id),
-      }, r.name)),
+      }, calDot(r), r.name)),
       hidden.size ? h('button', { class: 'small', onclick: () => { hidden.clear(); saveHidden(); draw(); } }, 'Show all') : null,
-      hiddenCount ? h('span', { class: 'muted small' }, `${hiddenCount} more in hidden rooms`) : null));
+      hiddenCount ? h('span', { class: 'muted small' }, `${hiddenCount} more in hidden rooms`) : null);
   }
 
   if (ctx.staff) {
@@ -307,21 +368,22 @@ function calFilters(ctx, { rooms, hidden, prefs, room, draw, saveHidden }) {
     const pend = ctx.data.items.filter((it) => it.type === 'pending' && !hidden.has(it.room_id));
     const ids = new Set(pend.map((p) => p.booking_id));
     const clashing = new Set(pend.filter((p) => p.clash).map((p) => p.booking_id));
-    out.push(h('div', { class: 'row' },
-      box('pending', 'Pending requests'), box('cancelled', 'Cancelled dates'), box('loans', 'Equipment loans'),
-      h('span', { class: 'spacer' }),
+    top.push(h('span', { class: 'spacer' }),
       ids.size ? h('a', { class: 'small', href: '/admin/bookings?status=pending', 'data-link': true },
         `${ids.size} pending request${ids.size > 1 ? 's' : ''} in view`,
-        clashing.size ? h('span', { class: 'cal-warn' }, ` · ${clashing.size} clash${clashing.size > 1 ? 'es' : ''}`) : null) : null));
+        clashing.size ? h('span', { class: 'cal-warn' }, ` · ${clashing.size} clash${clashing.size > 1 ? 'es' : ''}`) : null) : null,
+      h('span', { class: 'cal-shows' }, box('pending', 'Requests'), box('cancelled', 'Cancelled'), box('loans', 'Loans')));
   }
 
-  const swatch = (type, label) => h('span', { class: 'legend' }, h('span', { class: `sw t-${type}` }), label);
-  out.push(h('div', { class: 'row cal-legend small muted' }, ctx.staff
-    ? [swatch('event', 'Church event'), swatch('booking', 'Room booking'), swatch('pending', 'Pending request'),
-      h('span', { class: 'legend' }, h('span', { class: 'sw t-pending clash' }), 'Clashes'),
-      h('span', { class: 'legend' }, h('span', { class: 'sw cancelled' }), 'Cancelled date')]
-    : [swatch('busy', 'Taken'), h('span', { class: 'legend' }, h('span', { class: 'sw free' }), 'Free')]));
-  return out;
+  const swatch = (cls, label) => h('span', { class: 'legend' }, h('span', { class: `sw ${cls}` }), label);
+  const hint = ctx.canBook ? 'Drag across free time (or tap it) to book it.' : '';
+  const legend = ctx.staff
+    ? [h('span', {}, 'Colours show the room.'), swatch('t-event', 'Church event'), swatch('t-booking', 'Room booking'),
+      swatch('t-pending', 'Request'), swatch('t-pending clash', 'Clashes'), swatch('t-event cancelled', 'Cancelled'),
+      h('span', { class: 'spacer' }), h('span', {}, 'Click an entry for details. ', hint)]
+    : [h('span', {}, 'Coloured times are taken; colours show the room.'), h('span', {}, hint),
+      h('span', {}, 'Requests waiting for a decision are not shown, so a free time could still be requested by someone else.')];
+  return [top.length ? h('div', { class: 'row cal-rooms' }, top) : null, h('div', { class: 'row cal-legend small muted' }, legend)];
 }
 
 // ----------------------------------------------------------- shared bits
@@ -371,7 +433,7 @@ function calLanes(pieces) {
   flush();
 }
 
-const calItemClass = (it) => `t-${it.type}${it.cancelled ? ' cancelled' : ''}${it.clash ? ' clash' : ''}`;
+const calItemClass = (it) => `${it.rc || ''} t-${it.type}${it.cancelled ? ' cancelled' : ''}${it.clash ? ' clash' : ''}`;
 
 /** A short second line for an entry. */
 function calSub(it) {
@@ -416,7 +478,7 @@ function calDetails(ctx, it, anchor) {
     h('div', { class: `cal-pop-type ${calItemClass(it)}` }, label),
     h('h3', {}, it.title),
     h('div', {}, nvRange(it.s, it.e)),
-    h('div', { class: 'muted' }, room ? room.name : `Room #${it.room_id}`),
+    h('div', { class: 'muted' }, calDot(room), room ? room.name : `Room #${it.room_id}`),
     it.group ? h('div', { class: 'small' }, `Group: ${it.group}`) : null,
     it.type === 'pending' ? h('div', { class: 'small' }, `From ${it.organiser}${it.repeats ? ' · one date of a repeating request' : ''}`) : null,
     it.cancelled ? h('div', { class: 'banner warn' }, 'Cancelled for this date', it.cancel_note ? h('p', {}, it.cancel_note) : null) : null,
@@ -430,7 +492,7 @@ function calDetails(ctx, it, anchor) {
 function calChip(ctx, p, cls, text) {
   const el = h('button', {
     type: 'button', class: `${cls} ${calItemClass(p.it)}`, 'data-cal-item': true,
-    title: `${p.it.title} · ${nvRange(p.it.s, p.it.e)}`,
+    title: `${p.it.title} · ${nvRange(p.it.s, p.it.e)} · ${(ctx.roomById.get(p.it.room_id) || {}).name || ''}`,
     onclick: (e) => { e.stopPropagation(); calDetails(ctx, p.it, el); },
   }, text);
   return el;
@@ -469,25 +531,28 @@ function calTimeGrid(ctx, columns) {
     calLanes(c.pieces);
   }
   const [h0, h1] = calHours(columns.flatMap((c) => c.pieces));
-  const height = (h1 - h0) * CAL_PX;
-  const y = (ms, day) => ((ms - day) / CAL_HOUR - h0) * CAL_PX;
+  // Everything is placed in hours (--hour pixels each), so calFit can stretch
+  // the grid to the window after it's drawn.
+  const px = Math.max(CAL_PX, Math.min(96, Math.floor((calSpare() - 50) / (h1 - h0))));
+  const at = (hours) => `calc(var(--hour) * ${+hours.toFixed(4)})`;
+  const y = (ms, day) => (ms - day) / CAL_HOUR - h0;
   const now = ctx.data.now;
 
-  const grid = h('div', { class: 'tg', style: `grid-template-columns:3.2rem repeat(${columns.length}, minmax(8.5rem, 1fr));--hour:${CAL_PX}px` });
+  const grid = h('div', { class: 'tg', 'data-hours': h1 - h0, style: `grid-template-columns:3.2rem repeat(${columns.length}, minmax(8.5rem, 1fr));--hour:${px}px` });
   grid.append(h('div', { class: 'tg-corner' }));
   for (const c of columns) {
     const today = c.day === nvMidnight(now);
-    grid.append(h('div', { class: 'tg-head' + (today ? ' today' : '') },
+    grid.append(h('div', { class: 'tg-head' + (today ? ' today' : '') + (c.headClass ? ` ${c.headClass}` : '') },
       c.onHead ? h('button', { class: 'linkish', onclick: c.onHead, title: c.headTitle }, c.label) : h('strong', {}, c.label),
       c.sub ? h('div', { class: 'muted small' }, c.sub) : null));
   }
-  grid.append(h('div', { class: 'tg-gutter', style: `height:${height}px` },
-    [...Array(h1 - h0)].map((_, i) => (i ? h('span', { style: `top:${i * CAL_PX}px` }, `${pad(h0 + i)}:00`) : null))));
+  grid.append(h('div', { class: 'tg-gutter', style: `height:${at(h1 - h0)}` },
+    [...Array(h1 - h0)].map((_, i) => (i ? h('span', { style: `top:${at(i)}` }, `${pad(h0 + i)}:00`) : null))));
   for (const c of columns) {
-    const col = h('div', { class: 'tg-col' + (c.day + CAL_DAY <= nvMidnight(now) ? ' past' : ''), style: `height:${height}px` });
+    const col = h('div', { class: 'tg-col' + (c.day + CAL_DAY <= nvMidnight(now) ? ' past' : ''), style: `height:${at(h1 - h0)}` });
     for (const p of c.pieces) {
       const top = y(p.s, c.day);
-      const tall = y(p.e, c.day) - top;
+      const tall = (y(p.e, c.day) - top) * px;
       const it = p.it;
       const start = p.before ? `${nvFmt(it.s, { weekday: 'short' })} ${nvTime(it.s)}` : nvTime(it.s);
       const end = p.after ? `${nvFmt(it.e, { weekday: 'short' })} ${nvTime(it.e)}` : (p.e - c.day === CAL_DAY ? '24:00' : nvTime(it.e));
@@ -495,7 +560,7 @@ function calTimeGrid(ctx, columns) {
       const el = h('button', {
         type: 'button', 'data-cal-item': true,
         class: `cal-item ${calItemClass(it)}${tall < 34 ? ' short' : ''}`,
-        style: `top:${top}px;height:${Math.max(tall, 16)}px;left:calc(${(p.lane / p.lanes) * 100}% + 2px);width:calc(${100 / p.lanes}% - 4px)`,
+        style: `top:${at(top)};height:max(16px, ${at(y(p.e, c.day) - top)});left:calc(${(p.lane / p.lanes) * 100}% + 2px);width:calc(${100 / p.lanes}% - 4px)`,
         title: `${it.title} · ${nvRange(it.s, it.e)}${sub ? ` · ${sub}` : ''}`,
         onclick: (e) => { e.stopPropagation(); calDetails(ctx, it, el); },
       },
@@ -505,7 +570,7 @@ function calTimeGrid(ctx, columns) {
       col.append(el);
     }
     if (now >= c.day && now < c.day + CAL_DAY && now >= c.day + h0 * CAL_HOUR && now <= c.day + h1 * CAL_HOUR) {
-      col.append(h('div', { class: 'tg-now', style: `top:${y(now, c.day)}px`, title: `Now ${nvTime(now)}` }));
+      col.append(h('div', { class: 'tg-now', style: `top:${at(y(now, c.day))}`, title: `Now ${nvTime(now)}` }));
     }
     calEnableSelect(ctx, col, c, h0, h1);
     grid.append(col);
@@ -524,7 +589,7 @@ function calEnableSelect(ctx, col, c, h0, h1) {
     if (ev.button !== 0 || ev.target.closest('[data-cal-item]')) return;
     if (ev.pointerType === 'mouse') ev.preventDefault();
     const rect = col.getBoundingClientRect();
-    // Measured, not CAL_PX: page zoom can scale the column on screen.
+    // Measured: the hour height is fitted to the window, and page zoom scales it.
     const perHour = rect.height / (h1 - h0);
     const at = (clientY) => lo + (Math.max(0, Math.min(rect.height, clientY - rect.top)) / perHour) * CAL_HOUR;
     const snap = (ms, up) => (up ? Math.ceil : Math.floor)(ms / step) * step;
@@ -541,8 +606,8 @@ function calEnableSelect(ctx, col, c, h0, h1) {
     const sel = h('div', { class: 'tg-sel' });
     const paint = () => {
       const [s, e] = span();
-      sel.style.top = `${((s - lo) / CAL_HOUR) * CAL_PX}px`;
-      sel.style.height = `${((e - s) / CAL_HOUR) * CAL_PX}px`;
+      sel.style.top = `calc(var(--hour) * ${(s - lo) / CAL_HOUR})`;
+      sel.style.height = `calc(var(--hour) * ${(e - s) / CAL_HOUR})`;
       sel.textContent = `${nvTime(s)}–${e - c.day === CAL_DAY ? '24:00' : nvTime(e)}`;
     };
     if (calSelEl) calSelEl.remove();
@@ -597,7 +662,7 @@ function calDayView(ctx) {
   const day = ctx.range.from;
   const loans = calLoansOn(ctx, day);
   const columns = ctx.rooms.map((r) => ({
-    label: r.name, sub: r.capacity ? `up to ${r.capacity}` : '', day, room: r,
+    label: r.name, sub: r.capacity ? `up to ${r.capacity}` : '', day, room: r, headClass: `room-head ${r.rc}`,
     items: ctx.items.filter((it) => it.room_id === r.id),
     onHead: () => ctx.go({ view: 'room', room: r.id }), headTitle: `${r.name}: the whole week`,
   }));
@@ -643,7 +708,7 @@ function calWeekView(ctx) {
     for (const d of days) cells.set(`${r.id}:${d}`, calClip(mine, d));
   }
   const [h0, h1] = calHours([...cells.values()].flat());
-  const MAX = 3;
+  const MAX = Math.max(3, Math.min(12, Math.floor(((calSpare() - 55) / Math.max(1, ctx.rooms.length) - 26) / 22)));
   const dayHead = (d) => h('th', { class: d === today ? 'today' : '' },
     h('button', { class: 'linkish', title: 'All rooms on this day', onclick: () => ctx.go({ view: 'day', date: nvDate(d) }) },
       nvFmt(d, { weekday: 'short' }), h('div', { class: 'small muted' }, nvFmt(d, { day: 'numeric', month: 'short' }))));
@@ -651,7 +716,7 @@ function calWeekView(ctx) {
     h('thead', {}, h('tr', {}, h('th', {}, ''), days.map(dayHead))),
     h('tbody', {},
       ctx.rooms.map((r) => h('tr', {},
-        h('th', { scope: 'row' },
+        h('th', { scope: 'row', class: `room-th ${r.rc}` },
           h('button', { class: 'linkish', title: `${r.name}: the week hour by hour`, onclick: () => ctx.go({ view: 'room', room: r.id }) }, r.name),
           r.capacity ? h('div', { class: 'small muted' }, `up to ${r.capacity}`) : null),
         days.map((d) => {
@@ -662,8 +727,9 @@ function calWeekView(ctx) {
             title: 'Open this day', onclick: () => ctx.go({ view: 'day', date: nvDate(d) }),
           },
           calMiniBar(pieces, d, h0, h1),
-          pieces.slice(0, MAX).map((p) => calChip(ctx, p, 'wk-chip', [h('span', { class: 'wk-time' }, p.before ? '…' : nvTime(p.s)), ' ', p.it.title])),
-          pieces.length > MAX ? h('div', { class: 'small muted' }, `+${pieces.length - MAX} more`) : null,
+          // "+1 more" would take the same space as the entry itself.
+          pieces.slice(0, pieces.length === MAX + 1 ? MAX + 1 : MAX).map((p) => calChip(ctx, p, 'wk-chip', [h('span', { class: 'wk-time' }, p.before ? '…' : nvTime(p.s)), ' ', p.it.title])),
+          pieces.length > MAX + 1 ? h('div', { class: 'small muted' }, `+${pieces.length - MAX} more`) : null,
           live.length ? null : h('div', { class: 'small muted' }, 'Free'));
         }))),
       ctx.loans.length ? h('tr', { class: 'loan-row' }, h('th', { scope: 'row' }, 'Equipment loans'),
@@ -673,8 +739,8 @@ function calWeekView(ctx) {
 /** Month: the shape of the month; each day lists what's on. */
 function calMonthView(ctx) {
   const today = nvMidnight(ctx.data.now);
-  const multiRoom = ctx.rooms.length > 1;
-  const MAX = 3;
+  // The grid fills the window; fit as many entries per day as there's room for.
+  const MAX = Math.max(2, Math.min(10, Math.floor(((calSpare() - 30) / 6 - 32) / 21.5)));
   const cells = [...Array(ctx.range.days)].map((_, i) => {
     const d = ctx.range.from + i * CAL_DAY;
     const pieces = calClip(ctx.shownItems, d);
@@ -689,10 +755,9 @@ function calMonthView(ctx) {
     },
     h('div', { class: 'mo-date' }, h('span', {}, new Date(d).getUTCDate()),
       pend ? h('span', { class: 'mo-badge', title: `${pend} pending request date${pend > 1 ? 's' : ''}` }, pend) : null),
-    h('div', { class: 'mo-chips' }, pieces.slice(0, MAX).map((p) => calChip(ctx, p, 'mo-chip',
-      h('span', { class: 'mo-text' }, p.before ? '… ' : `${nvTime(p.s)} `, p.it.title,
-        multiRoom ? h('span', { class: 'muted' }, ` · ${(ctx.roomById.get(p.it.room_id) || {}).name || ''}`) : null)))),
-    pieces.length > MAX ? h('div', { class: 'small muted mo-more' }, `+${pieces.length - MAX} more`) : null,
+    h('div', { class: 'mo-chips' }, pieces.slice(0, pieces.length === MAX + 1 ? MAX + 1 : MAX).map((p) => calChip(ctx, p, 'mo-chip',
+      h('span', { class: 'mo-text' }, p.before ? '… ' : `${nvTime(p.s)} `, p.it.title)))),
+    pieces.length > MAX + 1 ? h('div', { class: 'small muted mo-more' }, `+${pieces.length - MAX} more`) : null,
     loans.length ? h('div', { class: 'small mo-loans', title: loans.map((x) => `${x.what} · ${x.l.event_name || x.l.organiser_name}`).join('\n') },
       `${loans.length} loan${loans.length > 1 ? 's' : ''}`, loans.some((x) => x.overdue) ? h('span', { class: 'cal-warn' }, ' · overdue') : null) : null);
   });
@@ -716,7 +781,7 @@ function calAgendaView(ctx) {
           h('span', { class: 'ag-time' }, p.before ? '…' : nvTime(p.s), '–', p.after ? '…' : (p.e - d === CAL_DAY ? '24:00' : nvTime(p.e))),
           h('span', { class: 'ag-main' }, h('strong', {}, it.clash ? '⚠ ' : '', it.title),
             ctx.staff && calSub(it) ? h('span', { class: 'muted small' }, ` · ${calSub(it)}`) : null),
-          h('span', { class: 'ag-room muted' }, room ? room.name : ''),
+          h('span', { class: 'ag-room muted' }, calDot(room), room ? room.name : ''),
         ]);
       }),
       loans.length ? h('div', { class: 'row', style: 'padding:0.3rem 0' }, loans.map(calLoanChip)) : null,
@@ -790,14 +855,14 @@ function calFind(ctx) {
         list.map((f) => {
           const end = f.s + minutes * CAL_MIN;
           return h('div', { class: 'find-row' },
-            h('strong', {}, f.room.name), f.room.capacity ? h('span', { class: 'muted small' }, ` up to ${f.room.capacity}`) : null,
+            calDot(f.room), h('strong', {}, f.room.name), f.room.capacity ? h('span', { class: 'muted small' }, ` up to ${f.room.capacity}`) : null,
             h('span', { class: 'muted' }, ` · free ${nvTime(f.s)}–${f.e - day === CAL_DAY ? '24:00' : nvTime(f.e)}`),
             h('span', { class: 'spacer' }),
             ctx.canBook ? h('a', { class: 'btn small', href: `${base}?room=${f.room.id}&start=${nvLocal(f.s)}&end=${nvLocal(end)}`, 'data-link': true },
               `Book ${nvTime(f.s)}–${nvTime(end)}`) : null);
         })]).flat(2));
   }));
-  return h('details', { class: 'card cal-find no-print' },
-    h('summary', {}, h('strong', {}, 'Find a free time'), h('span', { class: 'muted small' }, ' · e.g. 2 hours for 30 people on a weekday evening')),
+  return h('div', { class: 'card cal-find no-print', hidden: true },
+    h('div', { class: 'row' }, h('strong', {}, 'Find a free time'), h('span', { class: 'muted small' }, 'e.g. 2 hours for 30 people on a weekday evening')),
     form, out);
 }
