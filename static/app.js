@@ -264,10 +264,13 @@ let churchName = 'RoomLog';
  */
 let site = 'church';
 let platform = null;
+/** Whether the forms offer organisers updates on WhatsApp. */
+let publicWhatsApp = false;
 async function loadInfo() {
   try {
     const info = await GET('/api/public/info');
     churchName = info.church_name;
+    publicWhatsApp = !!info.whatsapp;
     document.getElementById('brand-name').textContent = churchName;
   } catch (e) {
     if (e.status !== 404) return; // offline
@@ -504,6 +507,15 @@ function publicCheckView(check) {
     h('p', {}, 'You can still submit. The AV team will check whether more can be freed up and get back to you.'));
 }
 
+/** "Send me updates on WhatsApp", when the church offers it. */
+function whatsappOptIn(checked = false, staff = false) {
+  const box = h('input', { type: 'checkbox', checked });
+  const el = publicWhatsApp ? h('label', { class: 'check' }, box,
+    staff ? 'Send the organiser updates about this booking on WhatsApp (to the phone number above)'
+      : 'Send me updates about this request on WhatsApp (to the phone number above)') : null;
+  return { el, checked: () => publicWhatsApp && box.checked };
+}
+
 async function pageRequestForm() {
   const catalog = await GET('/api/public/catalog');
   const f = {
@@ -519,9 +531,11 @@ async function pageRequestForm() {
   };
   const items = itemsEditor(catalog);
   const result = h('div');
+  const wa = whatsappOptIn();
   const payload = () => ({
     ...Object.fromEntries(Object.entries(f).map(([k, el]) => [k, el.value])),
     items: items.get(),
+    whatsapp_updates: wa.checked(),
   });
   const checkBtn = h('button', { type: 'button' }, 'Check availability');
   const submitBtn = h('button', { type: 'submit', class: 'primary' }, 'Submit request');
@@ -537,6 +551,7 @@ async function pageRequestForm() {
       field('Organisation / group', f.organisation),
       field('Email', f.email, { hint: 'Email or phone required' }),
       field('Phone', f.phone)),
+    wa.el,
     h('h2', {}, 'Your event'),
     h('div', { class: 'grid' },
       field('Event name', f.event_name, { required: true }),
@@ -648,6 +663,7 @@ function bookingForm(rooms, initial = {}, { staff = false } = {}) {
     phone: h('input', { type: 'tel', autocomplete: 'tel', value: initial.phone || '' }),
   };
   f.notes.value = initial.notes || '';
+  const wa = whatsappOptIn(initial.whatsapp_updates, staff);
   if (initial.room_id) {
     if (!rooms.some((r) => r.id === initial.room_id)) f.room.append(h('option', { value: initial.room_id }, `Room #${initial.room_id}`));
     f.room.value = initial.room_id;
@@ -708,6 +724,7 @@ function bookingForm(rooms, initial = {}, { staff = false } = {}) {
       needs: [...equipment.querySelectorAll('input[data-want]')].map((i) => ({ ...keyWant(i.dataset.want), quantity: +i.value || 0 })).filter((n) => n.quantity > 0),
       av_support: f.av_support.checked, public_title: f.public_title.checked, notes: f.notes.value,
       organiser_name: f.organiser_name.value, organisation: f.organisation.value, email: f.email.value, phone: f.phone.value,
+      whatsapp_updates: wa.checked(),
     };
   };
 
@@ -744,6 +761,7 @@ function bookingForm(rooms, initial = {}, { staff = false } = {}) {
         field('Organisation / group', f.organisation),
         field('Email', f.email, { hint: staff ? null : 'Email or phone required' }),
         field('Phone', f.phone)),
+      wa.el,
       h('label', { class: 'check' }, f.public_title, 'Show the event name on the public calendar (otherwise it shows as "Booked")')));
   return { el, payload, result };
 }
@@ -1151,6 +1169,8 @@ function renderEvaluation(ev, refs, ctx = {}) {
       const g = gid === 'none' ? null : refs.groups[gid];
       const msg = contactMessage(g, asks, refs, ctx);
       const agreeAll = ctx.loan && hasRole('av') ? h('button', { class: 'small primary' }, 'They agreed to all') : null;
+      const wa = g && g.contact_phone && ctx.whatsapp && ctx.loan && hasRole('av') && ['pending', 'approved'].includes(ctx.loan.status)
+        ? askOnWhatsApp(g, asks, msg, ctx) : null;
       if (agreeAll) agreeAll.addEventListener('click', busy(agreeAll, async () => {
         for (const a of asks) await agree(a, ctx);
         toast('Recorded');
@@ -1167,7 +1187,9 @@ function renderEvaluation(ev, refs, ctx = {}) {
           h('span', { class: 'spacer' }),
           h('button', { class: 'small', onclick: () => copyText(msg) }, 'Copy message'),
           g && g.contact_phone ? h('a', { class: 'btn small', href: `sms:${g.contact_phone.replace(/\s+/g, '')}?&body=${encodeURIComponent(msg)}` }, 'Text') : null,
+          wa && wa.button,
           agreeAll),
+        wa && wa.panel,
         asks.map((a) => {
           const btn = ctx.loan && hasRole('av') ? h('button', { class: 'small' }, 'Agreed') : null;
           if (btn) btn.addEventListener('click', busy(btn, async () => {
@@ -1193,6 +1215,41 @@ function renderEvaluation(ev, refs, ctx = {}) {
           i.blocking_loans.map((id, k) => [k ? ', ' : '', h('a', { href: `/admin/loans/${id}`, 'data-link': true }, `#${id}`)]), ')') : ' (not enough owned)')))));
   }
   return out;
+}
+
+/**
+ * "Ask on WhatsApp": sends the drafted message (editable) and a Yes/No poll to
+ * the group's contact. "Yes" records the reductions, as "They agreed to all".
+ */
+function askOnWhatsApp(group, asks, msg, ctx) {
+  const earlier = (ctx.asked || []).filter((x) => x.group_id === group.id);
+  const last = earlier[earlier.length - 1];
+  const state = !last ? null
+    : last.answer ? `Answered on WhatsApp: "${last.answer}"`
+      : last.status === 'failed' ? `Couldn't send on WhatsApp: ${last.last_error}`
+        : last.status === 'pending' ? 'Sending on WhatsApp…' : 'Asked on WhatsApp, waiting for an answer';
+  const panel = h('div', {}, state ? h('p', { class: 'small' }, h('strong', {}, state)) : null);
+  const button = h('button', { class: 'small' }, last ? 'Ask again on WhatsApp' : 'Ask on WhatsApp');
+  button.addEventListener('click', () => {
+    const text = h('textarea', { rows: 8 });
+    text.value = msg;
+    const send = h('button', { class: 'small primary' }, 'Send');
+    send.addEventListener('click', busy(send, async () => {
+      await POST(`/api/loans/${ctx.loan.id}/whatsapp-ask`, {
+        group_id: group.id,
+        message: text.value,
+        asks: asks.map((a) => ({ event_id: a.event_id, occurrence_start: a.start, kind_id: a.kind_id, type_id: a.type_id, reduce_to: a.reduce_to })),
+      });
+      toast('Sending on WhatsApp');
+      ctx.reload && ctx.reload();
+    }));
+    panel.replaceChildren(
+      h('p', { class: 'small muted' }, `${group.contact_name || group.name} gets this message, then a poll: "Yes, that's fine" or "No, sorry". If they say yes, it's recorded here as agreed.`),
+      text,
+      h('div', { class: 'row' }, send, h('button', { class: 'small', onclick: () => panel.replaceChildren() }, 'Cancel')));
+    text.focus();
+  });
+  return { button, panel };
 }
 
 async function agree(a, ctx) {
@@ -1314,7 +1371,8 @@ async function pageLoan(id) {
   const d = await GET(`/api/loans/${id}`);
   const { loan, refs } = d;
   const reload = () => pageLoan(id);
-  const ctx = { loan, reload };
+  const asked = me.whatsapp_on ? await GET(`/api/loans/${id}/whatsapp-ask`) : [];
+  const ctx = { loan, reload, whatsapp: me.whatsapp_on, asked };
 
   const message = h('textarea', { placeholder: 'Shown to the organiser on their status page' });
   message.value = loan.message_to_organiser;
@@ -1948,6 +2006,7 @@ async function pageSettings() {
     h('h1', {}, 'Settings'),
     accountCard(),
     form,
+    isAdmin ? whatsappCard() : null,
     dataCard,
     h('div', { class: 'card' }, h('h2', {}, 'Links for organisers'),
       links.map(([label, path]) => {
@@ -1956,6 +2015,116 @@ async function pageSettings() {
           h('button', { class: 'small', onclick: () => copyText(link) }, 'Copy'));
       })),
   );
+}
+
+/** Settings → WhatsApp: link the number, choose what's sent, see what went out. */
+function whatsappCard() {
+  const card = h('div', { class: 'card' }, h('h2', {}, 'WhatsApp'), h('p', { class: 'muted' }, 'Loading…'));
+  let timer;
+  const load = async () => {
+    clearTimeout(timer);
+    const o = await GET('/api/whatsapp');
+    card.replaceChildren(...whatsappCardBody(o, load).filter(Boolean));
+    // While waiting for someone to scan the code, check back for it.
+    const waiting = o.helper && o.helper.ok && !o.helper.logged_in;
+    if (waiting) timer = setTimeout(() => { if (card.isConnected) load().catch(() => {}); }, 5000);
+  };
+  load().catch((e) => card.replaceChildren(h('h2', {}, 'WhatsApp'), h('div', { class: 'banner bad' }, e.message)));
+  return card;
+}
+
+function whatsappCardBody(o, reload) {
+  const title = h('h2', {}, 'WhatsApp');
+  if (!o.available) {
+    return [title, h('p', {}, 'RoomLog can send staff a WhatsApp message about each new request, so they can approve or decline it there, and keep organisers posted.'),
+      h('p', { class: 'muted small' }, "This isn't set up on this server. It needs the WhatsApp helper running next to a self-hosted RoomLog: see whatsapp-helper/README.md. It isn't offered when one server hosts many churches.")];
+  }
+  const s = o.settings;
+  const hp = o.helper || {};
+  let status;
+  if (!hp.ok) {
+    status = h('div', { class: 'banner bad' }, `Can't reach the WhatsApp helper: ${hp.error || 'no answer'}`);
+  } else if (hp.logged_in) {
+    status = h('div', { class: 'banner ok' }, `Linked to +${hp.phone}, connected.`);
+  } else if (hp.linked) {
+    status = h('div', { class: 'banner warn' }, `Linked to +${hp.phone}, but not connected right now. It reconnects by itself; if this lasts, check the phone has internet.`);
+  } else if (hp.waiting_for_scan) {
+    status = h('div', { class: 'banner info' },
+      h('p', {}, h('strong', {}, "Link RoomLog's WhatsApp number. "),
+        'On the phone with that number, open WhatsApp → Settings → Linked devices → Link a device, and scan this code:'),
+      h('img', { src: `/api/whatsapp/qr?t=${Date.now()}`, alt: 'Code to scan with WhatsApp', width: 240, height: 240, style: 'background:#fff;padding:8px;border-radius:6px' }),
+      h('p', { class: 'small' }, 'The code changes every few seconds; this page keeps up.'));
+  } else {
+    status = h('div', { class: 'banner info' }, 'The helper is starting…');
+  }
+
+  const box = (checked) => h('input', { type: 'checkbox', checked });
+  const f = {
+    enabled: box(s.enabled), notify_bookings: box(s.notify_bookings), notify_loans: box(s.notify_loans),
+    organiser_updates: box(s.organiser_updates),
+    country_code: h('input', { value: s.country_code, inputmode: 'numeric', placeholder: '44', style: 'max-width:6rem' }),
+    public_url: h('input', { value: s.public_url || location.origin, type: 'url' }),
+  };
+  const save = h('button', { class: 'primary', type: 'submit' }, 'Save');
+  const form = h('form', {},
+    h('label', { class: 'check' }, f.enabled, h('strong', {}, 'Send WhatsApp messages')),
+    h('div', { style: 'margin-left:1.6rem' },
+      h('label', { class: 'check' }, f.notify_bookings, 'New room booking requests, to staff with the "Room bookings" role'),
+      h('label', { class: 'check' }, f.notify_loans, 'New equipment loan requests, to staff with the "AV & loans" role'),
+      h('label', { class: 'check' }, f.organiser_updates, 'Offer organisers updates when their request is decided')),
+    h('div', { class: 'grid', style: 'margin-top:0.7rem' },
+      field('Country code', f.country_code, { hint: 'Used for numbers written without one, e.g. 44 turns 07700 900123 into +44 7700 900123' }),
+      field("RoomLog's address", f.public_url, { hint: 'For links in messages' })),
+    h('p', { class: 'muted small' }, 'Staff get messages once they add their number and tick "Message me" under Your account (or an admin does, under Users). ',
+      'When a request can simply be approved they get a poll to approve or decline it; otherwise a link to decide here.'),
+    save);
+  form.addEventListener('submit', busy(save, async () => {
+    await PUT('/api/whatsapp/settings', Object.fromEntries(Object.entries(f).map(([k, el]) => [k, el.type === 'checkbox' ? el.checked : el.value.trim()])));
+    await loadMe();
+    toast('Saved');
+    reload();
+  }));
+
+  const test = h('button', { class: 'small' }, 'Send me a test message');
+  test.addEventListener('click', busy(test, async () => {
+    const r = await POST('/api/whatsapp/test');
+    toast(`Sending to ${r.to}`);
+    setTimeout(reload, 4000);
+  }));
+  const unlink = hp.linked ? h('button', { class: 'small danger' }, 'Unlink this number') : null;
+  if (unlink) unlink.addEventListener('click', busy(unlink, async () => {
+    if (!confirm('Unlink the WhatsApp number from RoomLog? Messages stop until a number is linked again.')) return;
+    await POST('/api/whatsapp/unlink');
+    toast('Unlinked');
+    setTimeout(reload, 3000);
+  }));
+  const retry = o.failed ? h('button', { class: 'small' }, `Try ${o.failed} failed again`) : null;
+  if (retry) retry.addEventListener('click', busy(retry, async () => { await POST('/api/whatsapp/retry', {}); reload(); }));
+
+  const STATUS = { pending: ['pending', 'waiting'], sent: ['approved', 'sent'], failed: ['declined', 'failed'] };
+  const recent = o.recent.length ? h('div', { class: 'table-wrap', style: 'margin-top:1rem' },
+    h('h3', {}, 'Recent messages'),
+    h('table', {},
+      h('thead', {}, h('tr', {}, ['When', 'To', 'Message', 'Status'].map((t) => h('th', {}, t)))),
+      h('tbody', {}, o.recent.map((m) => {
+        const [cls, label] = STATUS[m.status] || ['', m.status];
+        return h('tr', {},
+          h('td', { class: 'small' }, fmtDT(`${m.sent_at || m.created_at}Z`)),
+          h('td', { class: 'small' }, m.to_phone),
+          h('td', { class: 'small' }, m.poll ? h('span', { class: 'pill' }, 'poll') : null, m.body.length > 120 ? `${m.body.slice(0, 120)}…` : m.body,
+            m.answer ? h('div', {}, h('strong', {}, `Answer: ${m.answer}`)) : null),
+          h('td', {}, h('span', { class: `badge ${cls}` }, label),
+            m.last_error ? h('div', { class: 'muted small' }, m.last_error) : null));
+      })))) : null;
+
+  return [title,
+    h('p', { class: 'muted small' }, 'This uses an unofficial WhatsApp connection, so WhatsApp could block the number. Use a number just for RoomLog, never the office\'s main one. Everything can always be decided here as well.'),
+    status,
+    o.problem ? h('div', { class: 'banner warn' }, o.problem, o.problem_at ? h('div', { class: 'small' }, `Reported ${fmtDT(`${o.problem_at}Z`)}`) : null) : null,
+    o.pending ? h('p', { class: 'small' }, `${o.pending} message${o.pending > 1 ? 's' : ''} waiting to be sent.`) : null,
+    form,
+    h('div', { class: 'row', style: 'margin-top:0.8rem' }, s.enabled ? test : null, retry, h('span', { class: 'spacer' }), unlink),
+    recent];
 }
 
 function accountCard() {
@@ -1973,7 +2142,30 @@ function accountCard() {
   return h('div', { class: 'card' },
     h('div', { class: 'row' }, h('h2', { style: 'margin:0' }, 'Your account'), h('span', { class: 'spacer' }), logout),
     h('p', {}, `${me.display_name} (${me.username}) · `, me.roles.map((r) => h('span', { class: 'pill' }, ROLE_LABELS[r] || r))),
-    form);
+    form,
+    me.whatsapp_on ? myWhatsApp() : null);
+}
+
+/** Staff choose whether to get WhatsApp messages about requests they can decide. */
+function myWhatsApp() {
+  const phone = h('input', { type: 'tel', autocomplete: 'tel', value: me.phone, placeholder: '+44 7700 900123' });
+  const on = h('input', { type: 'checkbox', checked: me.whatsapp });
+  const save = h('button', { type: 'submit' }, 'Save');
+  const what = [hasRole('bookings') ? 'room booking requests' : null, hasRole('av') ? 'equipment loan requests' : null].filter(Boolean);
+  const form = h('form', { style: 'margin-top:1rem' },
+    h('h3', {}, 'WhatsApp'),
+    h('div', { class: 'grid' }, field('Your WhatsApp number', phone)),
+    h('label', { class: 'check' }, on,
+      what.length ? `Message me about new ${what.join(' and ')}, so I can approve or decline from WhatsApp`
+        : 'Message me on WhatsApp (your roles don\'t include approving requests yet)'),
+    save);
+  form.addEventListener('submit', busy(save, async () => {
+    const r = await PUT('/api/me/whatsapp', { phone: phone.value, whatsapp: on.checked });
+    phone.value = r.phone;
+    Object.assign(me, r);
+    toast('Saved');
+  }));
+  return form;
 }
 
 async function pageUsers() {
@@ -1985,6 +2177,8 @@ async function pageUsers() {
     const username = h('input', { value: u.username, autocapitalize: 'none', spellcheck: 'false' });
     const display = h('input', { value: u.display_name });
     const email = h('input', { type: 'email', value: u.email });
+    const phone = me.whatsapp_on ? h('input', { type: 'tel', value: u.phone || '', placeholder: '+44 7700 900123' }) : null;
+    const whatsapp = me.whatsapp_on ? h('input', { type: 'checkbox', checked: u.whatsapp }) : null;
     const password = h('input', { type: 'password', autocomplete: 'new-password' });
     const active = h('input', { type: 'checkbox', checked: u.active });
     const roleBoxes = Object.keys(ROLE_LABELS).map((r) => [r, h('input', { type: 'checkbox', checked: u.roles.includes(r) })]);
@@ -1995,6 +2189,7 @@ async function pageUsers() {
         field('Name', display, { required: true }),
         field('Username', username, { required: true, hint: 'Used to log in' }),
         field('Email', email),
+        phone ? field('WhatsApp number', phone) : null,
         field(isNew ? 'Password' : 'New password', password, { required: isNew, hint: isNew ? 'At least 8 characters. They can change it under Settings.' : 'Leave blank to keep their current password' })),
       h('div', { class: 'field' }, h('label', {}, 'Roles'),
         roleBoxes.map(([r, box]) => h('label', { class: 'check' }, box, ROLE_LABELS[r],
@@ -2004,6 +2199,8 @@ async function pageUsers() {
             av: ' (equipment, stock and loans)',
           }[r]))),
         h('p', { class: 'muted small' }, 'Everyone can see the whole console and edit rooms, groups and church events.')),
+      whatsapp ? h('div', { class: 'field' }, h('label', { class: 'check' }, whatsapp,
+        'Message them on WhatsApp about new requests their roles can decide')) : null,
       h('div', { class: 'field' }, h('label', { class: 'check' }, active, 'Account active (untick to block login)')),
       h('div', { class: 'row' }, save, h('button', { type: 'button', onclick: () => editor.replaceChildren() }, 'Cancel'),
         isNew || u.id === me.id ? null : h('span', { class: 'spacer' }),
@@ -2017,6 +2214,8 @@ async function pageUsers() {
       const body = {
         username: username.value, display_name: display.value, email: email.value, password: password.value,
         active: active.checked, roles: roleBoxes.filter(([, b]) => b.checked).map(([r]) => r),
+        // Kept as they are when WhatsApp is off and the fields aren't shown.
+        phone: phone ? phone.value : (u.phone || ''), whatsapp: whatsapp ? whatsapp.checked : !!u.whatsapp,
       };
       if (isNew) await POST('/api/users', body); else await PUT(`/api/users/${u.id}`, body);
       toast('Saved');
@@ -2034,7 +2233,8 @@ async function pageUsers() {
     h('div', { class: 'card table-wrap' }, h('table', {},
       h('thead', {}, h('tr', {}, ['Name', 'Username', 'Roles', ''].map((t) => h('th', {}, t)))),
       h('tbody', {}, users.map((u) => h('tr', { class: 'clickable', onclick: () => openEditor(u) },
-        h('td', {}, u.display_name, u.email ? h('div', { class: 'muted small' }, u.email) : null),
+        h('td', {}, u.display_name, u.email ? h('div', { class: 'muted small' }, u.email) : null,
+          me.whatsapp_on && u.whatsapp ? h('div', { class: 'muted small' }, `WhatsApp ${u.phone}`) : null),
         h('td', {}, u.username),
         h('td', {}, u.roles.map((r) => h('span', { class: 'pill' }, ROLE_LABELS[r] || r))),
         h('td', {}, u.active ? '' : h('span', { class: 'badge cancelled' }, 'disabled'))))))),
