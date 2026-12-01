@@ -32,6 +32,8 @@ pub struct AppState {
     pub cookie_secure: bool,
     pub limiter: Arc<RateLimiter>,
     pub trust_proxy: TrustProxy,
+    /// The WhatsApp helper, when this server has one (single mode only).
+    pub whatsapp: Option<Arc<crate::whatsapp::Helper>>,
 }
 
 impl AppState {
@@ -40,10 +42,13 @@ impl AppState {
         Self::with_store(Store::Single(Arc::new(ChurchDb::new("", conn))), cookie_secure)
     }
     pub fn with_store(store: Store, cookie_secure: bool) -> Self {
-        AppState { store: Arc::new(store), cookie_secure, limiter: Arc::default(), trust_proxy: TrustProxy::Auto }
+        AppState { store: Arc::new(store), cookie_secure, limiter: Arc::default(), trust_proxy: TrustProxy::Auto, whatsapp: None }
     }
     pub fn with_trust_proxy(self, trust_proxy: TrustProxy) -> Self {
         AppState { trust_proxy, ..self }
+    }
+    pub fn with_whatsapp(self, helper: Arc<crate::whatsapp::Helper>) -> Self {
+        AppState { whatsapp: Some(helper), ..self }
     }
 }
 
@@ -90,6 +95,10 @@ impl ApiError {
     }
     pub fn conflict(msg: impl Into<String>, detail: Option<Value>) -> Self {
         ApiError(StatusCode::CONFLICT, msg.into(), detail)
+    }
+    /// Our fault (e.g. the database), not the request's.
+    pub fn is_server_error(&self) -> bool {
+        self.0.is_server_error()
     }
 }
 
@@ -1039,12 +1048,29 @@ async fn create_override(staff: Staff, church: Church, Json(b): Json<OverrideIn>
         staff.require(Role::Av)?;
     }
     let start = parse_dt(&b.occurrence_start).ok_or_else(|| ApiError::bad("Invalid occurrence start"))?;
-    if b.quantity < 0 {
+    let id = insert_override(&church.conn(), b.event_id, start, b.kind_id, b.type_id, b.quantity, &b.note, b.loan_id)?;
+    Ok(Json(json!({ "id": id })))
+}
+
+/// Records a change to one date of a church event: a reduced need (`kind_id`
+/// or `type_id` set) or, with neither, a cancelled date. Replaces any earlier
+/// change to the same need on that date.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn insert_override(
+    conn: &Connection,
+    event_id: Id,
+    start: NaiveDateTime,
+    kind_id: Option<Id>,
+    type_id: Option<Id>,
+    quantity: i64,
+    note: &str,
+    loan_id: Option<Id>,
+) -> Result<Id, ApiError> {
+    if quantity < 0 {
         return Err(ApiError::bad("Quantity cannot be negative"));
     }
-    let conn = church.conn();
-    let events = db::load_events(&conn)?;
-    let ev = events.iter().find(|e| e.id == b.event_id).ok_or_else(ApiError::not_found)?;
+    let events = db::load_events(conn)?;
+    let ev = events.iter().find(|e| e.id == event_id).ok_or_else(ApiError::not_found)?;
     let probe = Span::new(start, start + Duration::minutes(1));
     if !ev.rule.occurrences_in(&probe).iter().any(|s| s.start == start) {
         return Err(ApiError::bad("That event does not occur at that time"));
@@ -1053,14 +1079,14 @@ async fn create_override(staff: Staff, church: Church, Json(b): Json<OverrideIn>
     conn.execute(
         "DELETE FROM occurrence_overrides
          WHERE event_id = ?1 AND occurrence_start = ?2 AND type_id IS ?3 AND kind_id IS ?4",
-        params![b.event_id, start_s, b.type_id, b.kind_id],
+        params![event_id, start_s, type_id, kind_id],
     )?;
     conn.execute(
         "INSERT INTO occurrence_overrides(event_id, occurrence_start, kind_id, type_id, quantity, note, loan_id, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![b.event_id, start_s, b.kind_id, b.type_id, b.quantity, clean(&b.note, "Note")?, b.loan_id, fmt_dt(now(&conn))],
+        params![event_id, start_s, kind_id, type_id, quantity, clean(note, "Note")?, loan_id, fmt_dt(now(conn))],
     )?;
-    Ok(Json(json!({ "id": conn.last_insert_rowid() })))
+    Ok(conn.last_insert_rowid())
 }
 
 async fn delete_override(staff: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
@@ -1105,6 +1131,9 @@ pub struct LoanIn {
     #[serde(default)]
     notes: String,
     items: Vec<Line>,
+    /// The organiser wants updates on WhatsApp (to `phone`).
+    #[serde(default)]
+    whatsapp_updates: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -1133,12 +1162,13 @@ struct LoanDto {
     decided_by: String,
     created_at: NaiveDateTime,
     updated_at: NaiveDateTime,
+    whatsapp_updates: bool,
     items: Vec<Line>,
     allocations: Vec<AllocDto>,
 }
 
 const LOAN_COLS: &str = "id, token, status, organiser_name, organisation, email, phone, event_name, event_location,
-    pickup_at, return_at, notes, admin_notes, message_to_organiser, created_at, updated_at, decided_by";
+    pickup_at, return_at, notes, admin_notes, message_to_organiser, created_at, updated_at, decided_by, whatsapp_updates";
 
 fn row_to_loan(r: &rusqlite::Row) -> rusqlite::Result<LoanDto> {
     let dt = |i: usize| -> rusqlite::Result<NaiveDateTime> { Ok(parse_dt(&r.get::<_, String>(i)?).unwrap_or_default()) };
@@ -1160,6 +1190,7 @@ fn row_to_loan(r: &rusqlite::Row) -> rusqlite::Result<LoanDto> {
         created_at: dt(14)?,
         updated_at: dt(15)?,
         decided_by: r.get(16)?,
+        whatsapp_updates: r.get(17)?,
         items: vec![],
         allocations: vec![],
     })
@@ -1295,8 +1326,8 @@ fn insert_loan(conn: &mut Connection, b: &LoanIn, public: bool) -> Result<(Id, S
     let tx = conn.transaction()?;
     tx.execute(
         "INSERT INTO loans(token, status, organiser_name, organisation, email, phone, event_name, event_location,
-                           pickup_at, return_at, notes, created_at, updated_at)
-         VALUES (?1, 'pending', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+                           pickup_at, return_at, notes, created_at, updated_at, whatsapp_updates)
+         VALUES (?1, 'pending', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)",
         params![
             token,
             organiser_name,
@@ -1308,13 +1339,52 @@ fn insert_loan(conn: &mut Connection, b: &LoanIn, public: bool) -> Result<(Id, S
             fmt_dt(v.pickup),
             fmt_dt(v.ret),
             clean(&b.notes, "Notes")?,
-            ts
+            ts,
+            b.whatsapp_updates && !phone.is_empty(),
         ],
     )?;
     let id = tx.last_insert_rowid();
     db::save_lines(&tx, "loan_items", "loan_id", id, &v.items)?;
+    if public && crate::whatsapp::is_on(&tx)? {
+        let ev = evaluate_request(&tx, &v, Some(id))?;
+        crate::whatsapp::loan_requested(&tx, id, ev.fully_available)?;
+    }
     tx.commit()?;
     Ok((id, token, v))
+}
+
+/// What a WhatsApp message about a loan says.
+pub(crate) struct LoanBrief {
+    pub token: String,
+    pub status: String,
+    /// "Youth Camp (St Paul's)", or the organiser's name.
+    pub name: String,
+    pub pickup_at: NaiveDateTime,
+    pub return_at: NaiveDateTime,
+    /// "2 × SM58, 1 × Projector (any)"
+    pub items: String,
+    pub decided_by: String,
+    pub phone: String,
+    pub whatsapp_updates: bool,
+    pub message: String,
+}
+
+pub(crate) fn loan_brief(conn: &Connection, id: Id) -> Result<LoanBrief, ApiError> {
+    let l = get_loan(conn, id)?;
+    let refs = load_refs(conn)?;
+    let who = if l.organisation.is_empty() { l.organiser_name.clone() } else { l.organisation.clone() };
+    Ok(LoanBrief {
+        name: if l.event_name.is_empty() { who } else { format!("{} ({who})", l.event_name) },
+        items: l.items.iter().map(|i| format!("{} × {}", i.quantity, refs.want_name(i.want))).collect::<Vec<_>>().join(", "),
+        token: l.token,
+        status: l.status,
+        pickup_at: l.pickup_at,
+        return_at: l.return_at,
+        decided_by: l.decided_by,
+        phone: l.phone,
+        whatsapp_updates: l.whatsapp_updates,
+        message: l.message_to_organiser,
+    })
 }
 
 /// What organisers see: availability per item, no contact or room detail.
@@ -1464,8 +1534,8 @@ struct AllocIn {
     quantity: i64,
 }
 
-#[derive(Deserialize)]
-struct ApproveIn {
+#[derive(Deserialize, Default)]
+pub(crate) struct ApproveIn {
     /// Staff's own choice of models and rooms. Without it the engine's
     /// suggestion is reserved.
     allocations: Option<Vec<AllocIn>>,
@@ -1528,15 +1598,21 @@ fn check_chosen_allocation(
 
 async fn approve_loan(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): Json<ApproveIn>) -> ApiResult<Value> {
     staff.require(Role::Av)?;
-    let mut conn = church.conn();
-    let loan = get_loan(&conn, id)?;
+    approve_loan_as(&mut church.conn(), id, &b, &staff.display_name)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Approves a pending loan, re-checking availability under the database lock.
+/// `by` is who decided, shown on the request.
+pub(crate) fn approve_loan_as(conn: &mut Connection, id: Id, b: &ApproveIn, by: &str) -> Result<(), ApiError> {
+    let loan = get_loan(conn, id)?;
     if loan.status != "pending" {
         return Err(ApiError::conflict("Only pending requests can be approved", None));
     }
-    let s = db::get_settings(&conn)?;
-    let now = now(&conn);
+    let s = db::get_settings(conn)?;
+    let now = now(conn);
     let window = db::loan_occupancy(loan.pickup_at, loan.return_at, "pending", s.buffer_hours, now);
-    let world = db::load_world(&conn, &window, Some(id), s.buffer_hours, now)?;
+    let world = db::load_world(conn, &window, Some(id), s.buffer_hours, now)?;
 
     let items: Vec<(Want, i64)> = loan.items.iter().map(|i| (i.want, i.quantity)).collect();
     let partial = b.partial || b.force;
@@ -1549,7 +1625,7 @@ async fn approve_loan(staff: Staff, church: Church, Path(id): Path<Id>, Json(b):
     let allocations: Vec<(Id, Id, i64)> = match &b.allocations {
         Some(a) => {
             let allocations = merge_allocations(a.iter().map(|x| (x.room_id, x.type_id, x.quantity)));
-            let short = check_chosen_allocation(&load_refs(&conn)?, &world, &items, &allocations)?;
+            let short = check_chosen_allocation(&load_refs(conn)?, &world, &items, &allocations)?;
             if !partial && short.iter().any(|&s| s > 0) {
                 return Err(short_error(
                     items
@@ -1598,13 +1674,14 @@ async fn approve_loan(staff: Staff, church: Church, Path(id): Path<Id>, Json(b):
     }
     tx.execute(
         "UPDATE loans SET status = 'approved', decided_by = ?1, updated_at = ?2 WHERE id = ?3",
-        params![staff.display_name, fmt_dt(now), id],
+        params![by, fmt_dt(now), id],
     )?;
     if let Some(m) = &b.message {
         tx.execute("UPDATE loans SET message_to_organiser = ?1 WHERE id = ?2", params![clean(m, "Message")?, id])?;
     }
+    crate::whatsapp::loan_update(&tx, id)?;
     tx.commit()?;
-    Ok(Json(json!({ "ok": true })))
+    Ok(())
 }
 
 fn transition_allowed(from: &str, to: &str) -> bool {
@@ -1642,8 +1719,21 @@ fn set_status(conn: &mut Connection, loan: &LoanDto, to: &str, message: Option<&
     if let Some(m) = message {
         tx.execute("UPDATE loans SET message_to_organiser = ?1 WHERE id = ?2", params![clean(m, "Message")?, loan.id])?;
     }
+    // Organisers know when they cancelled; tell them about decisions.
+    if by != ORGANISER && matches!(to, "declined" | "cancelled") {
+        crate::whatsapp::loan_update(&tx, loan.id)?;
+    }
     tx.commit()?;
     Ok(())
+}
+
+/// Recorded as who decided when organisers cancel their own request.
+const ORGANISER: &str = "Organiser";
+
+/// Declines a pending loan (from the app, or a WhatsApp vote).
+pub(crate) fn decline_loan(conn: &mut Connection, id: Id, by: &str) -> Result<(), ApiError> {
+    let loan = get_loan(conn, id)?;
+    set_status(conn, &loan, "declined", None, by)
 }
 
 #[derive(Deserialize)]
@@ -1683,8 +1773,10 @@ async fn admin_check(_: Staff, church: Church, Json(b): Json<CheckIn>) -> ApiRes
 // ------------------------------------------------------------------ public
 
 async fn public_info(church: Church) -> ApiResult<Value> {
-    let s = db::get_settings(&church.conn())?;
-    Ok(Json(json!({ "church_name": s.church_name })))
+    let conn = church.conn();
+    let s = db::get_settings(&conn)?;
+    // Whether to offer organisers updates on WhatsApp.
+    Ok(Json(json!({ "church_name": s.church_name, "whatsapp": crate::whatsapp::organiser_updates_on(&conn)? })))
 }
 
 /// What organisers can ask for: lendable models with stock, and the kinds
@@ -1780,7 +1872,7 @@ async fn public_cancel(church: Church, Path(token): Path<String>) -> ApiResult<V
     if !matches!(loan.status.as_str(), "pending" | "approved") {
         return Err(ApiError::conflict("This request can no longer be cancelled online", None));
     }
-    set_status(&mut conn, &loan, "cancelled", None, "Organiser")?;
+    set_status(&mut conn, &loan, "cancelled", None, ORGANISER)?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1791,6 +1883,7 @@ pub fn router(state: AppState) -> Router {
         .merge(auth::routes())
         .merge(crate::platform::routes())
         .merge(bookings::routes())
+        .merge(crate::whatsapp::routes())
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/export", get(export))
         .route("/api/rooms", get(list_rooms).post(create_room))

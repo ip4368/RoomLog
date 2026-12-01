@@ -1363,3 +1363,368 @@ async fn calendar_shows_events_pending_requests_and_clashes() {
     let avail = public.ok("GET", &format!("/api/public/availability?from={sunday}"), None).await;
     assert!(avail["now"].is_string());
 }
+
+// ---------------------------------------------------------------- WhatsApp
+
+mod whatsapp_flows {
+    use std::sync::{Arc, Mutex};
+
+    use axum::Json;
+    use axum::extract::State;
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    use hmac::{Hmac, KeyInit, Mac};
+    use serde_json::{Value, json};
+    use sha2::Sha256;
+
+    use super::{Client, at, next_sunday};
+    use crate::auth::{self, Role};
+    use crate::tenancy::{ChurchDb, Store};
+    use crate::whatsapp::{self, Helper};
+    use crate::{api, app, db};
+
+    const SECRET: &str = "test-webhook-secret-123";
+
+    /// Stands in for the WhatsApp helper: records what RoomLog sends.
+    #[derive(Clone, Default)]
+    struct FakeHelper {
+        sent: Arc<Mutex<Vec<Value>>>,
+        /// Answer every send with this status instead of 200.
+        fail_with: Arc<Mutex<Option<u16>>>,
+    }
+
+    async fn fake_send(State(f): State<FakeHelper>, Json(mut body): Json<Value>) -> (StatusCode, Json<Value>) {
+        if let Some(code) = *f.fail_with.lock().unwrap() {
+            return (StatusCode::from_u16(code).unwrap(), Json(json!({ "error": "+44 is not on WhatsApp" })));
+        }
+        let mut sent = f.sent.lock().unwrap();
+        let id = format!("MSG{}", sent.len() + 1);
+        body["id"] = json!(id);
+        let to = body["to"].as_str().unwrap().trim_start_matches('+').to_string();
+        sent.push(body);
+        (StatusCode::OK, Json(json!({ "id": id, "to": format!("{to}@s.whatsapp.net") })))
+    }
+
+    struct System {
+        admin: Client,
+        db: Arc<ChurchDb>,
+        helper: Arc<Helper>,
+        fake: FakeHelper,
+    }
+
+    impl System {
+        async fn new() -> System {
+            whatsapp::ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+            let fake = FakeHelper::default();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let router = axum::Router::new()
+                .route("/send/text", post(fake_send))
+                .route("/send/poll", post(fake_send))
+                .with_state(fake.clone());
+            tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+            let conn = db::open(":memory:").unwrap();
+            auth::create_user(&conn, "admin", "Admin", "correct horse", &[Role::Admin]).unwrap();
+            let db = Arc::new(ChurchDb::new("", conn));
+            let helper = Arc::new(Helper::new(&url, "token", SECRET));
+            let state = api::AppState::with_store(Store::Single(db.clone()), false).with_whatsapp(helper.clone());
+            let mut admin = Client { app: app(state), cookie: None, host: None };
+            admin.login_admin().await;
+            admin
+                .ok(
+                    "PUT",
+                    "/api/whatsapp/settings",
+                    Some(json!({"enabled": true, "notify_bookings": true, "notify_loans": true, "organiser_updates": true,
+                                "country_code": "44", "public_url": "https://rooms.example.org/"})),
+                )
+                .await;
+            System { admin, db, helper, fake }
+        }
+
+        async fn user(&mut self, username: &str, name: &str, role: &str, phone: &str, whatsapp: bool) -> i64 {
+            self.admin
+                .ok(
+                    "POST",
+                    "/api/users",
+                    Some(json!({"username": username, "display_name": name, "roles": [role], "password": "password1",
+                                "phone": phone, "whatsapp": whatsapp})),
+                )
+                .await["id"]
+                .as_i64()
+                .unwrap()
+        }
+
+        /// Runs the sender once; returns what reached WhatsApp this time.
+        async fn deliver(&self) -> Vec<Value> {
+            let before = self.fake.sent.lock().unwrap().len();
+            let (db, helper) = (self.db.clone(), self.helper.clone());
+            tokio::task::spawn_blocking(move || whatsapp::send_due(&db, &helper)).await.unwrap();
+            self.fake.sent.lock().unwrap()[before..].to_vec()
+        }
+
+        /// The helper telling RoomLog something, signed like the real one.
+        async fn event(&mut self, ev: Value, secret: &str) -> StatusCode {
+            let ts = chrono::Utc::now().timestamp().to_string();
+            let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+            mac.update(format!("{ts}.{ev}").as_bytes());
+            let sig: String = mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect();
+            let sig = format!("sha256={sig}");
+            let mut anon = self.admin.same_system();
+            let (s, _, _) = anon
+                .call_with("POST", "/api/whatsapp/events", Some(ev), &[("x-roomlog-timestamp", &ts), ("x-roomlog-signature", &sig)])
+                .await;
+            s
+        }
+
+        async fn vote(&mut self, poll_id: &str, choice: &str) {
+            let ev = json!({"type": "poll_vote", "poll_id": poll_id, "options": [choice], "is_group": false, "sender_name": "Sam"});
+            assert_eq!(self.event(ev, SECRET).await, StatusCode::OK);
+        }
+    }
+
+    fn polls(sent: &[Value]) -> Vec<&Value> {
+        sent.iter().filter(|m| m.get("question").is_some()).collect()
+    }
+
+    fn texts_to<'a>(sent: &'a [Value], phone: &str) -> Vec<&'a str> {
+        sent.iter().filter(|m| m["to"] == phone && m.get("text").is_some()).map(|m| m["text"].as_str().unwrap()).collect()
+    }
+
+    #[tokio::test]
+    async fn bookings_are_approved_by_a_vote_and_the_organiser_hears() {
+        let mut sys = System::new().await;
+        sys.user("office", "Olive Office", "bookings", "07700 900111", true).await;
+        sys.user("quiet", "Quinn Quiet", "bookings", "+44 7700 900333", false).await;
+        sys.user("sound", "Sam Sound", "av", "+44 7700 900444", true).await;
+        let hall = sys.admin.ok("POST", "/api/rooms", Some(json!({"name": "Main Hall"}))).await["id"].as_i64().unwrap();
+        let tuesday = next_sunday() + chrono::Duration::days(2);
+
+        let mut public = sys.admin.same_system();
+        let info = public.ok("GET", "/api/public/info", None).await;
+        assert_eq!(info["whatsapp"], true, "the forms offer updates");
+        let created = public
+            .ok(
+                "POST",
+                "/api/public/bookings",
+                Some(json!({"room_id": hall, "title": "Choir practice", "organiser_name": "Casey", "phone": "07700 900999",
+                            "whatsapp_updates": true, "start_at": at(tuesday, "19:00"), "end_at": at(tuesday, "21:00")})),
+            )
+            .await;
+        let token = created["token"].as_str().unwrap().to_string();
+
+        // Only the opted-in bookings staff member hears: a summary with a link, then a poll.
+        let sent = sys.deliver().await;
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(sent.iter().all(|m| m["to"] == "+447700900111"));
+        let text = texts_to(&sent, "+447700900111")[0];
+        assert!(text.contains("New room booking request #1") && text.contains("Choir practice"), "{text}");
+        assert!(text.contains("https://rooms.example.org/admin/bookings/1"), "{text}");
+        let poll = polls(&sent)[0];
+        assert_eq!(poll["options"], json!(["Approve", "Decline"]));
+        assert_eq!(poll["ref"], "booking:1");
+        let poll_id = poll["id"].as_str().unwrap().to_string();
+
+        // Unsigned or wrongly signed events are ignored.
+        let ev = json!({"type": "poll_vote", "poll_id": poll_id, "options": ["Approve"]});
+        assert_eq!(sys.event(ev, "not-the-secret-at-all").await, StatusCode::UNAUTHORIZED);
+        assert_eq!(sys.admin.ok("GET", "/api/bookings/1", None).await["booking"]["status"], "pending");
+
+        sys.vote(&poll_id, "Approve").await;
+        let b = sys.admin.ok("GET", "/api/bookings/1", None).await;
+        assert_eq!(b["booking"]["status"], "approved");
+        assert_eq!(b["booking"]["decided_by"], "Olive Office (WhatsApp)");
+        assert!(b["booking"]["event_id"].is_i64(), "approving made the church event, as in the app");
+
+        // The organiser asked for updates; the voter gets a confirmation.
+        let sent = sys.deliver().await;
+        let update = texts_to(&sent, "+447700900999");
+        assert_eq!(update.len(), 1, "{sent:?}");
+        assert!(update[0].contains("is approved") && update[0].contains(&format!("https://rooms.example.org/booking/{token}")));
+        assert!(texts_to(&sent, "+447700900111")[0].starts_with("✅ Approved booking #1"));
+
+        // Voting again changes nothing.
+        sys.vote(&poll_id, "Decline").await;
+        assert_eq!(sys.admin.ok("GET", "/api/bookings/1", None).await["booking"]["status"], "approved");
+        let sent = sys.deliver().await;
+        assert!(texts_to(&sent, "+447700900111")[0].contains("already approved by Olive Office (WhatsApp)"), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn clashing_requests_and_people_who_lost_the_role_cant_approve() {
+        let mut sys = System::new().await;
+        let office = sys.user("office", "Olive Office", "bookings", "+447700900111", true).await;
+        let hall = sys.admin.ok("POST", "/api/rooms", Some(json!({"name": "Main Hall"}))).await["id"].as_i64().unwrap();
+        let sunday = next_sunday();
+        sys.admin
+            .ok(
+                "POST",
+                "/api/events",
+                Some(json!({"title": "Sunday Service", "room_id": hall, "start_date": sunday.to_string(), "start_time": "09:00",
+                            "duration_minutes": 180, "recurrence": "weekly"})),
+            )
+            .await;
+        let mut public = sys.admin.same_system();
+        let request = |title: &str, start: String, end: String| {
+            json!({"room_id": hall, "title": title, "organiser_name": "Casey", "email": "c@example.org", "start_at": start, "end_at": end})
+        };
+        // Clashes: a message to decide in RoomLog, but no poll.
+        public.ok("POST", "/api/public/bookings", Some(request("Clash", at(sunday, "10:00"), at(sunday, "11:00")))).await;
+        let sent = sys.deliver().await;
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0]["text"].as_str().unwrap().contains("1 date clashes"));
+
+        public.ok("POST", "/api/public/bookings", Some(request("Fine", at(sunday, "14:00"), at(sunday, "15:00")))).await;
+        let sent = sys.deliver().await;
+        let poll_id = polls(&sent)[0]["id"].as_str().unwrap().to_string();
+        // Olive moves to the AV team before voting.
+        sys.admin
+            .ok("PUT", &format!("/api/users/{office}"), Some(json!({"username": "office", "display_name": "Olive Office",
+                                                                     "roles": ["av"], "phone": "+447700900111", "whatsapp": true})))
+            .await;
+        sys.vote(&poll_id, "Approve").await;
+        assert_eq!(sys.admin.ok("GET", "/api/bookings/2", None).await["booking"]["status"], "pending");
+        let sent = sys.deliver().await;
+        assert!(sent[0]["text"].as_str().unwrap().contains("can't decide this"), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn loans_are_approved_by_a_vote_and_groups_answer_asks() {
+        let mut sys = System::new().await;
+        sys.user("sound", "Sam Sound", "av", "+447700900444", true).await;
+        let a = &mut sys.admin;
+        let hall = a.ok("POST", "/api/rooms", Some(json!({"name": "Main Hall"}))).await["id"].as_i64().unwrap();
+        let mic = a.ok("POST", "/api/equipment", Some(json!({"name": "SM58"}))).await["id"].as_i64().unwrap();
+        a.ok("PUT", "/api/stock", Some(json!({"room_id": hall, "type_id": mic, "quantity": 6}))).await;
+        let group = a
+            .ok("POST", "/api/groups", Some(json!({"name": "Sunday Team", "contact_name": "Sam", "contact_phone": "07700 900222"})))
+            .await["id"]
+            .as_i64()
+            .unwrap();
+        let sunday = next_sunday();
+        let event = a
+            .ok(
+                "POST",
+                "/api/events",
+                Some(json!({"title": "Morning Service", "room_id": hall, "group_id": group, "start_date": sunday.to_string(),
+                            "start_time": "09:00", "duration_minutes": 180, "recurrence": "weekly",
+                            "needs": [{"type_id": mic, "quantity": 5}]})),
+            )
+            .await["id"]
+            .as_i64()
+            .unwrap();
+        let sat = sunday - chrono::Duration::days(1);
+        let loan = |n: i64| {
+            json!({"organiser_name": "Pat", "email": "p@example.org", "event_name": "Camp", "pickup_at": at(sat, "10:00"),
+                   "return_at": at(sunday, "20:00"), "items": [{"type_id": mic, "quantity": n}]})
+        };
+        let mut public = sys.admin.same_system();
+
+        // One mic can be spared: AV staff get a poll and approve it from WhatsApp.
+        public.ok("POST", "/api/public/requests", Some(loan(1))).await;
+        let sent = sys.deliver().await;
+        assert!(sent[0]["text"].as_str().unwrap().contains("Everything can be lent"));
+        let poll_id = polls(&sent)[0]["id"].as_str().unwrap().to_string();
+        sys.vote(&poll_id, "Approve").await;
+        let l = sys.admin.ok("GET", "/api/loans/1", None).await;
+        assert_eq!(l["loan"]["status"], "approved");
+        assert_eq!(l["loan"]["decided_by"], "Sam Sound (WhatsApp)");
+        assert_eq!(l["loan"]["allocations"][0]["quantity"], 1, "the engine's suggestion was reserved");
+        sys.deliver().await;
+
+        // Two more can't be spared: no poll, and the AV team asks the Sunday Team.
+        public.ok("POST", "/api/public/requests", Some(loan(2))).await;
+        let sent = sys.deliver().await;
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0]["text"].as_str().unwrap().contains("Not everything is available"));
+        let start = format!("{}T09:00:00", sunday.format("%Y-%m-%d"));
+        sys.admin
+            .ok(
+                "POST",
+                "/api/loans/2/whatsapp-ask",
+                Some(json!({"group_id": group, "message": "Hi Sam, could you manage with 3 mics on Sunday?",
+                            "asks": [{"event_id": event, "occurrence_start": start, "type_id": mic, "kind_id": null, "reduce_to": 3}]})),
+            )
+            .await;
+        let sent = sys.deliver().await;
+        assert_eq!(texts_to(&sent, "+447700900222"), ["Hi Sam, could you manage with 3 mics on Sunday?"]);
+        let ask = polls(&sent)[0];
+        assert_eq!(ask["to"], "+447700900222");
+        assert_eq!(ask["options"], json!(["Yes, that's fine", "No, sorry"]));
+        let ask_id = ask["id"].as_str().unwrap().to_string();
+
+        sys.vote(&ask_id, "Yes, that's fine").await;
+        let l = sys.admin.ok("GET", "/api/loans/2", None).await;
+        assert_eq!(l["agreed_overrides"].as_array().unwrap().len(), 1);
+        assert_eq!(l["agreed_overrides"][0]["quantity"], 3);
+        assert_eq!(l["evaluation"]["fully_available"], true, "with the reduction, the request fits");
+        let sent = sys.deliver().await;
+        assert_eq!(texts_to(&sent, "+447700900222"), ["Thank you! We've noted that."]);
+        assert!(texts_to(&sent, "+447700900444")[0].contains("Sunday Team agreed"));
+        let asks = sys.admin.ok("GET", "/api/loans/2/whatsapp-ask", None).await;
+        assert_eq!(asks[0]["answer"], "Yes, that's fine");
+
+        // Changing their mind later doesn't silently undo it.
+        sys.vote(&ask_id, "No, sorry").await;
+        assert_eq!(sys.admin.ok("GET", "/api/loans/2", None).await["agreed_overrides"].as_array().unwrap().len(), 1);
+        let sent = sys.deliver().await;
+        assert!(texts_to(&sent, "+447700900222")[0].contains("already have your earlier answer"));
+    }
+
+    #[tokio::test]
+    async fn failed_messages_are_retried_then_given_up() {
+        let mut sys = System::new().await;
+        // Staff can add their own number and opt in.
+        let me = sys.admin.ok("PUT", "/api/me/whatsapp", Some(json!({"phone": "07700 900555", "whatsapp": true}))).await;
+        assert_eq!(me["phone"], "+447700900555");
+        assert_eq!(sys.admin.ok("GET", "/api/me", None).await["whatsapp"], true);
+        let (s, _) = sys.admin.call("PUT", "/api/me/whatsapp", Some(json!({"phone": "not a number", "whatsapp": true}))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+
+        *sys.fake.fail_with.lock().unwrap() = Some(503);
+        sys.admin.ok("POST", "/api/whatsapp/test", None).await;
+        assert!(sys.deliver().await.is_empty());
+        let o = sys.admin.ok("GET", "/api/whatsapp", None).await;
+        assert_eq!((o["pending"].as_i64(), o["failed"].as_i64()), (Some(1), Some(0)), "kept for later: {o}");
+        assert_eq!(o["recent"][0]["attempts"], 1);
+
+        // A number WhatsApp doesn't know will never work.
+        *sys.fake.fail_with.lock().unwrap() = Some(400);
+        sys.db.conn().execute("UPDATE whatsapp_outbox SET next_attempt_at = '2000-01-01T00:00:00'", []).unwrap();
+        sys.deliver().await;
+        let o = sys.admin.ok("GET", "/api/whatsapp", None).await;
+        assert_eq!(o["failed"], 1);
+        assert!(o["recent"][0]["last_error"].as_str().unwrap().contains("not on WhatsApp"));
+
+        *sys.fake.fail_with.lock().unwrap() = None;
+        assert_eq!(sys.admin.ok("POST", "/api/whatsapp/retry", Some(json!({}))).await["retrying"], 1);
+        let sent = sys.deliver().await;
+        assert!(sent[0]["text"].as_str().unwrap().contains("WhatsApp messages are working"));
+
+        // The helper reporting a lost link shows up in Settings, until it reconnects.
+        assert_eq!(sys.event(json!({"type": "logged_out", "reason": "unlinked"}), SECRET).await, StatusCode::OK);
+        assert!(sys.admin.ok("GET", "/api/whatsapp", None).await["problem"].as_str().unwrap().contains("unlinked"));
+        assert_eq!(sys.event(json!({"type": "connected", "phone": "447700900000"}), SECRET).await, StatusCode::OK);
+        assert_eq!(sys.admin.ok("GET", "/api/whatsapp", None).await["problem"], "");
+    }
+
+    #[tokio::test]
+    async fn without_a_helper_whatsapp_is_off_and_nothing_queues() {
+        let mut c = Client::new();
+        c.login_admin().await;
+        let o = c.ok("GET", "/api/whatsapp", None).await;
+        assert_eq!(o["available"], false);
+        let (s, _) = c
+            .call(
+                "PUT",
+                "/api/whatsapp/settings",
+                Some(json!({"enabled": true, "notify_bookings": true, "notify_loans": true, "organiser_updates": true,
+                            "country_code": "", "public_url": ""})),
+            )
+            .await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        assert_eq!(c.ok("GET", "/api/public/info", None).await["whatsapp"], false);
+        let (s, _) = c.call("POST", "/api/whatsapp/events", Some(json!({"type": "connected"}))).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+    }
+}

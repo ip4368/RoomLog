@@ -14,6 +14,7 @@ mod replica;
 mod tenancy;
 #[cfg(test)]
 mod tests;
+mod whatsapp;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -241,6 +242,11 @@ async fn serve(mode: cli::Mode) {
         eprintln!("{e}");
         std::process::exit(2);
     });
+    let whatsapp = whatsapp::Helper::from_env().unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    });
+    let mut whatsapp_db = None;
     let (store, serving) = match mode {
         cli::Mode::Single { db_path } => {
             let conn = cli::open_single(&db_path, replicator.as_ref()).unwrap_or_else(|e| {
@@ -256,7 +262,9 @@ async fn serve(mode: cli::Mode) {
                     Err(e) => tracing::warn!("Can't list the copies in {}: {e}", rep.describe()),
                 }
             }
-            (tenancy::Store::Single(Arc::new(tenancy::ChurchDb::new("", conn))), format!("database: {db_path}"))
+            let db = Arc::new(tenancy::ChurchDb::new("", conn));
+            whatsapp_db = Some(db.clone());
+            (tenancy::Store::Single(db), format!("database: {db_path}"))
         }
         cli::Mode::Multi { data_dir, base_domain, max_open, signup } => {
             if std::env::var("ADMIN_PASSWORD").is_ok() {
@@ -281,7 +289,19 @@ async fn serve(mode: cli::Mode) {
         rep.start(jobs);
         tracing::info!("Copying every change to {}", rep.describe());
     }
-    let state = api::AppState::with_store(store, cookie_secure).with_trust_proxy(trust_proxy);
+    let mut state = api::AppState::with_store(store, cookie_secure).with_trust_proxy(trust_proxy);
+    match (whatsapp, whatsapp_db) {
+        (Some(helper), Some(db)) => {
+            let helper = Arc::new(helper);
+            whatsapp::start(db, helper.clone());
+            state = state.with_whatsapp(helper);
+            tracing::info!("WhatsApp messages go through the helper; turn them on under Settings → WhatsApp");
+        }
+        // One banned number would silence every church, and messages would
+        // come from the same number for all of them.
+        (Some(_), None) => tracing::warn!("WHATSAPP_HELPER_URL is ignored when hosting many churches"),
+        (None, _) => {}
+    }
     run_app(state, &bind, &serving, replicator).await;
 }
 

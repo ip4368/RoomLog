@@ -23,6 +23,7 @@ use crate::db::{self, fmt_dt, parse_dt, recurrence_from_db, recurrence_to_db};
 use crate::engine::{self, Id, Line, Occurrence, Want};
 use crate::recurrence::{Recurrence, Rule, Span, nth_weekday_of_month};
 use crate::tenancy::Church;
+use crate::whatsapp;
 
 /// One-off bookings can run overnight or over several days.
 const MAX_ONE_OFF_MINUTES: i64 = 7 * 24 * 60;
@@ -65,6 +66,9 @@ pub struct BookingIn {
     public_title: bool,
     #[serde(default)]
     notes: String,
+    /// The organiser wants updates on WhatsApp (to `phone`).
+    #[serde(default)]
+    whatsapp_updates: bool,
 }
 
 fn once() -> String {
@@ -251,6 +255,7 @@ pub struct BookingDto {
     decided_at: Option<NaiveDateTime>,
     created_at: NaiveDateTime,
     updated_at: NaiveDateTime,
+    whatsapp_updates: bool,
     needs: Vec<Line>,
     #[serde(skip)]
     rule: Rule,
@@ -258,7 +263,7 @@ pub struct BookingDto {
 
 const BOOKING_COLS: &str = "id, token, status, room_id, title, organiser_name, organisation, email, phone, attendees,
     start_date, start_time, duration_minutes, recurrence, interval_weeks, nth, until, av_support, public_title,
-    notes, admin_notes, message_to_organiser, event_id, decided_by, decided_at, created_at, updated_at";
+    notes, admin_notes, message_to_organiser, event_id, decided_by, decided_at, created_at, updated_at, whatsapp_updates";
 
 fn row_to_booking(r: &rusqlite::Row) -> rusqlite::Result<BookingDto> {
     let dt = |i: usize| -> rusqlite::Result<NaiveDateTime> { Ok(parse_dt(&r.get::<_, String>(i)?).unwrap_or_default()) };
@@ -303,6 +308,7 @@ fn row_to_booking(r: &rusqlite::Row) -> rusqlite::Result<BookingDto> {
         decided_at: r.get::<_, Option<String>>(24)?.and_then(|s| parse_dt(&s)),
         created_at: dt(25)?,
         updated_at: dt(26)?,
+        whatsapp_updates: r.get(27)?,
         needs: vec![],
         rule,
     })
@@ -358,6 +364,7 @@ fn write_booking(tx: &Connection, id: Option<Id>, slot: &Slot, c: &Contact, b: &
         b.public_title,
         c.notes,
         ts,
+        b.whatsapp_updates && !c.phone.is_empty(),
     ];
     let (id, token) = match id {
         Some(id) => {
@@ -366,7 +373,8 @@ fn write_booking(tx: &Connection, id: Option<Id>, slot: &Slot, c: &Contact, b: &
             tx.execute(
                 "UPDATE bookings SET room_id=?1, title=?2, organiser_name=?3, organisation=?4, email=?5, phone=?6,
                  attendees=?7, start_date=?8, start_time=?9, duration_minutes=?10, recurrence=?11, interval_weeks=?12,
-                 nth=?13, until=?14, av_support=?15, public_title=?16, notes=?17, updated_at=?18 WHERE id = ?19",
+                 nth=?13, until=?14, av_support=?15, public_title=?16, notes=?17, updated_at=?18, whatsapp_updates=?19
+                 WHERE id = ?20",
                 args.as_slice(),
             )?;
             let token: String = tx.query_row("SELECT token FROM bookings WHERE id = ?1", [id], |r| r.get(0))?;
@@ -379,8 +387,8 @@ fn write_booking(tx: &Connection, id: Option<Id>, slot: &Slot, c: &Contact, b: &
             tx.execute(
                 "INSERT INTO bookings(room_id, title, organiser_name, organisation, email, phone, attendees,
                  start_date, start_time, duration_minutes, recurrence, interval_weeks, nth, until, av_support,
-                 public_title, notes, created_at, updated_at, token, status)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?18,?19,'pending')",
+                 public_title, notes, created_at, updated_at, whatsapp_updates, token, status)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?18,?19,?20,'pending')",
                 args.as_slice(),
             )?;
             (tx.last_insert_rowid(), token)
@@ -541,12 +549,25 @@ fn set_status(conn: &mut Connection, b: &BookingDto, to: &str, message: Option<&
     if let Some(m) = message {
         tx.execute("UPDATE bookings SET message_to_organiser = ?1 WHERE id = ?2", params![clean(m, "Message")?, b.id])?;
     }
+    // Organisers know when they cancelled; tell them about everything else.
+    if by != ORGANISER {
+        whatsapp::booking_update(&tx, b.id)?;
+    }
     tx.commit()?;
     Ok(())
 }
 
-#[derive(Deserialize)]
-struct ApproveIn {
+/// Recorded as who decided when organisers cancel their own request.
+const ORGANISER: &str = "Organiser";
+
+/// Declines a pending booking (from the app, or a WhatsApp vote).
+pub(crate) fn decline(conn: &mut Connection, id: Id, by: &str) -> Result<(), ApiError> {
+    let bk = get_booking(conn, id)?;
+    set_status(conn, &bk, "declined", None, by)
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct ApproveIn {
     /// Link the booking's event to an existing regular group…
     group_id: Option<Id>,
     /// …or create one from the organiser's details (reused if the name exists).
@@ -563,12 +584,17 @@ struct ApproveIn {
 
 async fn approve(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): Json<ApproveIn>) -> ApiResult<Value> {
     staff.require(Role::Bookings)?;
-    let mut conn = church.conn();
-    let bk = get_booking(&conn, id)?;
+    Ok(Json(approve_booking(&mut church.conn(), id, &b, &staff.display_name)?))
+}
+
+/// Approves a pending booking, re-checking for clashes under the database
+/// lock. `by` is who decided, shown on the booking.
+pub(crate) fn approve_booking(conn: &mut Connection, id: Id, b: &ApproveIn, by: &str) -> Result<Value, ApiError> {
+    let bk = get_booking(conn, id)?;
     if bk.status != "pending" {
         return Err(ApiError::conflict("Only pending bookings can be approved", None));
     }
-    let check = check_clashes(&conn, bk.room_id, &bk.rule, None)?;
+    let check = check_clashes(conn, bk.room_id, &bk.rule, None)?;
     if !check.clashes.is_empty() && !b.force && !b.skip_clashing {
         return Err(ApiError::conflict(
             format!("{} of {} dates clash with something already in the room", check.clashes.len(), check.dates.len()),
@@ -626,13 +652,14 @@ async fn approve(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): Json
     }
     tx.execute(
         "UPDATE bookings SET status = 'approved', event_id = ?1, decided_by = ?2, decided_at = ?3, updated_at = ?3 WHERE id = ?4",
-        params![event_id, staff.display_name, fmt_dt(now(&tx)), id],
+        params![event_id, by, fmt_dt(now(&tx)), id],
     )?;
     if let Some(m) = &b.message {
         tx.execute("UPDATE bookings SET message_to_organiser = ?1 WHERE id = ?2", params![clean(m, "Message")?, id])?;
     }
+    whatsapp::booking_update(&tx, id)?;
     tx.commit()?;
-    Ok(Json(json!({ "ok": true, "event_id": event_id, "skipped_dates": skipped })))
+    Ok(json!({ "ok": true, "event_id": event_id, "skipped_dates": skipped }))
 }
 
 #[derive(Deserialize)]
@@ -874,7 +901,8 @@ async fn public_create(church: Church, Json(b): Json<BookingIn>) -> ApiResult<Va
     let contact = validate_contact(&b, true)?;
     let check = check_clashes(&conn, slot.room_id, &slot.rule, None)?;
     let tx = conn.transaction()?;
-    let (_, token) = write_booking(&tx, None, &slot, &contact, &b)?;
+    let (id, token) = write_booking(&tx, None, &slot, &contact, &b)?;
+    whatsapp::booking_requested(&tx, id, check.clashes.len())?;
     tx.commit()?;
     Ok(Json(json!({ "token": token, "check": public_check_json(&conn, &check)? })))
 }
@@ -924,7 +952,7 @@ async fn public_cancel(church: Church, Path(token): Path<String>) -> ApiResult<V
     if !matches!(bk.status.as_str(), "pending" | "approved") {
         return Err(ApiError::conflict("This booking can no longer be cancelled online", None));
     }
-    set_status(&mut conn, &bk, "cancelled", None, "Organiser")?;
+    set_status(&mut conn, &bk, "cancelled", None, ORGANISER)?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -985,6 +1013,39 @@ pub fn pending_occurrences(conn: &Connection, window: &Span) -> rusqlite::Result
         }
     }
     Ok(out)
+}
+
+/// What a WhatsApp message about a booking says.
+pub(crate) struct Brief {
+    pub token: String,
+    pub status: String,
+    pub title: String,
+    /// The organisation, or the organiser's name.
+    pub organiser: String,
+    pub room: String,
+    /// "Sat 14 Dec 2026, 10:00–12:00", or the repeat pattern.
+    pub when: String,
+    pub decided_by: String,
+    pub phone: String,
+    pub whatsapp_updates: bool,
+    pub message: String,
+}
+
+pub(crate) fn brief(conn: &Connection, id: Id) -> Result<Brief, ApiError> {
+    let bk = get_booking(conn, id)?;
+    let room = conn.query_row("SELECT name FROM rooms WHERE id = ?1", [bk.room_id], |r| r.get(0)).optional()?.unwrap_or_default();
+    Ok(Brief {
+        organiser: if bk.organisation.is_empty() { bk.organiser_name.clone() } else { bk.organisation.clone() },
+        when: whatsapp::describe_rule(&bk.rule),
+        token: bk.token,
+        status: bk.status,
+        title: bk.title,
+        room,
+        decided_by: bk.decided_by,
+        phone: bk.phone,
+        whatsapp_updates: bk.whatsapp_updates,
+        message: bk.message_to_organiser,
+    })
 }
 
 /// The booking an event came from, if any.

@@ -258,6 +258,39 @@ const MIGRATIONS: &[&str] = &[
 
     ALTER TABLE occurrence_overrides ADD COLUMN kind_id INTEGER REFERENCES equipment_kinds(id) ON DELETE CASCADE;
     "#,
+    // 4: WhatsApp notifications (see src/whatsapp.rs). Staff can add a number
+    // and opt in; organisers can ask for updates. Messages wait in an outbox
+    // until the WhatsApp helper has sent them; a sent poll stays there so the
+    // votes on it can be matched up (by message_id).
+    r#"
+    ALTER TABLE users ADD COLUMN phone TEXT NOT NULL DEFAULT '';
+    ALTER TABLE users ADD COLUMN whatsapp INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE bookings ADD COLUMN whatsapp_updates INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE loans ADD COLUMN whatsapp_updates INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE whatsapp_outbox (
+        id              INTEGER PRIMARY KEY,
+        to_phone        TEXT NOT NULL,
+        body            TEXT NOT NULL,
+        options         TEXT,
+        purpose         TEXT NOT NULL DEFAULT '',
+        target_id       INTEGER,
+        user_id         INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        group_id        INTEGER REFERENCES groups(id) ON DELETE SET NULL,
+        payload         TEXT NOT NULL DEFAULT '',
+        status          TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','sent','failed')),
+        attempts        INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at TEXT NOT NULL,
+        last_error      TEXT NOT NULL DEFAULT '',
+        message_id      TEXT,
+        chat            TEXT,
+        answer          TEXT NOT NULL DEFAULT '',
+        created_at      TEXT NOT NULL,
+        sent_at         TEXT,
+        answered_at     TEXT
+    );
+    CREATE INDEX idx_whatsapp_outbox_due ON whatsapp_outbox(status, next_attempt_at);
+    CREATE UNIQUE INDEX ux_whatsapp_outbox_message ON whatsapp_outbox(message_id) WHERE message_id IS NOT NULL;
+    "#,
 ];
 
 /// Turns a `(kind_id, type_id)` pair read from a line table into a [`Want`].
@@ -494,7 +527,7 @@ pub struct Settings {
     pub time_zone: String,
 }
 
-fn get_setting(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+pub fn get_setting(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
     conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()
 }
 

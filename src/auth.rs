@@ -73,6 +73,12 @@ fn roles_from_db(s: &str) -> Vec<Role> {
     s.split(',').filter_map(|r| Role::parse(r.trim())).collect()
 }
 
+/// Can an account with these roles (as stored) do `role`'s work?
+pub(crate) fn roles_allow(roles: &str, role: Role) -> bool {
+    let roles = roles_from_db(roles);
+    roles.contains(&Role::Admin) || roles.contains(&role)
+}
+
 /// The logged-in staff member. Use as an extractor to require a login.
 #[derive(Clone, Debug, Serialize)]
 pub struct Staff {
@@ -312,7 +318,12 @@ async fn logout(State(st): State<AppState>, church: Church, headers: HeaderMap) 
 async fn me(staff: Staff, church: Church) -> ApiResult<Value> {
     let conn = church.conn();
     let count = |sql: &str| -> rusqlite::Result<i64> { conn.query_row(sql, [], |r| r.get(0)) };
+    let (phone, whatsapp): (String, bool) =
+        conn.query_row("SELECT phone, whatsapp FROM users WHERE id = ?1", [staff.id], |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(Json(json!({
+        "phone": phone,
+        "whatsapp": whatsapp,
+        "whatsapp_on": crate::whatsapp::is_on(&conn)?,
         "id": staff.id,
         "username": staff.username,
         "display_name": staff.display_name,
@@ -354,6 +365,9 @@ struct UserDto {
     username: String,
     display_name: String,
     email: String,
+    phone: String,
+    /// Gets WhatsApp messages about requests they can decide.
+    whatsapp: bool,
     roles: Vec<Role>,
     active: bool,
     created_at: NaiveDateTime,
@@ -365,6 +379,10 @@ struct UserIn {
     display_name: String,
     #[serde(default)]
     email: String,
+    #[serde(default)]
+    phone: String,
+    #[serde(default)]
+    whatsapp: bool,
     roles: Vec<Role>,
     #[serde(default = "yes")]
     active: bool,
@@ -381,7 +399,7 @@ async fn list_users(staff: Staff, church: Church) -> ApiResult<Vec<UserDto>> {
     staff.require(Role::Admin)?;
     let conn = church.conn();
     let mut stmt = conn
-        .prepare("SELECT id, username, display_name, email, roles, active, created_at FROM users ORDER BY display_name")?;
+        .prepare("SELECT id, username, display_name, email, roles, active, created_at, phone, whatsapp FROM users ORDER BY display_name")?;
     let rows = stmt.query_map([], |r| {
         Ok(UserDto {
             id: r.get(0)?,
@@ -391,6 +409,8 @@ async fn list_users(staff: Staff, church: Church) -> ApiResult<Vec<UserDto>> {
             roles: roles_from_db(&r.get::<_, String>(4)?),
             active: r.get(5)?,
             created_at: parse_dt(&r.get::<_, String>(6)?).unwrap_or_default(),
+            phone: r.get(7)?,
+            whatsapp: r.get(8)?,
         })
     })?;
     Ok(Json(rows.collect::<Result<_, _>>()?))
@@ -403,12 +423,13 @@ async fn create_user_handler(staff: Staff, church: Church, Json(b): Json<UserIn>
     let email = clean(&b.email, "Email")?;
     check_roles(&b.roles)?;
     check_password_strength(&b.password)?;
+    let phone = crate::whatsapp::clean_phone(&church.conn(), &b.phone)?;
     let hash = hash_async(b.password).await;
     let conn = church.conn();
     conn.execute(
-        "INSERT INTO users(username, display_name, email, password_hash, roles, active, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![username, display_name, email, hash, roles_to_db(&b.roles), b.active, fmt_dt(now(&conn))],
+        "INSERT INTO users(username, display_name, email, password_hash, roles, active, created_at, phone, whatsapp)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![username, display_name, email, hash, roles_to_db(&b.roles), b.active, fmt_dt(now(&conn)), phone, b.whatsapp && !phone.is_empty()],
     )?;
     Ok(Json(json!({ "id": conn.last_insert_rowid() })))
 }
@@ -422,6 +443,7 @@ async fn update_user(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): 
     if id == staff.id && !b.active {
         return Err(ApiError::bad("You can't disable your own account"));
     }
+    let phone = crate::whatsapp::clean_phone(&church.conn(), &b.phone)?;
     let new_hash = if b.password.is_empty() {
         None
     } else {
@@ -431,8 +453,9 @@ async fn update_user(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): 
     let mut conn = church.conn();
     let tx = conn.transaction()?;
     let n = tx.execute(
-        "UPDATE users SET username = ?1, display_name = ?2, email = ?3, roles = ?4, active = ?5 WHERE id = ?6",
-        params![username, display_name, email, roles_to_db(&b.roles), b.active, id],
+        "UPDATE users SET username = ?1, display_name = ?2, email = ?3, roles = ?4, active = ?5, phone = ?6, whatsapp = ?7
+         WHERE id = ?8",
+        params![username, display_name, email, roles_to_db(&b.roles), b.active, phone, b.whatsapp && !phone.is_empty(), id],
     )?;
     if n == 0 {
         return Err(ApiError::not_found());
