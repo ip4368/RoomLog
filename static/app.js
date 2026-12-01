@@ -513,7 +513,9 @@ function whatsappOptIn(checked = false, staff = false) {
   const el = publicWhatsApp ? h('label', { class: 'check' }, box,
     staff ? 'Send the organiser updates about this booking on WhatsApp (to the phone number above)'
       : 'Send me updates about this request on WhatsApp (to the phone number above)') : null;
-  return { el, checked: () => publicWhatsApp && box.checked };
+  // While the box is hidden (WhatsApp off), keep what was there: a staff edit must not
+  // clear an organiser's opt-in for when it's turned back on.
+  return { el, checked: () => box.checked };
 }
 
 async function pageRequestForm() {

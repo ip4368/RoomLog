@@ -279,6 +279,8 @@ does it under **Users**. A vote runs exactly the same checks as the buttons in R
 recorded as e.g. "Olive Office (WhatsApp)". Each poll goes to one person in a private chat, so
 only they can answer it; if their account has since been disabled or lost the role, the vote is
 refused. Votes on something already decided change nothing (the voter is told who decided).
+Nor do votes on a request that was edited, or decided and moved back to pending, since the poll
+went out, or on one that was deleted: the voter is asked to decide in RoomLog instead.
 Requests that need judgement (clashes, shortages) only get a link, never a poll.
 
 Messages wait in the database until the helper has sent them, so nothing is lost while it's

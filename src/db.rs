@@ -291,6 +291,11 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX idx_whatsapp_outbox_due ON whatsapp_outbox(status, next_attempt_at);
     CREATE UNIQUE INDEX ux_whatsapp_outbox_message ON whatsapp_outbox(message_id) WHERE message_id IS NOT NULL;
     "#,
+    // 5: which version of a request a WhatsApp poll was about ("<token>|<updated_at>"), so a
+    // vote can't decide a request that changed since, or a new one that reused its id.
+    r#"
+    ALTER TABLE whatsapp_outbox ADD COLUMN target_version TEXT NOT NULL DEFAULT '';
+    "#,
 ];
 
 /// Turns a `(kind_id, type_id)` pair read from a line table into a [`Want`].

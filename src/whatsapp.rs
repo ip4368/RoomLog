@@ -111,7 +111,9 @@ impl Helper {
             url: url.trim().trim_end_matches('/').to_string(),
             token: token.to_string(),
             webhook_secret: webhook_secret.to_string(),
-            agent: agent(60),
+            // Longer than the helper can take (a number lookup plus whatsmeow's own ~75s
+            // timeout), so RoomLog doesn't give up on a message that is about to go out.
+            agent: agent(180),
             quick: agent(5),
         }
     }
@@ -275,7 +277,10 @@ fn link(s: &Settings, path: &str) -> String {
 pub fn normalize_phone(raw: &str, country_code: &str) -> Result<String, String> {
     let mut digits = String::new();
     let mut plus = false;
-    for c in raw.trim().chars() {
+    // "+44 (0)7700 900123": the (0) is only dialled from inside the country.
+    let trimmed = raw.trim();
+    let written = if trimmed.starts_with('+') || trimmed.starts_with("00") { trimmed.replacen("(0)", "", 1) } else { trimmed.to_string() };
+    for c in written.chars() {
         match c {
             '0'..='9' => digits.push(c),
             '+' if digits.is_empty() && !plus => plus = true,
@@ -327,6 +332,8 @@ struct Msg<'a> {
     user_id: Option<Id>,
     group_id: Option<Id>,
     payload: String,
+    /// For polls: the version of the request they were about, see [`request_version`].
+    target_version: String,
 }
 
 fn queue(conn: &Connection, m: Msg) -> rusqlite::Result<()> {
@@ -339,9 +346,9 @@ fn queue(conn: &Connection, m: Msg) -> rusqlite::Result<()> {
     let ts = fmt_dt(utc_now());
     conn.execute(
         "INSERT INTO whatsapp_outbox(to_phone, body, options, purpose, target_id, user_id, group_id, payload,
-                                     next_attempt_at, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
-        params![m.to, body, options, m.purpose, m.target_id, m.user_id, m.group_id, m.payload, ts],
+                                     target_version, next_attempt_at, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+        params![m.to, body, options, m.purpose, m.target_id, m.user_id, m.group_id, m.payload, m.target_version, ts],
     )?;
     WAKE.notify_one();
     Ok(())
@@ -405,6 +412,19 @@ fn with_link(text: String, url: &str) -> String {
     if url.is_empty() { text } else { format!("{text}\n{url}") }
 }
 
+/// Identifies one version of a booking or loan: its token (unique for ever, unlike the id,
+/// which SQLite can hand to a new request after the newest one is deleted) and when it last
+/// changed (any edit, decision or move back to pending). `None` if it no longer exists.
+fn request_version(conn: &Connection, purpose: &str, id: Id) -> rusqlite::Result<Option<(String, String)>> {
+    let table = if purpose == "booking" { "bookings" } else { "loans" };
+    conn.query_row(&format!("SELECT token, updated_at FROM {table} WHERE id = ?1"), [id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()
+}
+
+fn version_string(conn: &Connection, purpose: &str, id: Id) -> rusqlite::Result<String> {
+    Ok(request_version(conn, purpose, id)?.map(|(token, at)| format!("{token}|{at}")).unwrap_or_default())
+}
+
 /// A new room booking request came in from the public form.
 pub fn booking_requested(conn: &Connection, id: Id, clashes: usize) -> Result<(), ApiError> {
     if !is_on(conn)? {
@@ -422,6 +442,7 @@ pub fn booking_requested(conn: &Connection, id: Id, clashes: usize) -> Result<()
     }
     let text = with_link(text, &link(&s, &format!("/admin/bookings/{id}")));
     let question = format!("Approve booking #{id}: {} ({}, {})?", b.title, b.room, b.when);
+    let version = version_string(conn, "booking", id)?;
     for r in staff_for(conn, Role::Bookings)? {
         queue(conn, Msg { to: &r.phone, body: text.clone(), user_id: Some(r.user_id), ..Msg::default() })?;
         if clashes == 0 {
@@ -432,6 +453,7 @@ pub fn booking_requested(conn: &Connection, id: Id, clashes: usize) -> Result<()
                 purpose: "booking",
                 target_id: Some(id),
                 user_id: Some(r.user_id),
+                target_version: version.clone(),
                 ..Msg::default()
             })?;
         }
@@ -464,6 +486,7 @@ pub fn loan_requested(conn: &Connection, id: Id, available: bool) -> Result<(), 
     });
     let text = with_link(text, &link(&s, &format!("/admin/loans/{id}")));
     let question = format!("Approve loan #{id}: {} ({} → {})?", l.name, when(l.pickup_at), when(l.return_at));
+    let version = version_string(conn, "loan", id)?;
     for r in staff_for(conn, Role::Av)? {
         queue(conn, Msg { to: &r.phone, body: text.clone(), user_id: Some(r.user_id), ..Msg::default() })?;
         if available {
@@ -474,6 +497,7 @@ pub fn loan_requested(conn: &Connection, id: Id, available: bool) -> Result<(), 
                 purpose: "loan",
                 target_id: Some(id),
                 user_id: Some(r.user_id),
+                target_version: version.clone(),
                 ..Msg::default()
             })?;
         }
@@ -563,8 +587,6 @@ struct Outgoing {
     to: String,
     body: String,
     options: Option<Vec<String>>,
-    purpose: String,
-    target_id: Option<Id>,
     attempts: i64,
     created_at: NaiveDateTime,
 }
@@ -587,7 +609,7 @@ pub fn send_due(db: &ChurchDb, helper: &Helper) {
             break;
         }
         for m in batch {
-            let reference = m.target_id.map_or_else(String::new, |t| format!("{}:{t}", m.purpose));
+            let reference = format!("outbox:{}", m.id);
             let result = helper.send(&m.to, &m.body, m.options.as_deref(), &reference);
             let conn = db.conn();
             if let Err(e) = record(&conn, &m, result) {
@@ -608,7 +630,7 @@ fn due(conn: &Connection) -> rusqlite::Result<Vec<Outgoing>> {
         return Ok(vec![]);
     }
     let mut stmt = conn.prepare(
-        "SELECT id, to_phone, body, options, purpose, target_id, attempts, created_at FROM whatsapp_outbox
+        "SELECT id, to_phone, body, options, attempts, created_at FROM whatsapp_outbox
          WHERE status = 'pending' AND next_attempt_at <= ?1 ORDER BY id LIMIT 20",
     )?;
     let rows = stmt.query_map([fmt_dt(utc_now())], |r| {
@@ -617,10 +639,8 @@ fn due(conn: &Connection) -> rusqlite::Result<Vec<Outgoing>> {
             to: r.get(1)?,
             body: r.get(2)?,
             options: r.get::<_, Option<String>>(3)?.and_then(|o| serde_json::from_str(&o).ok()),
-            purpose: r.get(4)?,
-            target_id: r.get(5)?,
-            attempts: r.get(6)?,
-            created_at: parse_dt(&r.get::<_, String>(7)?).unwrap_or_default(),
+            attempts: r.get(4)?,
+            created_at: parse_dt(&r.get::<_, String>(5)?).unwrap_or_default(),
         })
     })?;
     rows.collect()
@@ -724,15 +744,28 @@ struct Poll {
     group_id: Option<Id>,
     payload: String,
     answer: String,
+    target_version: String,
+}
+
+impl Poll {
+    /// The token of the request this poll was about.
+    fn token(&self) -> &str {
+        self.target_version.split_once('|').map_or("", |(token, _)| token)
+    }
 }
 
 fn reply(conn: &Connection, to: &str, text: String) -> rusqlite::Result<()> {
     queue(conn, Msg { to, body: text, ..Msg::default() })
 }
 
+/// Records the first answer to a poll; later votes that changed nothing don't replace it.
+/// If RoomLog was still going to resend the poll (it never heard back that the first one
+/// went out), the vote shows it did: don't send it again.
 fn mark_answered(conn: &Connection, poll: &Poll, answer: &str) -> rusqlite::Result<()> {
     conn.execute(
-        "UPDATE whatsapp_outbox SET answer = ?1, answered_at = ?2 WHERE id = ?3",
+        "UPDATE whatsapp_outbox SET answer = ?1, answered_at = ?2,
+                status = CASE status WHEN 'pending' THEN 'sent' ELSE status END
+         WHERE id = ?3 AND answer = ''",
         params![answer, fmt_dt(utc_now()), poll.id],
     )?;
     Ok(())
@@ -744,13 +777,18 @@ fn handle_vote(conn: &mut Connection, ev: &Value) -> Result<(), ApiError> {
         return Ok(());
     }
     let poll_id = ev["poll_id"].as_str().unwrap_or("");
+    // Our own reference to the outbox row, handed back by the helper. It finds the poll
+    // even if RoomLog never heard the message id back (e.g. it gave up waiting just as the
+    // poll went out, and sent another).
+    let row: Id = ev["ref"].as_str().and_then(|r| r.strip_prefix("outbox:")).and_then(|r| r.parse().ok()).unwrap_or(0);
     // An empty choice means they took their vote back: nothing to undo.
     let Some(choice) = ev["options"].as_array().and_then(|o| o.first()).and_then(Value::as_str) else { return Ok(()) };
     let poll = conn
         .query_row(
-            "SELECT id, to_phone, purpose, target_id, user_id, group_id, payload, answer FROM whatsapp_outbox
-             WHERE message_id = ?1 AND options IS NOT NULL",
-            [poll_id],
+            "SELECT id, to_phone, purpose, target_id, user_id, group_id, payload, answer, target_version FROM whatsapp_outbox
+             WHERE (message_id = ?1 OR id = ?2) AND options IS NOT NULL
+             ORDER BY message_id = ?1 DESC LIMIT 1",
+            params![poll_id, row],
             |r| {
                 Ok(Poll {
                     id: r.get(0)?,
@@ -761,6 +799,7 @@ fn handle_vote(conn: &mut Connection, ev: &Value) -> Result<(), ApiError> {
                     group_id: r.get(5)?,
                     payload: r.get(6)?,
                     answer: r.get(7)?,
+                    target_version: r.get(8)?,
                 })
             },
         )
@@ -776,6 +815,11 @@ fn handle_vote(conn: &mut Connection, ev: &Value) -> Result<(), ApiError> {
 /// A poll goes to one person in a private chat, so only they can vote on it.
 /// Their account must still be active and able to decide.
 fn staff_vote(conn: &mut Connection, poll: &Poll, choice: &str) -> Result<(), ApiError> {
+    // The helper delivers each vote at least once: if RoomLog handled it but the answer
+    // didn't reach the helper, the same vote comes again. Already dealt with.
+    if poll.answer == choice {
+        return Ok(());
+    }
     let role = if poll.purpose == "booking" { Role::Bookings } else { Role::Av };
     let user: Option<(String, String, bool)> = match poll.user_id {
         Some(u) => conn
@@ -804,9 +848,27 @@ fn staff_vote(conn: &mut Connection, poll: &Poll, choice: &str) -> Result<(), Ap
             Err(_) => ("deleted".into(), String::new(), String::new()),
         }
     };
+    // The id may now belong to a different request (the one asked about was deleted).
+    let current = request_version(conn, &poll.purpose, id)?;
+    if current.as_ref().is_none_or(|(token, _)| token != poll.token()) {
+        reply(conn, &poll.to, format!("{noun} #{id} from this poll has been deleted, so nothing was changed."))?;
+        mark_answered(conn, poll, choice)?;
+        return Ok(());
+    }
     if status != "pending" {
         let who = if decided_by.is_empty() { String::new() } else { format!(" by {decided_by}") };
         reply(conn, &poll.to, format!("{noun} #{id} was already {status}{who}, so nothing was changed."))?;
+        mark_answered(conn, poll, choice)?;
+        return Ok(());
+    }
+    // Edited, or decided and moved back to pending, since the poll went out: the poll may
+    // describe something else now, so it can't decide it.
+    if current.is_some_and(|(token, at)| format!("{token}|{at}") != poll.target_version) {
+        reply(
+            conn,
+            &poll.to,
+            with_link(format!("{noun} #{id} has changed since this poll was sent, so nothing was changed. Please decide in RoomLog."), &url),
+        )?;
         mark_answered(conn, poll, choice)?;
         return Ok(());
     }
@@ -863,7 +925,12 @@ fn group_answer(conn: &mut Connection, poll: &Poll, choice: &str, sender_name: &
         None => String::new(),
     };
     let group = if group.is_empty() { "The group".to_string() } else { group };
-    let Some(loan) = api::loan_brief(conn, loan_id).ok().filter(|l| matches!(l.status.as_str(), "pending" | "approved")) else {
+    // A different token: the loan asked about was deleted and its id reused.
+    let same_loan = request_version(conn, "loan", loan_id)?.is_some_and(|(token, _)| token == poll.token());
+    let Some(loan) = api::loan_brief(conn, loan_id)
+        .ok()
+        .filter(|l| same_loan && matches!(l.status.as_str(), "pending" | "approved"))
+    else {
         mark_answered(conn, poll, choice)?;
         reply(conn, &poll.to, "Thank you! That request has since been closed, so nothing more is needed.".into())?;
         return Ok(());
@@ -1145,6 +1212,7 @@ async fn ask_group(staff: Staff, church: Church, Path(loan_id): Path<Id>, Json(b
         target_id: Some(loan_id),
         group_id: Some(b.group_id),
         payload: serde_json::to_string(&b.asks).unwrap_or_default(),
+        target_version: version_string(&conn, "loan", loan_id)?,
         ..Msg::default()
     })?;
     Ok(Json(json!({ "ok": true, "to": to })))
@@ -1191,6 +1259,8 @@ mod tests {
         assert_eq!(ok("0044-7700-900123", ""), "+447700900123");
         assert_eq!(ok("07700 900123", "44"), "+447700900123");
         assert_eq!(ok("(+1) 555.010.9999", ""), "+15550109999");
+        assert_eq!(ok("+44 (0)7700 900123", ""), "+447700900123");
+        assert_eq!(ok("0044 (0)7700 900123", ""), "+447700900123");
         for (raw, cc) in [("07700 900123", ""), ("7700900123", "44"), ("+44 7700 abc", ""), ("+12", ""), ("++44770090012", ""), ("+0 1234567", "")] {
             assert!(normalize_phone(raw, cc).is_err(), "{raw}");
         }

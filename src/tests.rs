@@ -1478,8 +1478,32 @@ mod whatsapp_flows {
         }
 
         async fn vote(&mut self, poll_id: &str, choice: &str) {
-            let ev = json!({"type": "poll_vote", "poll_id": poll_id, "options": [choice], "is_group": false, "sender_name": "Sam"});
+            self.vote_ref(poll_id, "", choice).await;
+        }
+
+        async fn vote_ref(&mut self, poll_id: &str, reference: &str, choice: &str) {
+            let ev = json!({"type": "poll_vote", "poll_id": poll_id, "ref": reference, "options": [choice], "is_group": false,
+                            "sender_name": "Sam"});
             assert_eq!(self.event(ev, SECRET).await, StatusCode::OK);
+        }
+
+        /// As if the polls so far went out long ago: anything that touches a request after
+        /// this counts as a change (times are only kept to the second).
+        fn age_polls(&self) {
+            self.db
+                .conn()
+                .execute_batch(
+                    "UPDATE bookings SET updated_at = '2000-01-01T00:00:00';
+                     UPDATE loans SET updated_at = '2000-01-01T00:00:00';
+                     UPDATE whatsapp_outbox SET target_version = substr(target_version, 1, instr(target_version, '|'))
+                                                                 || '2000-01-01T00:00:00'
+                     WHERE target_version <> '';",
+                )
+                .unwrap();
+        }
+
+        fn answer(&self, poll_id: &str) -> String {
+            self.db.conn().query_row("SELECT answer FROM whatsapp_outbox WHERE message_id = ?1", [poll_id], |r| r.get(0)).unwrap()
         }
     }
 
@@ -1522,7 +1546,7 @@ mod whatsapp_flows {
         assert!(text.contains("https://rooms.example.org/admin/bookings/1"), "{text}");
         let poll = polls(&sent)[0];
         assert_eq!(poll["options"], json!(["Approve", "Decline"]));
-        assert_eq!(poll["ref"], "booking:1");
+        assert_eq!(poll["ref"], "outbox:2", "our own reference: the outbox row");
         let poll_id = poll["id"].as_str().unwrap().to_string();
 
         // Unsigned or wrongly signed events are ignored.
@@ -1543,11 +1567,91 @@ mod whatsapp_flows {
         assert!(update[0].contains("is approved") && update[0].contains(&format!("https://rooms.example.org/booking/{token}")));
         assert!(texts_to(&sent, "+447700900111")[0].starts_with("✅ Approved booking #1"));
 
+        // The helper delivers each vote until RoomLog confirms it, so the same vote can
+        // arrive twice: the second time it is ignored without messaging anyone.
+        sys.vote(&poll_id, "Approve").await;
+        let sent = sys.deliver().await;
+        assert!(sent.is_empty(), "a repeated vote sends nothing: {sent:?}");
+
         // Voting again changes nothing.
         sys.vote(&poll_id, "Decline").await;
         assert_eq!(sys.admin.ok("GET", "/api/bookings/1", None).await["booking"]["status"], "approved");
         let sent = sys.deliver().await;
         assert!(texts_to(&sent, "+447700900111")[0].contains("already approved by Olive Office (WhatsApp)"), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn old_polls_cant_decide_a_changed_or_replaced_request() {
+        let mut sys = System::new().await;
+        sys.user("office", "Olive Office", "bookings", "+447700900111", true).await;
+        let hall = sys.admin.ok("POST", "/api/rooms", Some(json!({"name": "Main Hall"}))).await["id"].as_i64().unwrap();
+        let tuesday = next_sunday() + chrono::Duration::days(2);
+        let mut public = sys.admin.same_system();
+        let request = |title: &str| {
+            json!({"room_id": hall, "title": title, "organiser_name": "Casey", "email": "c@example.org",
+                   "start_at": at(tuesday, "19:00"), "end_at": at(tuesday, "21:00")})
+        };
+        let poll_for = |sent: &[Value]| polls(sent)[0]["id"].as_str().unwrap().to_string();
+
+        // Spam comes in and is deleted; SQLite gives the next request the same id.
+        public.ok("POST", "/api/public/bookings", Some(request("Spam"))).await;
+        let spam_poll = poll_for(&sys.deliver().await);
+        sys.admin.ok("DELETE", "/api/bookings/1", None).await;
+        public.ok("POST", "/api/public/bookings", Some(request("Real"))).await;
+        let real: i64 = sys.db.conn().query_row("SELECT id FROM bookings WHERE title = 'Real'", [], |r| r.get(0)).unwrap();
+        assert_eq!(real, 1, "the id was reused");
+        let real_poll = poll_for(&sys.deliver().await);
+
+        // Declining the spam poll must not decline the real request that now has its id.
+        sys.vote(&spam_poll, "Decline").await;
+        assert_eq!(sys.admin.ok("GET", "/api/bookings/1", None).await["booking"]["status"], "pending");
+        let sent = sys.deliver().await;
+        assert!(texts_to(&sent, "+447700900111")[0].contains("has been deleted"), "{sent:?}");
+
+        // Declined and moved back to pending since the poll went out: the poll is stale.
+        sys.age_polls();
+        sys.admin.ok("POST", "/api/bookings/1/status", Some(json!({"status": "declined"}))).await;
+        sys.admin.ok("POST", "/api/bookings/1/status", Some(json!({"status": "pending"}))).await;
+        sys.vote(&real_poll, "Approve").await;
+        assert_eq!(sys.admin.ok("GET", "/api/bookings/1", None).await["booking"]["status"], "pending");
+        let sent = sys.deliver().await;
+        assert!(texts_to(&sent, "+447700900111")[0].contains("has changed since this poll was sent"), "{sent:?}");
+
+        // Changing the vote later doesn't rewrite the answer on record.
+        sys.vote(&real_poll, "Decline").await;
+        assert_eq!(sys.answer(&real_poll), "Approve");
+    }
+
+    /// RoomLog can give up waiting just as a poll goes out (or stop before noting its id),
+    /// so it never learns the poll's message id. The vote still counts, found by our reference.
+    #[tokio::test]
+    async fn a_vote_counts_even_if_roomlog_missed_the_polls_id() {
+        let mut sys = System::new().await;
+        sys.user("office", "Olive Office", "bookings", "+447700900111", true).await;
+        let hall = sys.admin.ok("POST", "/api/rooms", Some(json!({"name": "Main Hall"}))).await["id"].as_i64().unwrap();
+        let tuesday = next_sunday() + chrono::Duration::days(2);
+        let mut public = sys.admin.same_system();
+        public
+            .ok(
+                "POST",
+                "/api/public/bookings",
+                Some(json!({"room_id": hall, "title": "Choir", "organiser_name": "Casey", "email": "c@example.org",
+                            "start_at": at(tuesday, "19:00"), "end_at": at(tuesday, "21:00")})),
+            )
+            .await;
+        let sent = sys.deliver().await;
+        let reference = polls(&sent)[0]["ref"].as_str().unwrap().to_string();
+        // As if the send timed out on RoomLog's side: still pending, no message id.
+        sys.db
+            .conn()
+            .execute("UPDATE whatsapp_outbox SET status = 'pending', message_id = NULL, next_attempt_at = '2999-01-01T00:00:00' WHERE options IS NOT NULL", [])
+            .unwrap();
+        sys.vote_ref("A-POLL-ROOMLOG-NEVER-HEARD-OF", &reference, "Approve").await;
+        assert_eq!(sys.admin.ok("GET", "/api/bookings/1", None).await["booking"]["status"], "approved");
+        // Answered, so it isn't sent a second time.
+        let status: String =
+            sys.db.conn().query_row("SELECT status FROM whatsapp_outbox WHERE options IS NOT NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(status, "sent");
     }
 
     #[tokio::test]
