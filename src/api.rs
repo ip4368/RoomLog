@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use axum::extract::{Path, Query};
+use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -32,6 +32,8 @@ pub struct AppState {
     pub cookie_secure: bool,
     pub limiter: Arc<RateLimiter>,
     pub trust_proxy: TrustProxy,
+    /// Set when `WAHA_URL` is configured; honoured in single mode only.
+    pub whatsapp: Option<crate::whatsapp::WhatsappConfig>,
 }
 
 impl AppState {
@@ -40,10 +42,13 @@ impl AppState {
         Self::with_store(Store::Single(Arc::new(ChurchDb::new("", conn))), cookie_secure)
     }
     pub fn with_store(store: Store, cookie_secure: bool) -> Self {
-        AppState { store: Arc::new(store), cookie_secure, limiter: Arc::default(), trust_proxy: TrustProxy::Auto }
+        AppState { store: Arc::new(store), cookie_secure, limiter: Arc::default(), trust_proxy: TrustProxy::Auto, whatsapp: None }
     }
     pub fn with_trust_proxy(self, trust_proxy: TrustProxy) -> Self {
         AppState { trust_proxy, ..self }
+    }
+    pub fn with_whatsapp(self, whatsapp: Option<crate::whatsapp::WhatsappConfig>) -> Self {
+        AppState { whatsapp, ..self }
     }
 }
 
@@ -1031,20 +1036,26 @@ struct OverrideIn {
     loan_id: Option<Id>,
 }
 
-async fn create_override(staff: Staff, church: Church, Json(b): Json<OverrideIn>) -> ApiResult<Value> {
-    if b.kind_id.is_some() && b.type_id.is_some() {
+/// Records one per-occurrence override (shared by the console and the
+/// WhatsApp YES path). Both kind/model unset cancels the occurrence.
+pub fn record_override(
+    conn: &Connection,
+    event_id: Id,
+    start: NaiveDateTime,
+    kind_id: Option<Id>,
+    type_id: Option<Id>,
+    quantity: i64,
+    note: &str,
+    loan_id: Option<Id>,
+) -> Result<Id, ApiError> {
+    if kind_id.is_some() && type_id.is_some() {
         return Err(ApiError::bad("An override reduces either a kind or a model, not both"));
     }
-    if b.kind_id.is_some() || b.type_id.is_some() {
-        staff.require(Role::Av)?;
-    }
-    let start = parse_dt(&b.occurrence_start).ok_or_else(|| ApiError::bad("Invalid occurrence start"))?;
-    if b.quantity < 0 {
+    if quantity < 0 {
         return Err(ApiError::bad("Quantity cannot be negative"));
     }
-    let conn = church.conn();
-    let events = db::load_events(&conn)?;
-    let ev = events.iter().find(|e| e.id == b.event_id).ok_or_else(ApiError::not_found)?;
+    let events = db::load_events(conn)?;
+    let ev = events.iter().find(|e| e.id == event_id).ok_or_else(ApiError::not_found)?;
     let probe = Span::new(start, start + Duration::minutes(1));
     if !ev.rule.occurrences_in(&probe).iter().any(|s| s.start == start) {
         return Err(ApiError::bad("That event does not occur at that time"));
@@ -1053,14 +1064,24 @@ async fn create_override(staff: Staff, church: Church, Json(b): Json<OverrideIn>
     conn.execute(
         "DELETE FROM occurrence_overrides
          WHERE event_id = ?1 AND occurrence_start = ?2 AND type_id IS ?3 AND kind_id IS ?4",
-        params![b.event_id, start_s, b.type_id, b.kind_id],
+        params![event_id, start_s, type_id, kind_id],
     )?;
     conn.execute(
         "INSERT INTO occurrence_overrides(event_id, occurrence_start, kind_id, type_id, quantity, note, loan_id, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![b.event_id, start_s, b.kind_id, b.type_id, b.quantity, clean(&b.note, "Note")?, b.loan_id, fmt_dt(now(&conn))],
+        params![event_id, start_s, kind_id, type_id, quantity, clean(note, "Note")?, loan_id, fmt_dt(now(conn))],
     )?;
-    Ok(Json(json!({ "id": conn.last_insert_rowid() })))
+    Ok(conn.last_insert_rowid())
+}
+
+async fn create_override(staff: Staff, church: Church, Json(b): Json<OverrideIn>) -> ApiResult<Value> {
+    if b.kind_id.is_some() || b.type_id.is_some() {
+        staff.require(Role::Av)?;
+    }
+    let start = parse_dt(&b.occurrence_start).ok_or_else(|| ApiError::bad("Invalid occurrence start"))?;
+    let conn = church.conn();
+    let id = record_override(&conn, b.event_id, start, b.kind_id, b.type_id, b.quantity, &b.note, b.loan_id)?;
+    Ok(Json(json!({ "id": id })))
 }
 
 async fn delete_override(staff: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
@@ -1356,7 +1377,7 @@ async fn create_loan_admin(staff: Staff, church: Church, Json(b): Json<LoanIn>) 
     Ok(Json(json!({ "id": id, "token": token })))
 }
 
-async fn loan_detail(_: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
+async fn loan_detail(_: Staff, State(st): State<AppState>, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
     let conn = church.conn();
     let loan = get_loan(&conn, id)?;
     let s = db::get_settings(&conn)?;
@@ -1405,6 +1426,8 @@ async fn loan_detail(_: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<
         "given": given,
         "competing_pending": competing,
         "agreed_overrides": overrides,
+        "whatsapp_enabled": st.whatsapp.is_some() && crate::whatsapp::is_single(&st.store),
+        "whatsapp_asks": crate::whatsapp::list_asks(&conn, id)?,
         "stock": stock,
         "buffer_hours": s.buffer_hours,
         "refs": load_refs(&conn)?,
@@ -1600,6 +1623,10 @@ async fn approve_loan(staff: Staff, church: Church, Path(id): Path<Id>, Json(b):
         "UPDATE loans SET status = 'approved', decided_by = ?1, updated_at = ?2 WHERE id = ?3",
         params![staff.display_name, fmt_dt(now), id],
     )?;
+    tx.execute(
+        "UPDATE whatsapp_asks SET status = 'expired', decided_at = ?1 WHERE loan_id = ?2 AND status = 'pending'",
+        params![fmt_dt(now), id],
+    )?;
     if let Some(m) = &b.message {
         tx.execute("UPDATE loans SET message_to_organiser = ?1 WHERE id = ?2", params![clean(m, "Message")?, id])?;
     }
@@ -1638,6 +1665,10 @@ fn set_status(conn: &mut Connection, loan: &LoanDto, to: &str, message: Option<&
     if matches!(to, "declined" | "cancelled" | "returned") {
         // Groups only agreed to manage with less for this loan.
         tx.execute("DELETE FROM occurrence_overrides WHERE loan_id = ?1", [loan.id])?;
+        tx.execute(
+            "UPDATE whatsapp_asks SET status = 'expired', decided_at = ?1 WHERE loan_id = ?2 AND status = 'pending'",
+            params![fmt_dt(now(&tx)), loan.id],
+        )?;
     }
     if let Some(m) = message {
         tx.execute("UPDATE loans SET message_to_organiser = ?1 WHERE id = ?2", params![clean(m, "Message")?, loan.id])?;
@@ -1718,9 +1749,22 @@ async fn public_check_handler(church: Church, Json(b): Json<CheckIn>) -> ApiResu
     Ok(Json(public_check(&conn, &ev)?))
 }
 
-async fn public_create(church: Church, Json(b): Json<LoanIn>) -> ApiResult<Value> {
+async fn public_create(State(st): State<AppState>, church: Church, Json(b): Json<LoanIn>) -> ApiResult<Value> {
     let mut conn = church.conn();
-    let (_, token, v) = insert_loan(&mut conn, &b, true)?;
+    let (id, token, v) = insert_loan(&mut conn, &b, true)?;
+    if let Some(cfg) = st.whatsapp.as_ref().filter(|_| crate::whatsapp::is_single(&st.store)) {
+        let church_name = db::get_settings(&conn).map(|s| s.church_name).unwrap_or_else(|_| "RoomLog".into());
+        let label = if b.event_name.trim().is_empty() { b.organiser_name.trim() } else { b.event_name.trim() };
+        crate::whatsapp::notify_staff(
+            &conn,
+            Role::Av,
+            &format!(
+                "{church_name}: new equipment loan request #{id} ({label}), pickup {}. Review: {}",
+                fmt_dt(v.pickup).replace('T', " "),
+                cfg.console_url(&format!("/admin/loans/{id}"))
+            ),
+        );
+    }
     let ev = evaluate_request(&conn, &v, None)?;
     Ok(Json(json!({ "token": token, "check": public_check(&conn, &ev)? })))
 }
@@ -1790,6 +1834,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .merge(auth::routes())
         .merge(crate::platform::routes())
+        .merge(crate::whatsapp::routes())
         .merge(bookings::routes())
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/export", get(export))

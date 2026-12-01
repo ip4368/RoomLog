@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use axum::extract::{Path, Query};
+use axum::extract::{Path, Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
@@ -868,14 +868,27 @@ async fn public_check(church: Church, Json(b): Json<BookingIn>) -> ApiResult<Val
     Ok(Json(public_check_json(&conn, &check)?))
 }
 
-async fn public_create(church: Church, Json(b): Json<BookingIn>) -> ApiResult<Value> {
+async fn public_create(State(st): State<AppState>, church: Church, Json(b): Json<BookingIn>) -> ApiResult<Value> {
     let mut conn = church.conn();
     let slot = validate_slot(&conn, &b, true)?;
     let contact = validate_contact(&b, true)?;
     let check = check_clashes(&conn, slot.room_id, &slot.rule, None)?;
     let tx = conn.transaction()?;
-    let (_, token) = write_booking(&tx, None, &slot, &contact, &b)?;
+    let (id, token) = write_booking(&tx, None, &slot, &contact, &b)?;
     tx.commit()?;
+    if let Some(cfg) = st.whatsapp.as_ref().filter(|_| crate::whatsapp::is_single(&st.store)) {
+        let church_name = db::get_settings(&conn).map(|s| s.church_name).unwrap_or_else(|_| "RoomLog".into());
+        crate::whatsapp::notify_staff(
+            &conn,
+            Role::Bookings,
+            &format!(
+                "{church_name}: new room booking request #{id} ({}) from {}. Review: {}",
+                contact.title,
+                slot.rule.start_date.format("%Y-%m-%d"),
+                cfg.console_url(&format!("/admin/bookings/{id}"))
+            ),
+        );
+    }
     Ok(Json(json!({ "token": token, "check": public_check_json(&conn, &check)? })))
 }
 

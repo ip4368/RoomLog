@@ -31,6 +31,22 @@ impl Client {
         Client { app: self.app.clone(), cookie: None, host: self.host.clone() }
     }
 
+    /// A system with WhatsApp (WAHA) enabled against `waha_url`.
+    fn whatsapp(waha_url: String) -> Self {
+        let conn = db::open(":memory:").unwrap();
+        auth::create_user(&conn, "admin", "Admin", "correct horse", &[Role::Admin]).unwrap();
+        let cfg = crate::whatsapp::WhatsappConfig {
+            base_url: waha_url,
+            api_key: "test-key".into(),
+            session: "default".into(),
+            webhook_secret: "test-secret".into(),
+            webhook_url: None,
+            proxy: None,
+            public_base_url: "https://rooms.example.test".into(),
+        };
+        Client { app: app(api::AppState::new(conn, false).with_whatsapp(Some(cfg))), cookie: None, host: None }
+    }
+
     async fn login(&mut self, username: &str, password: &str) {
         self.ok("POST", "/api/login", Some(json!({"username": username, "password": password}))).await;
     }
@@ -1362,4 +1378,286 @@ async fn calendar_shows_events_pending_requests_and_clashes() {
     // The public availability carries the church's clock for the "now" line.
     let avail = public.ok("GET", &format!("/api/public/availability?from={sunday}"), None).await;
     assert!(avail["now"].is_string());
+}
+
+// ------------------------------------------------------------------ whatsapp
+
+/// A mock WAHA: answers `POST /api/sendText` with a fresh message id and
+/// records every request body.
+fn mock_waha() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen2 = seen.clone();
+    let counter = std::sync::Arc::new(AtomicUsize::new(0));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut s) = stream else { continue };
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = 0;
+            loop {
+                match s.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = p + 4;
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let len: usize = head
+                .lines()
+                .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0)))
+                .unwrap_or(0);
+            while buf.len() < header_end + len {
+                match s.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    Err(_) => break,
+                }
+            }
+            seen2.lock().unwrap().push(format!("{head}\n{}", String::from_utf8_lossy(&buf[header_end..])));
+            let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+            let body = if head.contains("/api/sendText") {
+                format!("{{\"id\":\"true_447700900456@c.us_TESTMSG{n}\"}}")
+            } else if head.contains("/api/sessions/default") {
+                "{\"name\":\"default\",\"status\":\"WORKING\"}".to_string()
+            } else {
+                "{}".to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+    (format!("http://{addr}"), seen)
+}
+
+#[tokio::test]
+async fn whatsapp_staff_alert_and_equipment_ask_yes_and_no() {
+    let (waha_url, sent) = mock_waha();
+    let mut admin = Client::whatsapp(waha_url);
+    admin.login_admin().await;
+
+    // An AV volunteer with an international phone gets alerts.
+    let av = admin
+        .ok(
+            "POST",
+            "/api/users",
+            Some(json!({"username": "avlead", "display_name": "AV Lead", "email": "",
+                        "phone": "+44 7700 900123", "password": "correct horse battery", "roles": ["av"], "active": true})),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    let users = admin.ok("GET", "/api/users", None).await;
+    assert_eq!(users.as_array().unwrap().iter().find(|u| u["id"] == av).unwrap()["phone"], "+44 7700 900123");
+    // A local-format phone is rejected for WhatsApp use.
+    let (s, _) = admin
+        .call(
+            "POST",
+            "/api/users",
+            Some(json!({"username": "local", "display_name": "Local", "email": "",
+                        "phone": "07700 900123", "password": "correct horse battery", "roles": ["av"], "active": true})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    let hall = admin.ok("POST", "/api/rooms", Some(json!({"name": "Main Hall"}))).await["id"].as_i64().unwrap();
+    let mic = admin.ok("POST", "/api/equipment", Some(json!({"name": "SM58"}))).await["id"].as_i64().unwrap();
+    admin.ok("PUT", "/api/stock", Some(json!({"room_id": hall, "type_id": mic, "quantity": 6}))).await;
+    let group = admin
+        .ok(
+            "POST",
+            "/api/groups",
+            Some(json!({"name": "Sunday Team", "contact_name": "Sam", "contact_phone": "+447700900456"})),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    let sunday = next_sunday();
+    let event = admin
+        .ok(
+            "POST",
+            "/api/events",
+            Some(json!({"title": "Morning Service", "room_id": hall, "group_id": group,
+                        "start_date": sunday.format("%Y-%m-%d").to_string(), "start_time": "09:00",
+                        "duration_minutes": 180, "recurrence": "weekly", "interval_weeks": 1,
+                        "needs": [{"type_id": mic, "quantity": 5}]})),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+
+    let sat = sunday - Duration::days(1);
+    let mut public = admin.same_system();
+    public
+        .ok(
+            "POST",
+            "/api/public/requests",
+            Some(json!({"organiser_name": "Pat", "email": "pat@example.org", "event_name": "Camp",
+                        "pickup_at": at(sat, "10:00"), "return_at": at(sunday, "20:00"),
+                        "items": [{"type_id": mic, "quantity": 4}]})),
+        )
+        .await;
+
+    // The public loan queued exactly one staff alert, to the AV lead.
+    let outbox = admin.ok("GET", "/api/whatsapp/outbox", None).await;
+    let alerts: Vec<&Value> = outbox.as_array().unwrap().iter().filter(|o| o["kind"] == "staff_alert").collect();
+    assert_eq!(alerts.len(), 1, "outbox: {outbox}");
+    assert_eq!(alerts[0]["to_phone"], "447700900123");
+
+    let loan_id = admin.ok("GET", "/api/loans?status=pending", None).await[0]["id"].as_i64().unwrap();
+    let detail = admin.ok("GET", &format!("/api/loans/{loan_id}"), None).await;
+    let ask = detail["evaluation"]["items"][0]["resolutions"][0]["asks"][0].clone();
+    assert_eq!(ask["event_id"], event);
+
+    // Staff send that ask over WhatsApp; it is queued, then flushed to WAHA.
+    let created = admin
+        .ok(
+            "POST",
+            "/api/whatsapp/asks",
+            Some(json!({"loan_id": loan_id, "group_id": group, "event_id": ask["event_id"],
+                        "occurrence_start": ask["start"], "type_id": mic,
+                        "normally": ask["normally"], "reduce_to": ask["reduce_to"]})),
+        )
+        .await;
+    let ask_id = created["id"].as_i64().unwrap();
+    admin.ok("POST", "/api/whatsapp/flush", None).await;
+    let bodies = sent.lock().unwrap().join("\n");
+    assert!(bodies.contains("/api/sendText"), "{bodies}");
+    assert!(bodies.contains("X-Api-Key: test-key") || bodies.to_ascii_lowercase().contains("x-api-key: test-key"), "{bodies}");
+    assert!(bodies.contains("447700900456@c.us"), "{bodies}");
+    let detail = admin.ok("GET", &format!("/api/loans/{loan_id}"), None).await;
+    assert_eq!(detail["whatsapp_enabled"], true);
+    assert_eq!(detail["whatsapp_asks"][0]["status"], "pending");
+    let wa_id = detail["whatsapp_asks"][0]["wa_message_id"].as_str().unwrap().to_string();
+    assert!(wa_id.contains("TESTMSG"), "{wa_id}");
+
+    let webhook = |id: &str, body: &str, reply: Option<&str>| {
+        let mut payload = json!({"id": id, "from": "447700900456@c.us", "to": "447700900999@c.us",
+                                 "fromMe": false, "body": body});
+        if let Some(r) = reply {
+            payload["replyTo"] = json!({"id": r});
+        }
+        json!({"event": "message", "session": "default", "payload": payload})
+    };
+    let short_id = wa_id.rsplit('_').next().unwrap().to_string();
+
+    // A webhook without the shared secret is refused.
+    let (s, _) = public.call("POST", "/api/whatsapp/webhook", Some(webhook("reply-noauth", "YES", Some(&short_id)))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    // Sam quotes the ask and replies YES: the override is recorded.
+    let (s, _, v) = public
+        .call_with(
+            "POST",
+            "/api/whatsapp/webhook",
+            Some(webhook("reply-yes-1", "Yes, fine", Some(&short_id))),
+            &[("X-RoomLog-WhatsApp-Secret", "test-secret")],
+        )
+        .await;
+    assert!(s.is_success(), "{s}: {v}");
+    let detail = admin.ok("GET", &format!("/api/loans/{loan_id}"), None).await;
+    assert_eq!(detail["agreed_overrides"].as_array().unwrap().len(), 1);
+    assert_eq!(detail["whatsapp_asks"][0]["status"], "agreed");
+    assert_eq!(detail["whatsapp_asks"][0]["id"], ask_id);
+    assert_eq!(detail["evaluation"]["fully_available"], true);
+
+    // The same webhook delivered again changes nothing.
+    public
+        .call_with(
+            "POST",
+            "/api/whatsapp/webhook",
+            Some(webhook("reply-yes-1", "Yes, fine", Some(&short_id))),
+            &[("X-RoomLog-WhatsApp-Secret", "test-secret")],
+        )
+        .await;
+    let detail = admin.ok("GET", &format!("/api/loans/{loan_id}"), None).await;
+    assert_eq!(detail["agreed_overrides"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn whatsapp_ask_no_records_no_override() {
+    let (waha_url, _sent) = mock_waha();
+    let mut admin = Client::whatsapp(waha_url);
+    admin.login_admin().await;
+    let hall = admin.ok("POST", "/api/rooms", Some(json!({"name": "Hall"}))).await["id"].as_i64().unwrap();
+    let mic = admin.ok("POST", "/api/equipment", Some(json!({"name": "SM58"}))).await["id"].as_i64().unwrap();
+    admin.ok("PUT", "/api/stock", Some(json!({"room_id": hall, "type_id": mic, "quantity": 2}))).await;
+    let group = admin
+        .ok("POST", "/api/groups", Some(json!({"name": "Band", "contact_name": "Jo", "contact_phone": "+447700900456"})))
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    let sunday = next_sunday();
+    admin
+        .ok(
+            "POST",
+            "/api/events",
+            Some(json!({"title": "Service", "room_id": hall, "group_id": group,
+                        "start_date": sunday.format("%Y-%m-%d").to_string(), "start_time": "09:00",
+                        "duration_minutes": 120, "recurrence": "weekly",
+                        "needs": [{"type_id": mic, "quantity": 2}]})),
+        )
+        .await;
+    let mut public = admin.same_system();
+    public
+        .ok(
+            "POST",
+            "/api/public/requests",
+            Some(json!({"organiser_name": "Pat", "email": "p@example.org", "event_name": "Fete",
+                        "pickup_at": at(sunday, "08:00"), "return_at": at(sunday, "18:00"),
+                        "items": [{"type_id": mic, "quantity": 2}]})),
+        )
+        .await;
+    let loan_id = admin.ok("GET", "/api/loans?status=pending", None).await[0]["id"].as_i64().unwrap();
+    let detail = admin.ok("GET", &format!("/api/loans/{loan_id}"), None).await;
+    let ask = detail["evaluation"]["items"][0]["resolutions"][0]["asks"][0].clone();
+    admin
+        .ok(
+            "POST",
+            "/api/whatsapp/asks",
+            Some(json!({"loan_id": loan_id, "group_id": group, "event_id": ask["event_id"],
+                        "occurrence_start": ask["start"], "type_id": mic,
+                        "normally": ask["normally"], "reduce_to": ask["reduce_to"]})),
+        )
+        .await;
+    admin.ok("POST", "/api/whatsapp/flush", None).await;
+
+    // A bare NO from the asked number decides the only pending ask.
+    let (s, _, v) = public
+        .call_with(
+            "POST",
+            "/api/whatsapp/webhook",
+            Some(json!({"event": "message", "session": "default",
+                        "payload": {"id": "reply-no-1", "from": "447700900456@c.us",
+                                    "to": "447700900999@c.us", "fromMe": false, "body": "NO"}})),
+            &[("X-RoomLog-WhatsApp-Secret", "test-secret")],
+        )
+        .await;
+    assert!(s.is_success(), "{s}: {v}");
+    let detail = admin.ok("GET", &format!("/api/loans/{loan_id}"), None).await;
+    assert_eq!(detail["whatsapp_asks"][0]["status"], "declined");
+    assert_eq!(detail["agreed_overrides"].as_array().unwrap().len(), 0);
+    assert_eq!(detail["evaluation"]["fully_available"], false);
+}
+
+#[tokio::test]
+async fn whatsapp_disabled_by_default() {
+    let mut c = Client::new();
+    c.login_admin().await;
+    let status = c.ok("GET", "/api/whatsapp/status", None).await;
+    assert_eq!(status["enabled"], false);
+    let (s, _) = c.call("POST", "/api/whatsapp/flush", None).await;
+    assert_eq!(s, StatusCode::OK, "flushing with WhatsApp off is a no-op");
 }

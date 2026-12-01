@@ -683,6 +683,11 @@ impl Church {
     pub fn conn(&self) -> MutexGuard<'_, Connection> {
         self.0.conn()
     }
+    /// The shared database handle (for background work that must drop the
+    /// lock between queries, such as the WhatsApp sender).
+    pub fn db(&self) -> Arc<ChurchDb> {
+        self.0.clone()
+    }
     pub fn key(&self) -> &str {
         &self.0.key
     }

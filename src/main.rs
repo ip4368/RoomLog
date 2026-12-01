@@ -12,6 +12,7 @@ mod platform;
 mod recurrence;
 mod replica;
 mod tenancy;
+mod whatsapp;
 #[cfg(test)]
 mod tests;
 
@@ -281,7 +282,20 @@ async fn serve(mode: cli::Mode) {
         rep.start(jobs);
         tracing::info!("Copying every change to {}", rep.describe());
     }
-    let state = api::AppState::with_store(store, cookie_secure).with_trust_proxy(trust_proxy);
+    let whatsapp = whatsapp::WhatsappConfig::from_env();
+    if whatsapp.is_some() && !whatsapp::is_single(&store) {
+        tracing::warn!("WAHA_URL is set, but WhatsApp only works when hosting one church; it stays off");
+    }
+    // The sender thread holds the single church's database, cloned before
+    // the store moves into the app state.
+    let whatsapp_db = match (&store, &whatsapp) {
+        (tenancy::Store::Single(db), Some(_)) => Some(db.clone()),
+        _ => None,
+    };
+    if let (Some(db), Some(cfg)) = (whatsapp_db, whatsapp.clone()) {
+        whatsapp::start_worker(db, cfg);
+    }
+    let state = api::AppState::with_store(store, cookie_secure).with_trust_proxy(trust_proxy).with_whatsapp(whatsapp);
     run_app(state, &bind, &serving, replicator).await;
 }
 

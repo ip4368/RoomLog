@@ -258,6 +258,51 @@ const MIGRATIONS: &[&str] = &[
 
     ALTER TABLE occurrence_overrides ADD COLUMN kind_id INTEGER REFERENCES equipment_kinds(id) ON DELETE CASCADE;
     "#,
+    // 4: WhatsApp via WAHA (docs/whatsapp-waha.md). Staff phones for alerts,
+    // plus the outbound queue and equipment-ask bookkeeping. Harmless when
+    // WhatsApp is off, which it is unless WAHA_URL is set.
+    r#"
+    ALTER TABLE users ADD COLUMN phone TEXT NOT NULL DEFAULT '';
+    CREATE TABLE whatsapp_asks (
+        id               INTEGER PRIMARY KEY,
+        loan_id          INTEGER NOT NULL REFERENCES loans(id) ON DELETE CASCADE,
+        group_id         INTEGER REFERENCES groups(id) ON DELETE SET NULL,
+        event_id         INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        occurrence_start TEXT NOT NULL,
+        kind_id          INTEGER REFERENCES equipment_kinds(id) ON DELETE CASCADE,
+        type_id          INTEGER REFERENCES equipment_types(id) ON DELETE CASCADE,
+        normally         INTEGER NOT NULL,
+        reduce_to        INTEGER NOT NULL,
+        status           TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','agreed','declined','expired')),
+        to_phone         TEXT NOT NULL,
+        wa_message_id    TEXT,
+        created_at       TEXT NOT NULL,
+        decided_at       TEXT,
+        CHECK ((kind_id IS NULL) <> (type_id IS NULL))
+    );
+    CREATE TABLE whatsapp_outbox (
+        id            INTEGER PRIMARY KEY,
+        kind          TEXT NOT NULL,
+        to_phone      TEXT NOT NULL,
+        text          TEXT NOT NULL,
+        ask_id        INTEGER REFERENCES whatsapp_asks(id) ON DELETE SET NULL,
+        status        TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','sending','sent','failed')),
+        attempts      INTEGER NOT NULL DEFAULT 0,
+        last_error    TEXT NOT NULL DEFAULT '',
+        wa_message_id TEXT,
+        available_at  TEXT NOT NULL,
+        created_at    TEXT NOT NULL,
+        sent_at       TEXT
+    );
+    ALTER TABLE whatsapp_asks ADD COLUMN outbox_id INTEGER REFERENCES whatsapp_outbox(id) ON DELETE SET NULL;
+    CREATE INDEX idx_whatsapp_outbox_due ON whatsapp_outbox(status, available_at, id);
+    CREATE INDEX idx_whatsapp_asks_loan ON whatsapp_asks(loan_id, id);
+    CREATE INDEX idx_whatsapp_asks_phone ON whatsapp_asks(to_phone, status);
+    CREATE TABLE whatsapp_seen (
+        wa_message_id TEXT PRIMARY KEY,
+        created_at    TEXT NOT NULL
+    );
+    "#,
 ];
 
 /// Turns a `(kind_id, type_id)` pair read from a line table into a [`Want`].
