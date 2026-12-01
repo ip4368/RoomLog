@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use axum::extract::{Path, Query};
 use axum::routing::{get, post};
+use axum::response::Response;
 use axum::{Json, Router};
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -23,7 +24,7 @@ use crate::db::{self, fmt_dt, parse_dt, recurrence_from_db, recurrence_to_db};
 use crate::engine::{self, Id, Line, Occurrence, Want};
 use crate::recurrence::{Recurrence, Rule, Span, nth_weekday_of_month};
 use crate::tenancy::Church;
-use crate::whatsapp;
+use crate::{mydata, whatsapp};
 
 /// One-off bookings can run overnight or over several days.
 const MAX_ONE_OFF_MINUTES: i64 = 7 * 24 * 60;
@@ -907,24 +908,30 @@ async fn public_create(church: Church, Json(b): Json<BookingIn>) -> ApiResult<Va
     Ok(Json(json!({ "token": token, "check": public_check_json(&conn, &check)? })))
 }
 
-async fn public_status(church: Church, Path(token): Path<String>) -> ApiResult<Value> {
-    let conn = church.conn();
-    let bk = get_booking_by_token(&conn, &token)?;
-    let refs = load_refs(&conn)?;
-    // Once approved, staff may have adjusted the live event; show that.
+/// When and where a booking is now: once approved, staff may have adjusted the
+/// live event, and cancelled single dates of it.
+fn current_slot(conn: &Connection, bk: &BookingDto) -> rusqlite::Result<(Rule, Id, Vec<NaiveDateTime>)> {
     let live = match bk.event_id {
-        Some(e) => db::load_events(&conn)?.into_iter().find(|ev| ev.id == e),
+        Some(e) => db::load_events(conn)?.into_iter().find(|ev| ev.id == e),
         None => None,
     };
-    let (rule, room_id) = live.as_ref().map_or((&bk.rule, bk.room_id), |e| (&e.rule, e.room_id));
+    let (rule, room_id) = live.map_or((bk.rule.clone(), bk.room_id), |e| (e.rule, e.room_id));
     let cancelled_dates: Vec<NaiveDateTime> = match bk.event_id {
-        Some(e) => db::load_overrides(&conn)?
+        Some(e) => db::load_overrides(conn)?
             .into_iter()
             .filter(|o| o.event_id == e && o.want().is_none())
             .map(|o| o.occurrence_start)
             .collect(),
         None => vec![],
     };
+    Ok((rule, room_id, cancelled_dates))
+}
+
+async fn public_status(church: Church, Path(token): Path<String>) -> ApiResult<Value> {
+    let conn = church.conn();
+    let bk = get_booking_by_token(&conn, &token)?;
+    let refs = load_refs(&conn)?;
+    let (rule, room_id, cancelled_dates) = current_slot(&conn, &bk)?;
     let first = rule.start_date.and_time(rule.start_time);
     Ok(Json(json!({
         "church_name": db::get_settings(&conn)?.church_name,
@@ -944,6 +951,59 @@ async fn public_status(church: Church, Path(token): Path<String>) -> ApiResult<V
         "av_support": bk.av_support,
         "message": bk.message_to_organiser,
     })))
+}
+
+/// "Download my details": everything held about the organiser for this
+/// booking, as a file (see `mydata`).
+async fn public_data(church: Church, Path(token): Path<String>) -> Result<Response, ApiError> {
+    let conn = church.conn();
+    let bk = get_booking_by_token(&conn, &token)?;
+    let refs = load_refs(&conn)?;
+    let (rule, room_id, cancelled_dates) = current_slot(&conn, &bk)?;
+    let first = rule.start_date.and_time(rule.start_time);
+    let request = json!({
+        "reference": format!("Room booking #{}", bk.id),
+        "status": bk.status,
+        "sent_at": bk.created_at,
+        "last_changed_at": bk.updated_at,
+        "decided_at": bk.decided_at,
+        "your_name": bk.organiser_name,
+        "organisation": bk.organisation,
+        "email": bk.email,
+        "phone": bk.phone,
+        "event_name": bk.title,
+        "show_event_name_on_public_calendar": bk.public_title,
+        "room": refs.rooms.get(&room_id).cloned().unwrap_or_default(),
+        "when": rule.describe(),
+        "starts_at": first,
+        "ends_at": first + Duration::minutes(rule.duration_minutes),
+        "repeats_until": rule.until,
+        "cancelled_dates": cancelled_dates,
+        "number_of_people": bk.attendees,
+        "equipment": bk.needs.iter().map(|n| json!({ "name": refs.want_name(n.want), "quantity": n.quantity })).collect::<Vec<_>>(),
+        "av_help_requested": bk.av_support,
+        "your_notes": bk.notes,
+        "message_to_you": bk.message_to_organiser,
+        "whatsapp_updates": bk.whatsapp_updates,
+    });
+    let messages = mydata::messages_with_link(&conn, &format!("/booking/{}", bk.token))?;
+    let church_name = db::get_settings(&conn)?.church_name;
+    mydata::file(
+        &conn,
+        &format!("booking-{}", bk.id),
+        mydata::About {
+            what: "this room booking request",
+            why: "To decide whether you can have the room, keep it for you if you can, and get in touch with you about it.",
+            who_sees_it: format!(
+                "Everyone with a RoomLog login at {church_name}. Unless you chose to show the event name, the public \
+                 calendar only shows the room as booked."
+            ),
+            source: "You gave these details on the booking form, or the church office entered them for you. \
+                     The status and messages are from the church office.",
+            kept: mydata::organiser_retention(&conn)?,
+        },
+        json!({ "request": request, "whatsapp_messages": messages }),
+    )
 }
 
 async fn public_cancel(church: Church, Path(token): Path<String>) -> ApiResult<Value> {
@@ -1064,5 +1124,6 @@ pub fn routes() -> Router<AppState> {
         .route("/api/public/bookings/check", post(public_check))
         .route("/api/public/bookings", post(public_create))
         .route("/api/public/bookings/{token}", get(public_status))
+        .route("/api/public/bookings/{token}/data", get(public_data))
         .route("/api/public/bookings/{token}/cancel", post(public_cancel))
 }

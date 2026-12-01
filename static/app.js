@@ -369,6 +369,41 @@ function rememberRequest(kind, token, label) {
 }
 
 const requestLink = (r) => (r.kind === 'booking' ? `/booking/${r.token}` : `/status/${r.token}`);
+const requestDataPath = (r) => (r.kind === 'booking' ? `/api/public/bookings/${r.token}/data` : `/api/public/requests/${r.token}/data`);
+
+/** Saves JSON as a file on the visitor's device. */
+function saveJson(name, data) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
+  const a = h('a', { href: url, download: name });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/** "Download all my details": every request saved on this device, in one file. */
+async function downloadAllMine(mine) {
+  const files = await Promise.all(mine.map(async (r) => {
+    const res = await fetch(requestDataPath(r), { credentials: 'same-origin' });
+    if (res.status === 404) return null; // deleted since
+    if (!res.ok) throw new Error('Could not download your details. Please try again.');
+    return res.json();
+  }));
+  const found = files.filter(Boolean);
+  if (!found.length) throw new Error('None of these requests are held any more.');
+  saveJson(`roomlog-my-requests-${isoDate(new Date())}.json`, { requests: found });
+  const gone = mine.length - found.length;
+  if (gone === 1) toast("One of these requests isn't held any more, so it's not included.");
+  else if (gone) toast(`${gone} of these requests aren't held any more, so they're not included.`);
+}
+
+/** On a request's status page: what's held, and a copy to keep. */
+function yourDetailsCard(r) {
+  return h('div', { class: 'card' },
+    h('h2', {}, 'Your details'),
+    h('p', { class: 'muted' }, `Download a copy of everything ${churchName} holds about you for this request: your contact details, what you asked for, its status and any messages, with who sees them and why.`),
+    h('a', { class: 'btn', href: requestDataPath(r), download: '' }, 'Download my details'));
+}
 
 async function pageHome() {
   let staff = false;
@@ -383,9 +418,14 @@ async function pageHome() {
       h('a', { class: 'btn', href: '/rooms', 'data-link': true }, 'See room availability'),
       h('a', { class: 'btn', href: '/request', 'data-link': true }, 'Borrow equipment'),
       h('div', { style: 'margin-top:1rem' }, h('a', { class: 'small', href: '/admin/login', 'data-link': true }, 'Staff login'))),
-    mine.length ? h('div', { class: 'card' },
-      h('h2', {}, 'Your requests on this device'),
-      h('ul', {}, mine.map((r) => h('li', {}, h('a', { href: requestLink(r), 'data-link': true }, r.label))))) : null,
+    mine.length ? (() => {
+      const all = h('button', {}, 'Download all my details');
+      all.addEventListener('click', busy(all, () => downloadAllMine(mine)));
+      return h('div', { class: 'card' },
+        h('h2', {}, 'Your requests on this device'),
+        h('ul', {}, mine.map((r) => h('li', {}, h('a', { href: requestLink(r), 'data-link': true }, r.label)))),
+        all);
+    })() : null,
   );
 }
 
@@ -622,6 +662,7 @@ async function pageStatus(token) {
         i.given && i.given.length ? h('span', { class: 'muted' }, ` → ${i.given.map((g) => `${g.quantity} × ${g.name}`).join(', ')}`) : null)))),
     s.collection.length ? h('div', { class: 'card' }, h('h2', {}, 'Where to collect'),
       s.collection.map((c) => [h('h3', {}, c.room), h('ul', {}, c.items.map((i) => h('li', {}, `${i.quantity} × ${i.name}`)))])) : null,
+    yourDetailsCard({ kind: 'loan', token }),
     cancelBtn,
   );
 }
@@ -858,6 +899,7 @@ async function pageBookingStatus(token) {
         s.cancelled_dates.length ? [h('dt', {}, 'Except'), h('dd', {}, s.cancelled_dates.map((d) => h('span', { class: 'pill' }, fmtDT(d))))] : null,
         s.needs.length ? [h('dt', {}, 'Equipment'), h('dd', {}, s.needs.map((n) => h('span', { class: 'pill' }, `${n.quantity} × ${n.name}`)))] : null,
         s.av_support ? [h('dt', {}, 'AV help'), h('dd', {}, 'Requested')] : null)),
+    yourDetailsCard({ kind: 'booking', token }),
     cancelBtn,
   );
 }
@@ -2001,7 +2043,7 @@ async function pageSettings() {
   }));
 
   const links = [['Book a room', '/book'], ['Room availability', '/rooms'], ['Borrow equipment', '/request']];
-  const dataCard = isAdmin ? h('div', { class: 'card' }, h('h2', {}, 'Your data'),
+  const dataCard = isAdmin ? h('div', { class: 'card' }, h('h2', {}, "The church's data"),
     h('p', {}, "Download everything (rooms, equipment, bookings, loans and staff accounts) as one RoomLog database file. Keep it as a backup, or run it with your own copy of RoomLog."),
     h('a', { class: 'btn', href: '/api/export', download: '' }, 'Download a copy')) : null;
   render(
@@ -2145,7 +2187,11 @@ function accountCard() {
     h('div', { class: 'row' }, h('h2', { style: 'margin:0' }, 'Your account'), h('span', { class: 'spacer' }), logout),
     h('p', {}, `${me.display_name} (${me.username}) · `, me.roles.map((r) => h('span', { class: 'pill' }, ROLE_LABELS[r] || r))),
     form,
-    me.whatsapp_on ? myWhatsApp() : null);
+    me.whatsapp_on ? myWhatsApp() : null,
+    h('div', { style: 'margin-top:1rem' },
+      h('h3', {}, 'Your information'),
+      h('p', { class: 'muted' }, 'Download a copy of everything RoomLog holds about you: your account, the devices you\'re logged in on, and the requests you approved or declined.'),
+      h('a', { class: 'btn', href: '/api/me/data', download: '' }, 'Download my data')));
 }
 
 /** Staff choose whether to get WhatsApp messages about requests they can decide. */

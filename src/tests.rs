@@ -1225,6 +1225,121 @@ async fn admins_can_export_a_working_copy() {
     assert_eq!(av.call("GET", "/api/export", None).await.0, StatusCode::FORBIDDEN);
 }
 
+#[tokio::test]
+async fn people_can_download_what_is_held_about_them() {
+    let mut admin = Client::new();
+    admin.login_admin().await;
+    let hall = admin.ok("POST", "/api/rooms", Some(json!({"name": "Main Hall"}))).await["id"].as_i64().unwrap();
+    let mic = admin.ok("POST", "/api/equipment", Some(json!({"name": "SM58"}))).await["id"].as_i64().unwrap();
+    admin.ok("PUT", "/api/stock", Some(json!({"room_id": hall, "type_id": mic, "quantity": 4}))).await;
+    admin
+        .ok(
+            "POST",
+            "/api/users",
+            Some(json!({"username": "office", "display_name": "Olive Office", "email": "olive@church.example",
+                        "roles": ["bookings", "av"], "password": "password1"})),
+        )
+        .await;
+    let mut office = admin.same_system();
+    office.login("office", "password1").await;
+    let mut public = admin.same_system();
+
+    // A room booking, with a staff note and a decision on it.
+    let tuesday = next_sunday() + Duration::days(2);
+    let booking = public
+        .ok(
+            "POST",
+            "/api/public/bookings",
+            Some(json!({"room_id": hall, "title": "Choir practice", "organiser_name": "Casey", "organisation": "Community Choir",
+                        "email": "casey@example.org", "phone": "07700 900123", "notes": "We'll bring our own piano",
+                        "start_at": at(tuesday, "19:00"), "end_at": at(tuesday, "21:00"),
+                        "needs": [{"type_id": mic, "quantity": 2}]})),
+        )
+        .await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let booking_id = office.ok("GET", "/api/bookings", None).await[0]["id"].as_i64().unwrap();
+    office.ok("PATCH", &format!("/api/bookings/{booking_id}"), Some(json!({"admin_notes": "Staff-only remark"}))).await;
+    office
+        .ok("POST", &format!("/api/bookings/{booking_id}/status"), Some(json!({"status": "declined", "message": "Sorry, the hall is being painted"})))
+        .await;
+
+    let (s, h, file) = public.call_with("GET", &format!("/api/public/bookings/{booking}/data"), None, &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    let disposition = h[header::CONTENT_DISPOSITION].to_str().unwrap();
+    assert!(disposition.starts_with(&format!("attachment; filename=\"roomlog-booking-{booking_id}-")), "{disposition}");
+    assert_eq!(h[header::CACHE_CONTROL], "no-store");
+    let r = &file["request"];
+    assert_eq!(r["your_name"], "Casey");
+    assert_eq!(r["email"], "casey@example.org");
+    assert_eq!(r["phone"], "07700 900123");
+    assert_eq!(r["your_notes"], "We'll bring our own piano");
+    assert_eq!(r["status"], "declined");
+    assert_eq!(r["message_to_you"], "Sorry, the hall is being painted");
+    assert_eq!(r["room"], "Main Hall");
+    assert_eq!(r["equipment"][0]["quantity"], 2);
+    for part in ["held_by", "why", "who_sees_it", "where_it_came_from", "how_long_it_is_kept", "your_rights"] {
+        assert!(file["about"][part].as_str().is_some_and(|t| !t.is_empty()), "about.{part}: {file}");
+    }
+    let text = file.to_string();
+    assert!(!text.contains("Staff-only remark"), "staff notes are left out");
+    assert!(!text.contains("Olive Office"), "so is who decided");
+    assert!(!text.contains(&booking), "and the status link's token");
+
+    // An equipment loan, approved: the file says where to collect it.
+    let loan = public
+        .ok(
+            "POST",
+            "/api/public/requests",
+            Some(json!({"organiser_name": "Pat", "email": "pat@example.org", "event_name": "Camp", "event_location": "The Woods",
+                        "pickup_at": at(tuesday + Duration::days(1), "10:00"), "return_at": at(tuesday + Duration::days(2), "10:00"),
+                        "items": [{"type_id": mic, "quantity": 3}]})),
+        )
+        .await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let loan_id = office.ok("GET", "/api/loans", None).await[0]["id"].as_i64().unwrap();
+    office.ok("PATCH", &format!("/api/loans/{loan_id}"), Some(json!({"admin_notes": "Staff-only remark"}))).await;
+    office.ok("POST", &format!("/api/loans/{loan_id}/approve"), Some(json!({}))).await;
+    let (s, h, file) = public.call_with("GET", &format!("/api/public/requests/{loan}/data"), None, &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(h[header::CONTENT_DISPOSITION].to_str().unwrap().contains(&format!("roomlog-loan-{loan_id}-")));
+    let r = &file["request"];
+    assert_eq!(r["your_name"], "Pat");
+    assert_eq!(r["event_location"], "The Woods");
+    assert_eq!(r["status"], "approved");
+    assert_eq!(r["equipment_asked_for"][0]["quantity"], 3);
+    assert_eq!(r["equipment_set_aside"][0]["collect_from"], "Main Hall");
+    assert!(!file.to_string().contains("Staff-only remark"));
+
+    // Only with the right link.
+    for path in ["/api/public/bookings/nope/data", "/api/public/requests/nope/data"] {
+        assert_eq!(public.call("GET", path, None).await.0, StatusCode::NOT_FOUND, "{path}");
+    }
+
+    // Staff download their own account, with the requests they decided by reference only.
+    assert_eq!(public.call("GET", "/api/me/data", None).await.0, StatusCode::UNAUTHORIZED);
+    let (s, h, file) = office.call_with("GET", "/api/me/data", None, &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(h[header::CONTENT_DISPOSITION].to_str().unwrap().contains("roomlog-my-account-"));
+    assert_eq!(file["account"]["username"], "office");
+    assert_eq!(file["account"]["email"], "olive@church.example");
+    assert_eq!(file["account"]["roles"], json!(["bookings", "av"]));
+    assert_eq!(file["signed_in_devices"].as_array().unwrap().len(), 1);
+    let decided: Vec<&str> = file["requests_you_decided"].as_array().unwrap().iter().map(|d| d["request"].as_str().unwrap()).collect();
+    assert_eq!(decided, [format!("Room booking #{booking_id}"), format!("Equipment loan #{loan_id}")]);
+    let text = file.to_string();
+    assert!(!text.contains("argon2") && !text.contains("password"), "no password hash");
+    assert!(!text.contains(office.cookie.as_ref().unwrap().split('=').nth(1).unwrap()), "no session token");
+    assert!(!text.contains("Casey") && !text.contains("pat@example.org"), "no organisers' details");
+    // Each person gets their own.
+    let mine = admin.ok("GET", "/api/me/data", None).await;
+    assert_eq!(mine["account"]["username"], "admin");
+    assert_eq!(mine["requests_you_decided"].as_array().unwrap().len(), 0);
+}
+
 #[test]
 fn check_file_accepts_usable_databases_and_rejects_the_rest() {
     let dir = std::env::temp_dir().join(format!("roomlog-checkfile-{}", std::process::id()));

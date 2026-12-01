@@ -1866,6 +1866,56 @@ async fn public_status(church: Church, Path(token): Path<String>) -> ApiResult<V
     })))
 }
 
+/// "Download my details": everything held about the organiser for this loan
+/// request, as a file (see `mydata`).
+async fn public_loan_data(church: Church, Path(token): Path<String>) -> Result<Response, ApiError> {
+    let conn = church.conn();
+    let loan = get_loan_by_token(&conn, &token)?;
+    let refs = load_refs(&conn)?;
+    let request = json!({
+        "reference": format!("Equipment loan #{}", loan.id),
+        "status": loan.status,
+        "sent_at": loan.created_at,
+        "last_changed_at": loan.updated_at,
+        "your_name": loan.organiser_name,
+        "organisation": loan.organisation,
+        "email": loan.email,
+        "phone": loan.phone,
+        "event_name": loan.event_name,
+        "event_location": loan.event_location,
+        "pick_up_at": loan.pickup_at,
+        "return_at": loan.return_at,
+        "equipment_asked_for": loan.items.iter().map(|i| json!({ "name": refs.want_name(i.want), "quantity": i.quantity })).collect::<Vec<_>>(),
+        "equipment_set_aside": loan.allocations.iter().map(|a| json!({
+            "name": refs.type_name(a.type_id),
+            "quantity": a.quantity,
+            "collect_from": refs.rooms.get(&a.room_id).cloned().unwrap_or_default(),
+        })).collect::<Vec<_>>(),
+        "your_notes": loan.notes,
+        "message_to_you": loan.message_to_organiser,
+        "whatsapp_updates": loan.whatsapp_updates,
+    });
+    let messages = crate::mydata::messages_with_link(&conn, &format!("/status/{}", loan.token))?;
+    let church_name = db::get_settings(&conn)?.church_name;
+    crate::mydata::file(
+        &conn,
+        &format!("loan-{}", loan.id),
+        crate::mydata::About {
+            what: "this request to borrow equipment",
+            why: "To work out whether the equipment can be lent, set it aside for you if it can, and get in touch with you about it.",
+            who_sees_it: format!(
+                "Everyone with a RoomLog login at {church_name}. If there isn't enough equipment, the AV team may ask \
+                 one of the church's regular groups to manage with less; that message names your organisation (or you) \
+                 and your event."
+            ),
+            source: "You gave these details on the request form, or the AV team entered them for you. \
+                     The status, the equipment set aside and the messages are from the AV team.",
+            kept: crate::mydata::organiser_retention(&conn)?,
+        },
+        json!({ "request": request, "whatsapp_messages": messages }),
+    )
+}
+
 async fn public_cancel(church: Church, Path(token): Path<String>) -> ApiResult<Value> {
     let mut conn = church.conn();
     let loan = get_loan_by_token(&conn, &token)?;
@@ -1884,6 +1934,7 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::platform::routes())
         .merge(bookings::routes())
         .merge(crate::whatsapp::routes())
+        .merge(crate::mydata::routes())
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/export", get(export))
         .route("/api/rooms", get(list_rooms).post(create_room))
@@ -1911,6 +1962,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/public/check", post(public_check_handler))
         .route("/api/public/requests", post(public_create))
         .route("/api/public/requests/{token}", get(public_status))
+        .route("/api/public/requests/{token}/data", get(public_loan_data))
         .route("/api/public/requests/{token}/cancel", post(public_cancel))
         .with_state(state)
 }

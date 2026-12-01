@@ -87,7 +87,7 @@ Commands (all safe while the server is running):
 * `roomlog migrate-all [--sample <n>] [--jobs <n>]`: churches are upgraded when they're next
   used after a new release; this does it for all of them now (or a random sample first).
 
-Each church's admins can download their data (Settings → *Your data*).
+Each church's admins can download all of its data (Settings → *The church's data*).
 
 With Docker: `deploy/multi/` has a Compose file and a Caddyfile that gets each church's
 certificate on its first visit. That suits tens of churches; for more, use a wildcard
@@ -228,7 +228,14 @@ see everything, and edit rooms, groups and church events):
 | **Room bookings** | Approve, decline and manage room bookings          |
 | **AV & loans**  | Equipment, stock, equipment loans and "manage with less" agreements |
 
-The name of whoever approves or declines a request is recorded on it. Locked out? Run
+The name of whoever approves or declines a request is recorded on it.
+
+**Downloading your own information:** staff can download what RoomLog holds about them
+(Settings → *Your account* → *Download my data*), and organisers can do the same for each
+request from its status link (*Download my details*), or for every request saved on their
+device from the home page. Each file also says who holds the data, why, who sees it, how
+long it's kept and what they can do about it. See `docs/gdpr-plan.md` for the rest of the
+data-protection work. Locked out? Run
 `roomlog reset-password <username>` on the server (it reads the new password from stdin).
 
 ### WhatsApp messages (optional, self-hosted only)
