@@ -18,6 +18,14 @@ services:
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
       S3_ENDPOINT: ${S3_ENDPOINT:-}
+      # WhatsApp via WAHA (see docs/whatsapp-waha.md). Off until WAHA_URL is set:
+      WAHA_URL: ${WAHA_URL:-}
+      WAHA_API_KEY: ${WAHA_API_KEY:-roomlog-change-me}
+      WAHA_SESSION: ${WAHA_SESSION:-default}
+      WHATSAPP_WEBHOOK_SECRET: ${WHATSAPP_WEBHOOK_SECRET:-roomlog-change-me-too}
+      WHATSAPP_WEBHOOK_URL: ${WHATSAPP_WEBHOOK_URL:-http://roomlog:8080/api/whatsapp/webhook}
+      WHATSAPP_PUBLIC_BASE_URL: ${WHATSAPP_PUBLIC_BASE_URL:-}
+      WAHA_PROXY: ${WAHA_PROXY:-}
     volumes:
       - roomlog-data:/data
 
@@ -37,7 +45,32 @@ services:
     depends_on:
       - roomlog
 
+  # Optional WhatsApp gateway: docker compose --profile whatsapp up -d
+  # Pair a spare church number in its dashboard (ssh -L 3000:localhost:3000,
+  # then http://localhost:3000). Never publish port 3000. Sessions are the
+  # account keys: back up the waha-sessions volume and keep it private.
+  waha:
+    image: devlikeapro/waha
+    profiles: ["whatsapp"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      WHATSAPP_DEFAULT_ENGINE: GOWS
+      WAHA_API_KEY: ${WAHA_API_KEY:-roomlog-change-me}
+      WAHA_DASHBOARD_USERNAME: ${WAHA_DASHBOARD_USERNAME:-waha}
+      WAHA_DASHBOARD_PASSWORD: ${WAHA_DASHBOARD_PASSWORD:-waha}
+      WHATSAPP_HOOK_URL: ${WHATSAPP_WEBHOOK_URL:-http://roomlog:8080/api/whatsapp/webhook}
+      WHATSAPP_HOOK_EVENTS: message,session.status
+      WHATSAPP_HOOK_CUSTOM_HEADERS: "X-RoomLog-WhatsApp-Secret:${WHATSAPP_WEBHOOK_SECRET:-roomlog-change-me-too}"
+      # Internal calls must not go through a host HTTP proxy, where one exists:
+      NO_PROXY: roomlog,localhost,127.0.0.1
+      no_proxy: roomlog,localhost,127.0.0.1
+    volumes:
+      - waha-sessions:/app/.sessions
+
 volumes:
   roomlog-data:
   caddy-data:
   caddy-config:
+  waha-sessions:

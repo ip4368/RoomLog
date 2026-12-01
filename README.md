@@ -51,6 +51,18 @@ browser's). Until you do, RoomLog uses the server's, which on most servers and i
 | `TRUST_PROXY`        | `auto`         | Whose `X-Forwarded-For` to believe when working out a visitor's address (for rate limits). `auto`: only from the same machine or a private network, i.e. your own reverse proxy. `always` or `never` to override. |
 | `LOG_FORMAT`         | text           | `json` for one JSON object per line                           |
 | `RUST_LOG`           | `info`         | Log detail, e.g. `debug` or `roomlog=debug,info`              |
+| `WAHA_URL`           | *(off)*        | WhatsApp via a self-hosted WAHA sidecar, single church only: see [the WhatsApp setup notes](docs/whatsapp-waha.md) |
+
+### WhatsApp alerts (optional, unofficial)
+
+A single self-hosted church can also send WhatsApp alerts through a
+self-hosted WAHA sidecar on a spare church number: staff get a message
+when a public booking or loan arrives, and a regular group's contact can
+answer an equipment "manage with less" ask with YES or NO. It is off
+unless `WAHA_URL` is set, it never approves anything by itself, and the
+unofficial gateway carries a real risk that WhatsApp bans the number.
+Pairing, limits and recovery are in
+[the WhatsApp setup notes](docs/whatsapp-waha.md).
 
 ### Hosting many churches
 
