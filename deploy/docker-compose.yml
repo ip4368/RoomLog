@@ -6,6 +6,13 @@
 #
 # Point the domain's DNS at this machine first, and open ports 80 and 443.
 # ADMIN_PASSWORD is only used on the very first start; remove it from .env afterwards.
+#
+# Optional WhatsApp messages (unofficial: see whatsapp-helper/README.md). Add to .env:
+#   WHATSAPP_HELPER_URL=http://whatsapp:8090
+#   WHATSAPP_HELPER_TOKEN=<random, e.g. openssl rand -hex 24>
+#   WHATSAPP_WEBHOOK_SECRET=<another random value>
+# then run `docker compose --profile whatsapp up -d` and link the number under
+# Settings → WhatsApp.
 services:
   roomlog:
     build: ..
@@ -18,8 +25,24 @@ services:
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
       S3_ENDPOINT: ${S3_ENDPOINT:-}
+      WHATSAPP_HELPER_URL: ${WHATSAPP_HELPER_URL:-}
+      WHATSAPP_HELPER_TOKEN: ${WHATSAPP_HELPER_TOKEN:-}
+      WHATSAPP_WEBHOOK_SECRET: ${WHATSAPP_WEBHOOK_SECRET:-}
     volumes:
       - roomlog-data:/data
+
+  whatsapp:
+    build: ../whatsapp-helper
+    profiles: [whatsapp]
+    restart: unless-stopped
+    # Refuses to start without a token and secret (set them in .env, as above).
+    environment:
+      WA_TOKEN: ${WHATSAPP_HELPER_TOKEN:-}
+      WA_WEBHOOK_URL: http://roomlog:8080/api/whatsapp/events
+      WA_WEBHOOK_SECRET: ${WHATSAPP_WEBHOOK_SECRET:-}
+    volumes:
+      # The WhatsApp session: whoever has this file can send as the number.
+      - whatsapp-data:/data
 
   caddy:
     image: caddy:2
@@ -39,5 +62,6 @@ services:
 
 volumes:
   roomlog-data:
+  whatsapp-data:
   caddy-data:
   caddy-config:

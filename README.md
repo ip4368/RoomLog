@@ -231,6 +231,61 @@ see everything, and edit rooms, groups and church events):
 The name of whoever approves or declines a request is recorded on it. Locked out? Run
 `roomlog reset-password <username>` on the server (it reads the new password from stdin).
 
+### WhatsApp messages (optional, self-hosted only)
+
+RoomLog can tell staff about new requests on WhatsApp and let them **approve or decline with a
+poll**, keep organisers posted, and ask a regular group's contact to manage with less.
+
+> **This is an unofficial connection.** It links a WhatsApp number to RoomLog the way WhatsApp
+> Web does, through the small helper in `whatsapp-helper/` (it costs nothing; the official
+> WhatsApp Business Platform charges per message). It breaks WhatsApp's terms, and WhatsApp can
+> ban the number. Use a **dedicated number** (a cheap SIM), never the office's main one. Nothing
+> depends on it: everything can still be decided in RoomLog. It's only offered when RoomLog
+> hosts one church; `WHATSAPP_HELPER_URL` is ignored when hosting many.
+
+**Setting it up** with Docker: add three lines to `deploy/.env`, start the helper too, then link
+the number from the web page.
+
+```sh
+WHATSAPP_HELPER_URL=http://whatsapp:8090
+WHATSAPP_HELPER_TOKEN=...        # random, e.g. openssl rand -hex 24
+WHATSAPP_WEBHOOK_SECRET=...      # another random value, at least 16 characters
+```
+
+```sh
+docker compose --profile whatsapp up -d
+```
+
+Without Docker, run the helper next to RoomLog (see `whatsapp-helper/README.md`) with
+`WA_TOKEN` = `WHATSAPP_HELPER_TOKEN`, `WA_WEBHOOK_SECRET` = `WHATSAPP_WEBHOOK_SECRET` and
+`WA_WEBHOOK_URL=http://127.0.0.1:8080/api/whatsapp/events`.
+
+Then, as an admin, open **Settings → WhatsApp**: scan the code with the phone that has the
+dedicated number (WhatsApp → Settings → Linked devices → Link a device), tick **Send WhatsApp
+messages**, set the country code (so numbers like 07700 900123 work) and RoomLog's address
+(for links), and send yourself a test message.
+
+**Who gets what:**
+
+| When | Who | What |
+|------|-----|------|
+| A room booking request comes in | Staff with **Room bookings** who opted in | A summary and link, plus an Approve/Decline poll if no dates clash |
+| A loan request comes in | Staff with **AV & loans** who opted in | A summary and link, plus a poll if everything can be lent as asked |
+| A request is approved, declined or cancelled by staff | The organiser, if they ticked "send me updates" on the form | The decision, any message to them, and their status link |
+| The AV team clicks **Ask on WhatsApp** under *Who to ask* | The group's contact | The drafted message, then a Yes/No poll. "Yes" records the reductions, as **Agreed** does |
+
+Staff opt in under **Settings → Your account** (their number and "Message me"), or an admin
+does it under **Users**. A vote runs exactly the same checks as the buttons in RoomLog, and is
+recorded as e.g. "Olive Office (WhatsApp)". Each poll goes to one person in a private chat, so
+only they can answer it; if their account has since been disabled or lost the role, the vote is
+refused. Votes on something already decided change nothing (the voter is told who decided).
+Requests that need judgement (clashes, shortages) only get a link, never a poll.
+
+Messages wait in the database until the helper has sent them, so nothing is lost while it's
+down; they're retried for up to a day. **Settings → WhatsApp** shows whether the number is linked
+and connected, problems WhatsApp reported (unlinked, temporarily blocked), and recent messages
+with their answers.
+
 Put it behind HTTPS (e.g. Caddy, or a Cloudflare Tunnel) if it's reachable from the internet.
 Browsers only offer to install the PWA, and only enable the service worker, over
 HTTPS or on `localhost`.
@@ -325,7 +380,8 @@ which room to collect each item from. They never see group contact details.
   and *Copy message* / *Text* / email links with a drafted request.
   When they agree, click **Agreed** and the plan recalculates. The agreement is stored
   against that occurrence only, and is released automatically if the loan is
-  declined, cancelled or returned.
+  declined, cancelled or returned. With WhatsApp on, **Ask on WhatsApp** sends the message
+  and a Yes/No poll; their "Yes" is recorded the same way.
 * **Models to hand out**: the suggested models and rooms for each item. For "any of a kind"
   requests you can swap models, rooms and quantities; the server checks that every unit is
   owned by that room and matches something requested.
