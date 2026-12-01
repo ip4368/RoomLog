@@ -72,6 +72,10 @@ group, find the group's id with `curl -s localhost:8090/groups`, and use it as `
 All bodies are JSON. Errors come back as `{"error": "..."}`. Sends are spaced at least 2
 seconds apart (plus a little randomness), so a batch of messages takes a while.
 
+A `400` means the request itself is wrong (bad JSON, an invalid number, a number not on
+WhatsApp) and retrying won't help. `502` (WhatsApp didn't answer, or sending failed) and `503`
+(not linked or not connected yet) are worth retrying later; RoomLog does both of these.
+
 | Call | Body | Returns |
 |------|------|---------|
 | `GET /status` | | `linked`, `connected`, `logged_in`, `phone`; `qr` while waiting to be linked |
@@ -105,8 +109,12 @@ set; the trial run should show how often the number is missing in practice.
 
 ### Webhook signature
 
-Events are POSTed one at a time, in order, retrying for about 30 seconds if RoomLog is down
-(after that they're written to the log). Each call carries:
+Events are stored in the helper's database and POSTed one at a time, in order. If RoomLog is
+down, or answers with an error, the helper keeps trying the same event (waiting up to 5 minutes
+between tries) before moving on, so nothing is lost while RoomLog is restarted or updated, and
+undelivered events survive a helper restart. Only an event RoomLog rejects as malformed (400,
+413 or 422) is dropped, with a log line. An event can arrive more than once (if RoomLog handled it
+but its answer didn't get back), so handle repeats harmlessly. Each call carries:
 
 * `X-RoomLog-Timestamp`: Unix seconds
 * `X-RoomLog-Signature`: `sha256=` + hex HMAC-SHA256 of `<timestamp>.<body>` keyed with

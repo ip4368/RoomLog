@@ -30,7 +30,7 @@ import (
 )
 
 type config struct {
-	dbPath        string // SQLite file holding the WhatsApp session and our poll records
+	dbPath        string // SQLite file holding the WhatsApp session, our poll records and undelivered events
 	listen        string // address of the local HTTP API
 	token         string // bearer token RoomLog must send to the API
 	webhookURL    string // where events go; if empty they are printed instead
@@ -116,6 +116,9 @@ func run() error {
 	if err := initPolls(ctx, db); err != nil {
 		return fmt.Errorf("preparing database: %w", err)
 	}
+	if err := initEvents(ctx, db); err != nil {
+		return fmt.Errorf("preparing database: %w", err)
+	}
 	device, err := container.GetFirstDevice(ctx)
 	if err != nil {
 		return err
@@ -127,7 +130,7 @@ func run() error {
 		cfg:    cfg,
 		cli:    whatsmeow.NewClient(device, waLogger.Sub("Client")),
 		db:     db,
-		events: newForwarder(cfg),
+		events: newForwarder(cfg, db),
 		fatal:  make(chan error, 1),
 	}
 	h.cli.AddEventHandler(h.onEvent)
@@ -159,8 +162,7 @@ func run() error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
-	h.cli.Disconnect()
-	h.events.drain(shutdownCtx)
+	h.cli.Disconnect() // undelivered events stay in the database for next time
 	return result
 }
 

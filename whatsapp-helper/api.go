@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"rsc.io/qr"
@@ -129,10 +130,10 @@ func (h *helper) sendText(w http.ResponseWriter, r *http.Request) {
 	}
 	to, err := h.resolve(r.Context(), in.To)
 	if err != nil {
-		fail(w, http.StatusBadRequest, err.Error())
+		failResolve(w, err)
 		return
 	}
-	id, err := h.send(r.Context(), to, &waE2E.Message{Conversation: &text})
+	id, err := h.send(r.Context(), to, &waE2E.Message{Conversation: &text}, "")
 	if err != nil {
 		fail(w, http.StatusBadGateway, "sending failed: "+err.Error())
 		return
@@ -176,18 +177,21 @@ func (h *helper) sendPoll(w http.ResponseWriter, r *http.Request) {
 	}
 	to, err := h.resolve(r.Context(), in.To)
 	if err != nil {
-		fail(w, http.StatusBadRequest, err.Error())
+		failResolve(w, err)
+		return
+	}
+	// The poll is recorded under its message ID before it is sent, so a vote can always be
+	// matched up. Recording it afterwards could fail once the poll had already gone out,
+	// and RoomLog's retry would then send a second poll. If sending fails, the row stays
+	// behind unused: harmless, as no vote can arrive for a poll nobody received.
+	id := string(h.cli.GenerateMessageID())
+	if err := savePoll(r.Context(), h.db, id, to, strings.TrimSpace(in.Ref), question, options); err != nil {
+		fail(w, http.StatusInternalServerError, "can't record the poll, so nothing was sent: "+err.Error())
 		return
 	}
 	// One choice only: approvals are either/or.
-	id, err := h.send(r.Context(), to, h.cli.BuildPollCreation(question, options, 1))
-	if err != nil {
+	if _, err := h.send(r.Context(), to, h.cli.BuildPollCreation(question, options, 1), id); err != nil {
 		fail(w, http.StatusBadGateway, "sending failed: "+err.Error())
-		return
-	}
-	if err := savePoll(r.Context(), h.db, id, to, strings.TrimSpace(in.Ref), question, options); err != nil {
-		// The poll went out, but votes on it can't be matched up; say so rather than hide it.
-		fail(w, http.StatusInternalServerError, "poll sent as "+id+" but not recorded: "+err.Error())
 		return
 	}
 	reply(w, http.StatusOK, map[string]string{"id": id, "to": to.String()})
@@ -224,7 +228,8 @@ func (h *helper) logout(w http.ResponseWriter, r *http.Request) {
 	h.stop(errors.New("unlinked via /logout; restart to link again"))
 }
 
-func (h *helper) send(ctx context.Context, to types.JID, msg *waE2E.Message) (string, error) {
+// send sends one message, as message ID id if given (otherwise WhatsApp's client picks one).
+func (h *helper) send(ctx context.Context, to types.JID, msg *waE2E.Message, id string) (string, error) {
 	h.sendMu.Lock()
 	defer h.sendMu.Unlock()
 	wait := time.Until(h.lastSend.Add(minSendGap + time.Duration(rand.Int64N(int64(time.Second)))))
@@ -235,12 +240,29 @@ func (h *helper) send(ctx context.Context, to types.JID, msg *waE2E.Message) (st
 		case <-time.After(wait):
 		}
 	}
-	resp, err := h.cli.SendMessage(ctx, to, msg)
+	resp, err := h.cli.SendMessage(ctx, to, msg, whatsmeow.SendRequestExtra{ID: types.MessageID(id)})
 	h.lastSend = time.Now()
 	if err != nil {
 		return "", err
 	}
 	return resp.ID, nil
+}
+
+// lookupError means WhatsApp couldn't be asked about a number right now, as opposed to the
+// number being wrong or not on WhatsApp.
+type lookupError struct{ error }
+
+func (e lookupError) Unwrap() error { return e.error }
+
+// failResolve reports a resolve error: 400 (RoomLog gives up on the message) only when the
+// address itself is bad, 502 (RoomLog tries again later) when WhatsApp couldn't be asked.
+func failResolve(w http.ResponseWriter, err error) {
+	var le lookupError
+	if errors.As(err, &le) {
+		fail(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	fail(w, http.StatusBadRequest, err.Error())
 }
 
 // resolve turns "+44 7700 900123" (or a group JID from /groups) into a WhatsApp address,
@@ -260,7 +282,8 @@ func (h *helper) resolve(ctx context.Context, to string) (types.JID, error) {
 	}
 	res, err := h.cli.IsOnWhatsApp(ctx, []string{"+" + digits})
 	if err != nil {
-		return types.JID{}, fmt.Errorf("checking +%s: %w", digits, err)
+		// WhatsApp didn't answer: says nothing about the number, so worth trying again.
+		return types.JID{}, lookupError{fmt.Errorf("checking +%s: %w", digits, err)}
 	}
 	if len(res) == 0 || !res[0].IsIn {
 		return types.JID{}, fmt.Errorf("+%s is not on WhatsApp", digits)
@@ -274,7 +297,12 @@ func (h *helper) resolve(ctx context.Context, to string) (types.JID, error) {
 func normalizePhone(s string) (string, error) {
 	var b strings.Builder
 	plus := false
-	for i, r := range s {
+	// "+44 (0)7700 900123": the (0) is only dialled from inside the country.
+	written := strings.TrimSpace(s)
+	if strings.HasPrefix(written, "+") || strings.HasPrefix(written, "00") {
+		written = strings.Replace(written, "(0)", "", 1)
+	}
+	for i, r := range written {
 		switch {
 		case r >= '0' && r <= '9':
 			b.WriteRune(r)

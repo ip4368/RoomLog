@@ -185,20 +185,37 @@ func (e event) with(more event) event {
 	return out
 }
 
-// forwarder delivers events one at a time, in order (a changed vote must not overtake the
-// first one), retrying for a while if RoomLog is down.
+// forwarder delivers events to RoomLog one at a time, in order (a changed vote must not
+// overtake the first one). Events are kept in the database until RoomLog has them, so
+// votes survive RoomLog being down, being updated, or the helper restarting.
 type forwarder struct {
 	cfg    config
-	queue  chan []byte
+	db     *sql.DB
+	wake   chan struct{}
 	client *http.Client
+	// firstDelay is the first wait after a failed delivery; it doubles up to maxRetryDelay.
+	firstDelay time.Duration
 }
 
-func newForwarder(cfg config) *forwarder {
+// maxRetryDelay caps the wait between attempts while RoomLog is unreachable.
+const maxRetryDelay = 5 * time.Minute
+
+func initEvents(ctx context.Context, db *sql.DB) error {
+	_, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS roomlog_events (
+		id         INTEGER PRIMARY KEY AUTOINCREMENT,
+		body       TEXT NOT NULL,
+		created_at TEXT NOT NULL
+	)`)
+	return err
+}
+
+func newForwarder(cfg config, db *sql.DB) *forwarder {
 	// RoomLog runs next to the helper: never send its events through an HTTP
 	// proxy from the environment (Docker often sets one), which couldn't reach it.
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
-	return &forwarder{cfg: cfg, queue: make(chan []byte, 1000), client: &http.Client{Timeout: 10 * time.Second, Transport: transport}}
+	return &forwarder{cfg: cfg, db: db, wake: make(chan struct{}, 1), firstDelay: time.Second,
+		client: &http.Client{Timeout: 10 * time.Second, Transport: transport}}
 }
 
 func (f *forwarder) send(e event) {
@@ -212,54 +229,79 @@ func (f *forwarder) send(e event) {
 		fmt.Printf("EVENT %s\n", body) // no RoomLog to tell: show it (handy while testing)
 		return
 	}
+	if _, err := f.db.Exec(`INSERT INTO roomlog_events(body, created_at) VALUES (?, ?)`,
+		string(body), time.Now().UTC().Format(time.RFC3339)); err != nil {
+		log.Printf("can't store event, dropping it (%v): %s", err, body)
+		return
+	}
 	select {
-	case f.queue <- body:
-	default:
-		log.Printf("event queue full, dropping: %s", body)
+	case f.wake <- struct{}{}:
+	default: // already woken
 	}
 }
 
 func (f *forwarder) run(ctx context.Context) {
+	if f.cfg.webhookURL == "" {
+		return
+	}
 	for {
+		f.deliverAll(ctx) // also picks up whatever was left from before a restart
 		select {
 		case <-ctx.Done():
 			return
-		case body := <-f.queue:
-			f.deliver(ctx, body)
+		case <-f.wake:
+		case <-time.After(time.Minute): // in case a wake-up was missed
 		}
 	}
 }
 
-// drain makes a last attempt at whatever is still queued when shutting down.
-func (f *forwarder) drain(ctx context.Context) {
-	for {
-		select {
-		case body := <-f.queue:
-			if err := f.post(ctx, body); err != nil {
-				log.Printf("undelivered at shutdown: %s", body)
+// deliverAll sends stored events oldest first until none are left. If RoomLog can't take
+// one, it waits and tries the same event again (never skipping ahead), backing off up to
+// maxRetryDelay. Only an event RoomLog says is malformed is dropped.
+func (f *forwarder) deliverAll(ctx context.Context) {
+	delay := f.firstDelay
+	for ctx.Err() == nil {
+		var id int64
+		var body string
+		err := f.db.QueryRowContext(ctx, `SELECT id, body FROM roomlog_events ORDER BY id LIMIT 1`).Scan(&id, &body)
+		if errors.Is(err, sql.ErrNoRows) {
+			return
+		}
+		if err != nil {
+			log.Printf("reading stored events: %v; retrying in %s", err, delay)
+		} else if err = f.post(ctx, []byte(body)); err == nil || permanent(err) {
+			if err != nil {
+				log.Printf("RoomLog refused an event for good, dropping it (%v): %s", err, body)
 			}
-		default:
-			return
+			if _, err := f.db.ExecContext(ctx, `DELETE FROM roomlog_events WHERE id = ?`, id); err != nil {
+				log.Printf("forgetting a delivered event: %v", err)
+				sleep(ctx, delay)
+			}
+			delay = f.firstDelay
+			continue
+		} else {
+			log.Printf("delivering event failed (%v); retrying in %s", err, delay)
 		}
+		sleep(ctx, delay)
+		delay = min(delay*2, maxRetryDelay)
 	}
 }
 
-func (f *forwarder) deliver(ctx context.Context, body []byte) {
-	delay := time.Second
-	for attempt := 1; ; attempt++ {
-		err := f.post(ctx, body)
-		if err == nil {
-			return
-		}
-		if attempt == 6 || ctx.Err() != nil {
-			// Logged in full so nothing is silently lost; RoomLog can be told by hand.
-			log.Printf("giving up delivering event after %d tries (%v): %s", attempt, err, body)
-			return
-		}
-		log.Printf("delivering event failed (%v); retrying in %s", err, delay)
-		sleep(ctx, delay)
-		delay *= 2
-	}
+// statusError is RoomLog answering with something other than success.
+type statusError struct {
+	code   int
+	status string
+}
+
+func (e statusError) Error() string { return "RoomLog answered " + e.status }
+
+// permanent reports whether retrying can't help: RoomLog found the event malformed.
+// Everything else (RoomLog down, a 5xx, a wrong secret or WhatsApp switched off in
+// RoomLog, both fixable by an admin) is retried, so no vote is lost meanwhile.
+func permanent(err error) bool {
+	var se statusError
+	return errors.As(err, &se) && (se.code == http.StatusBadRequest || se.code == http.StatusRequestEntityTooLarge ||
+		se.code == http.StatusUnprocessableEntity)
 }
 
 // post signs the call so RoomLog can check it came from us and isn't a replay:
@@ -282,7 +324,7 @@ func (f *forwarder) post(ctx context.Context, body []byte) error {
 	}
 	resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		return fmt.Errorf("RoomLog answered %s", resp.Status)
+		return statusError{resp.StatusCode, resp.Status}
 	}
 	return nil
 }
