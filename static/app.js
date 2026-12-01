@@ -1175,11 +1175,29 @@ function renderEvaluation(ev, refs, ctx = {}) {
             toast('Recorded');
             ctx.reload && ctx.reload();
           }));
+          const waAsks = (ctx.whatsapp_asks || []).filter((w) => w.event_id === a.event_id
+            && String(w.occurrence_start).slice(0, 16) === String(a.start).slice(0, 16)
+            && (w.kind_id ?? null) === (a.kind_id ?? null) && (w.type_id ?? null) === (a.type_id ?? null));
+          const waLast = waAsks[waAsks.length - 1];
+          const waBadge = waLast ? h('span', { class: 'badge' }, `WhatsApp: ${waLast.status}`) : null;
+          let waBtn = null;
+          if (ctx.loan && ctx.whatsapp_enabled && hasRole('av') && g && g.contact_phone && (!waLast || waLast.status !== 'pending')) {
+            waBtn = h('button', { class: 'small' }, 'WhatsApp ask');
+            waBtn.addEventListener('click', busy(waBtn, async () => {
+              await POST('/api/whatsapp/asks', {
+                loan_id: ctx.loan.id, group_id: a.group_id, event_id: a.event_id,
+                occurrence_start: a.start, kind_id: a.kind_id ?? null, type_id: a.type_id ?? null,
+                normally: a.normally, reduce_to: a.reduce_to,
+              });
+              toast('WhatsApp ask queued');
+              ctx.reload && ctx.reload();
+            }));
+          }
           return h('div', { class: 'ask row' },
             h('div', {},
               h('div', {}, h('strong', {}, refs.events[a.event_id] || 'Event'), ` · ${roomName(refs, a.room_id)} · ${fmtDT(a.start)}–${fmtTime(a.end)}`),
               h('div', {}, `${wantName(refs, a)}: `, h('span', { class: 'strike' }, a.normally), ` → ${a.reduce_to}`)),
-            h('span', { class: 'spacer' }), btn);
+            h('span', { class: 'spacer' }), waBadge, waBtn, btn);
         })));
     }
   }
@@ -1314,7 +1332,7 @@ async function pageLoan(id) {
   const d = await GET(`/api/loans/${id}`);
   const { loan, refs } = d;
   const reload = () => pageLoan(id);
-  const ctx = { loan, reload };
+  const ctx = { loan, reload, whatsapp_enabled: !!d.whatsapp_enabled, whatsapp_asks: d.whatsapp_asks || [] };
 
   const message = h('textarea', { placeholder: 'Shown to the organiser on their status page' });
   message.value = loan.message_to_organiser;
@@ -1917,6 +1935,7 @@ async function pageEvents() {
 async function pageSettings() {
   const s = await GET('/api/settings');
   const isAdmin = hasRole('admin');
+  const wa = isAdmin ? await GET('/api/whatsapp/status').catch(() => null) : null;
   const name = h('input', { value: s.church_name, disabled: !isAdmin });
   const buffer = h('input', { type: 'number', min: 0, max: 336, value: s.buffer_hours, disabled: !isAdmin });
   const browserZone = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
@@ -1941,6 +1960,22 @@ async function pageSettings() {
   }));
 
   const links = [['Book a room', '/book'], ['Room availability', '/rooms'], ['Borrow equipment', '/request']];
+  const waFlush = wa && wa.enabled ? h('button', { class: 'small' }, 'Send queued messages now') : null;
+  if (waFlush) waFlush.addEventListener('click', busy(waFlush, async () => {
+    const r = await POST('/api/whatsapp/flush');
+    toast(`WhatsApp: ${r.sent} sent, ${r.failed} failed`);
+    route();
+  }));
+  const waCard = isAdmin ? h('div', { class: 'card' }, h('h2', {}, 'WhatsApp (WAHA)'),
+    !wa || !wa.enabled
+      ? h('p', { class: 'muted' }, 'Not configured. Set WAHA_URL on the server (single-church installs only); see the WhatsApp setup notes.')
+      : [
+        h('p', {}, wa.reachable
+          ? `Session “${wa.session_name}”: ${wa.session && wa.session.status ? wa.session.status : 'reachable'}`
+          : `WAHA is not reachable: ${wa.error || 'unknown error'}`),
+        h('p', { class: 'muted small' }, `${wa.outbox_pending} queued, ${wa.outbox_failed} failed. Staff get alerts on the phone saved on their account; group contacts answer equipment asks with YES or NO.`),
+        waFlush,
+      ]) : null;
   const dataCard = isAdmin ? h('div', { class: 'card' }, h('h2', {}, 'Your data'),
     h('p', {}, "Download everything (rooms, equipment, bookings, loans and staff accounts) as one RoomLog database file. Keep it as a backup, or run it with your own copy of RoomLog."),
     h('a', { class: 'btn', href: '/api/export', download: '' }, 'Download a copy')) : null;
@@ -1948,6 +1983,7 @@ async function pageSettings() {
     h('h1', {}, 'Settings'),
     accountCard(),
     form,
+    waCard,
     dataCard,
     h('div', { class: 'card' }, h('h2', {}, 'Links for organisers'),
       links.map(([label, path]) => {
@@ -1985,6 +2021,7 @@ async function pageUsers() {
     const username = h('input', { value: u.username, autocapitalize: 'none', spellcheck: 'false' });
     const display = h('input', { value: u.display_name });
     const email = h('input', { type: 'email', value: u.email });
+    const phone = h('input', { type: 'tel', value: u.phone || '', placeholder: '+447700900123' });
     const password = h('input', { type: 'password', autocomplete: 'new-password' });
     const active = h('input', { type: 'checkbox', checked: u.active });
     const roleBoxes = Object.keys(ROLE_LABELS).map((r) => [r, h('input', { type: 'checkbox', checked: u.roles.includes(r) })]);
@@ -1995,6 +2032,7 @@ async function pageUsers() {
         field('Name', display, { required: true }),
         field('Username', username, { required: true, hint: 'Used to log in' }),
         field('Email', email),
+        field('WhatsApp phone', phone, { hint: 'International format for new-request alerts; blank means no alerts' }),
         field(isNew ? 'Password' : 'New password', password, { required: isNew, hint: isNew ? 'At least 8 characters. They can change it under Settings.' : 'Leave blank to keep their current password' })),
       h('div', { class: 'field' }, h('label', {}, 'Roles'),
         roleBoxes.map(([r, box]) => h('label', { class: 'check' }, box, ROLE_LABELS[r],
@@ -2015,7 +2053,7 @@ async function pageUsers() {
         }) }, 'Delete')));
     form.addEventListener('submit', busy(save, async () => {
       const body = {
-        username: username.value, display_name: display.value, email: email.value, password: password.value,
+        username: username.value, display_name: display.value, email: email.value, phone: phone.value, password: password.value,
         active: active.checked, roles: roleBoxes.filter(([, b]) => b.checked).map(([r]) => r),
       };
       if (isNew) await POST('/api/users', body); else await PUT(`/api/users/${u.id}`, body);
@@ -2028,7 +2066,7 @@ async function pageUsers() {
   };
   render(
     h('div', { class: 'row' }, h('h1', {}, 'Staff accounts'), h('span', { class: 'spacer' }),
-      h('button', { class: 'primary', onclick: () => openEditor({ username: '', display_name: '', email: '', roles: [], active: true }) }, '+ Add user')),
+      h('button', { class: 'primary', onclick: () => openEditor({ username: '', display_name: '', email: '', phone: '', roles: [], active: true }) }, '+ Add user')),
     h('p', { class: 'muted' }, 'Each staff member logs in with their own account. Their name is recorded on the requests they approve or decline.'),
     editor,
     h('div', { class: 'card table-wrap' }, h('table', {},
