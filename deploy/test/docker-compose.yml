@@ -1,0 +1,44 @@
+# A local test stack: RoomLog and the WhatsApp helper, plain HTTP, reachable
+# only from this machine. Separate data from the real deployment in deploy/.
+#
+#   cd deploy/test
+#   docker compose up -d --build        # start (or rebuild after code changes)
+#   docker compose logs -f              # watch
+#   docker compose down                 # stop (data is kept)
+#   docker compose down -v              # stop and wipe the test data
+#
+# Settings come from .env next to this file (ADMIN_PASSWORD, WHATSAPP_*).
+name: roomlog-test
+
+services:
+  roomlog:
+    build: ../..
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${PORT:-8380}:8080"
+    environment:
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      RUST_LOG: ${RUST_LOG:-info}
+      WHATSAPP_HELPER_URL: http://whatsapp:8090
+      WHATSAPP_HELPER_TOKEN: ${WHATSAPP_HELPER_TOKEN:-}
+      WHATSAPP_WEBHOOK_SECRET: ${WHATSAPP_WEBHOOK_SECRET:-}
+    volumes:
+      - roomlog-test-data:/data
+
+  whatsapp:
+    build: ../../whatsapp-helper
+    restart: unless-stopped
+    # The helper's API, for poking at it with curl (needs the token).
+    ports:
+      - "127.0.0.1:${HELPER_PORT:-8391}:8090"
+    environment:
+      WA_TOKEN: ${WHATSAPP_HELPER_TOKEN:-}
+      WA_WEBHOOK_URL: http://roomlog:8080/api/whatsapp/events
+      WA_WEBHOOK_SECRET: ${WHATSAPP_WEBHOOK_SECRET:-}
+      WA_LOG_LEVEL: ${WA_LOG_LEVEL:-WARN}
+    volumes:
+      - whatsapp-test-data:/data
+
+volumes:
+  roomlog-test-data:
+  whatsapp-test-data:
