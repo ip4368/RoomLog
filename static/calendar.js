@@ -137,19 +137,39 @@ window.addEventListener('resize', () => {
   }, 200);
 });
 
-/** Height left in the window below `el` (as if the page were scrolled to the top). */
-const calRoomBelow = (el) => window.innerHeight - (el.getBoundingClientRect().top + window.scrollY) - 14;
+/**
+ * Height `el` can have without the page scrolling (as if scrolled to the top):
+ * the window below its top, less what comes after it (padding, borders).
+ */
+function calRoomBelow(el) {
+  const r = el.getBoundingClientRect();
+  const main = document.querySelector('main');
+  const after = main ? Math.max(0, main.getBoundingClientRect().bottom - r.bottom) : 14;
+  return Math.floor(window.innerHeight - (r.top + window.scrollY) - after) - 1;
+}
 
 /**
  * Sizes the shown view to the window once it's on screen: the hours of a time
  * grid stretch to fill the height, and week and month grids fill it too.
+ * Sizing can move things above (a scrollbar appearing narrows the page and the
+ * toolbar can wrap), so it measures again until the view stays put.
  */
 function calFit() {
+  const view = document.querySelector('.cal-page .tg, .cal-page .cal-week, .cal-page .cal-month');
+  for (let tries = 0; view && tries < 3; tries++) {
+    const top = view.getBoundingClientRect().top;
+    calFitOnce();
+    if (Math.abs(view.getBoundingClientRect().top - top) < 1) break;
+  }
+}
+
+function calFitOnce() {
   const grid = document.querySelector('.cal-page .tg');
   if (grid) {
-    const head = grid.querySelector('.tg-head');
-    const room = calRoomBelow(grid) - (head ? head.offsetHeight : 0);
-    const hour = Math.max(CAL_PX, Math.min(96, Math.floor(room / +grid.dataset.hours)));
+    const wrap = grid.parentElement;
+    // Everything but the hours: the column headings, and the frame's borders and any scrollbar.
+    const fixed = grid.offsetHeight - grid.querySelector('.tg-gutter').offsetHeight + wrap.offsetHeight - wrap.clientHeight;
+    const hour = Math.max(CAL_PX, Math.min(96, Math.floor((calRoomBelow(wrap) - fixed) / +grid.dataset.hours)));
     grid.style.setProperty('--hour', `${hour}px`);
   }
   // A table's height works as a minimum (min-height doesn't apply to tables).
@@ -547,7 +567,7 @@ function calTimeGrid(ctx, columns) {
       c.sub ? h('div', { class: 'muted small' }, c.sub) : null));
   }
   grid.append(h('div', { class: 'tg-gutter', style: `height:${at(h1 - h0)}` },
-    [...Array(h1 - h0)].map((_, i) => (i ? h('span', { style: `top:${at(i)}` }, `${pad(h0 + i)}:00`) : null))));
+    [...Array(h1 - h0)].map((_, i) => h('span', { class: i ? '' : 'first', style: `top:${at(i)}` }, `${pad(h0 + i)}:00`))));
   for (const c of columns) {
     const col = h('div', { class: 'tg-col' + (c.day + CAL_DAY <= nvMidnight(now) ? ' past' : ''), style: `height:${at(h1 - h0)}` });
     for (const p of c.pieces) {
@@ -556,7 +576,8 @@ function calTimeGrid(ctx, columns) {
       const it = p.it;
       const start = p.before ? `${nvFmt(it.s, { weekday: 'short' })} ${nvTime(it.s)}` : nvTime(it.s);
       const end = p.after ? `${nvFmt(it.e, { weekday: 'short' })} ${nvTime(it.e)}` : (p.e - c.day === CAL_DAY ? '24:00' : nvTime(it.e));
-      const sub = ctx.staff ? calSub(it) : '';
+      // A group often has the event's name; don't say it twice.
+      const sub = ctx.staff && calSub(it) !== it.title ? calSub(it) : '';
       const el = h('button', {
         type: 'button', 'data-cal-item': true,
         class: `cal-item ${calItemClass(it)}${tall < 34 ? ' short' : ''}`,
@@ -780,7 +801,7 @@ function calAgendaView(ctx) {
         return calChip(ctx, p, 'ag-row', [
           h('span', { class: 'ag-time' }, p.before ? '…' : nvTime(p.s), '–', p.after ? '…' : (p.e - d === CAL_DAY ? '24:00' : nvTime(p.e))),
           h('span', { class: 'ag-main' }, h('strong', {}, it.clash ? '⚠ ' : '', it.title),
-            ctx.staff && calSub(it) ? h('span', { class: 'muted small' }, ` · ${calSub(it)}`) : null),
+            ctx.staff && calSub(it) && calSub(it) !== it.title ? h('span', { class: 'muted small' }, ` · ${calSub(it)}`) : null),
           h('span', { class: 'ag-room muted' }, calDot(room), room ? room.name : ''),
         ]);
       }),

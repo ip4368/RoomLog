@@ -230,6 +230,8 @@ button.linkish:hover, button.linkish:focus-visible { color: var(--accent); text-
 .tg-head.room-head { box-shadow: inset 0 4px 0 var(--rc); background: color-mix(in srgb, var(--rc) 8%, var(--card)); }
 .tg-gutter { position: sticky; left: 0; z-index: 2; background: var(--card); }
 .tg-gutter span { position: absolute; right: 0.4rem; transform: translateY(-50%); font-size: 0.72rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+/* The first hour's label sits just inside the top edge rather than half outside it. */
+.tg-gutter span.first { transform: translateY(1px); }
 .tg-col {
   position: relative; border-left: 1px solid var(--border); touch-action: pan-x pan-y;
   background-image: linear-gradient(to bottom, var(--border) 1px, transparent 1px),
