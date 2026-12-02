@@ -36,9 +36,6 @@ impl Actor {
     pub fn organiser(client: &str) -> Self {
         Actor { user_id: None, name: "organiser (status link)".into(), client: coarse(client) }
     }
-    pub fn anonymous(name: &str, client: &str) -> Self {
-        Actor { user_id: None, name: name.into(), client: coarse(client) }
-    }
     /// Someone with access to the server, using the `roomlog` command.
     pub fn operator() -> Self {
         Actor { user_id: None, name: "operator (command line)".into(), client: String::new() }

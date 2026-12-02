@@ -248,6 +248,45 @@ impl Node {
     }
 
     /// Deletes files of churches (or epochs) this node no longer serves.
+    /// Daily clean-up of the churches this node serves (docs/gdpr-plan.md, B1),
+    /// and pre-upgrade copies older than 30 days. Only while it holds a lease:
+    /// otherwise its churches may already be elsewhere.
+    pub fn sweep(&self) {
+        crate::maintenance::prune_files(&self.cfg.data_dir.join("backups"), "", usize::MAX, crate::maintenance::FILE_DAYS);
+        if !self.lease_valid() || !crate::maintenance::first_today("node") {
+            return;
+        }
+        let mine: Vec<(i64, u64)> = {
+            let view = self.view.read().unwrap_or_else(|e| e.into_inner());
+            view.by_id
+                .values()
+                .filter(|c| c.status == "active" && !c.moving && c.node.as_deref() == Some(self.cfg.id.as_str()))
+                .map(|c| (c.id, c.epoch))
+                .collect()
+        };
+        for (id, epoch) in mine {
+            if !self.lease_valid() {
+                return;
+            }
+            match self.cache.get((id, epoch), &id.to_string(), || self.open_file(id, epoch)) {
+                Ok(db) => {
+                    if let Err(e) = crate::maintenance::if_due(db.key_str(), &mut db.conn()) {
+                        tracing::error!(church = id, "daily clean-up failed: {e}");
+                    }
+                }
+                Err(e) => tracing::error!(church = id, "can't open church database for its clean-up: {e}"),
+            }
+        }
+    }
+
+    /// The church's admin closes it (docs/gdpr-plan.md, B7). Returns when it
+    /// will be deleted.
+    pub fn close(&self, id: i64) -> Result<String, String> {
+        let ms = self.client.close(id)?;
+        let at = chrono::DateTime::from_timestamp_millis(ms).map(|t| t.naive_utc()).unwrap_or_default();
+        Ok(db::fmt_dt(at))
+    }
+
     fn tidy(&self) {
         if !self.view.read().unwrap_or_else(|e| e.into_inner()).loaded {
             return;

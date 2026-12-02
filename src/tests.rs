@@ -1687,6 +1687,150 @@ async fn admins_can_be_required_to_use_two_factor() {
 }
 
 #[test]
+fn the_daily_clean_up_removes_details_after_the_retention_period() {
+    let mut conn = db::open(":memory:").unwrap();
+    let ago = |months: i64| {
+        let t = api::now(&conn) - Duration::days(months * 31);
+        (db::fmt_dt(t), t.date().format("%Y-%m-%d").to_string())
+    };
+    let (old, old_day) = ago(13);
+    let (recent, recent_day) = ago(11);
+    let (ancient, _) = ago(30);
+    let booking = |id: i64, status: &str, start: &str, decided: &str, hold: &str| {
+        format!(
+            "INSERT INTO bookings(id, token, status, room_id, title, organiser_name, email, start_date, start_time,
+                                  duration_minutes, recurrence, decided_at, created_at, updated_at, hold_reason)
+             VALUES ({id}, 't{id}', '{status}', 1, 'Event {id}', 'Person {id}', 'p{id}@example.org', '{start}', '10:00', 60,
+                     'none', '{decided}', '{decided}', '{decided}', '{hold}');"
+        )
+    };
+    let loan = |id: i64, status: &str, ret: &str, updated: &str| {
+        format!(
+            "INSERT INTO loans(id, token, status, organiser_name, email, event_name, pickup_at, return_at, created_at, updated_at)
+             VALUES ({id}, 'l{id}', '{status}', 'Borrower {id}', 'b{id}@example.org', 'Camp {id}', '{ret}', '{ret}', '{updated}', '{updated}');"
+        )
+    };
+    conn.execute_batch(&[
+        "INSERT INTO rooms(id, name) VALUES (1, 'Hall');".to_string(),
+        booking(1, "declined", &recent_day, &old, ""),   // declined 13 months ago: goes
+        booking(2, "declined", &recent_day, &recent, ""), // declined 11 months ago: stays
+        booking(3, "approved", &old_day, &old, ""),      // happened 13 months ago: goes
+        booking(4, "approved", &old_day, &old, "Insurance claim"), // held: stays
+        booking(5, "pending", &old_day, &old, ""),       // never decided, date long past: goes
+        loan(1, "returned", &old, &old),
+        loan(2, "collected", &ancient, &ancient),        // equipment still out: stays
+        loan(3, "returned", &recent, &recent),
+        format!("INSERT INTO events(id, title, room_id, start_date, start_time, duration_minutes, recurrence)
+                 VALUES (9, 'Event 3', 1, '{old_day}', '10:00', 60, 'none'); UPDATE bookings SET event_id = 9 WHERE id = 3;"),
+        "INSERT INTO users(id, username, display_name, password_hash, roles, created_at) VALUES (1, 'a', 'A', 'x', 'admin', '2020-01-01T00:00:00');".into(),
+        "INSERT INTO sessions(token, user_id, expires_at) VALUES ('expired', 1, '2001-01-01T00:00:00'), ('live', 1, '2999-01-01T00:00:00');".into(),
+        format!("INSERT INTO audit_log(at, action) VALUES ('{ancient}', 'old'), ('{recent}', 'recent');"),
+    ].concat())
+    .unwrap();
+
+    let s = crate::maintenance::run(&mut conn).unwrap();
+    assert_eq!((s.bookings, s.loans, s.sessions), (3, 1, 1), "{s:?}");
+    let names = |table: &str| -> Vec<String> {
+        let mut stmt = conn.prepare(&format!("SELECT organiser_name FROM {table} ORDER BY id")).unwrap();
+        stmt.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    assert_eq!(names("bookings"), ["Removed", "Person 2", "Removed", "Person 4", "Removed"]);
+    assert_eq!(names("loans"), ["Removed", "Borrower 2", "Borrower 3"]);
+    let one = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
+    assert_eq!(one("SELECT title FROM events WHERE id = 9"), "Booking #3", "the room record stays, without the name");
+    assert_eq!(one("SELECT group_concat(action) FROM audit_log WHERE action <> 'retention clean-up'"), "recent");
+    assert!(one("SELECT detail FROM audit_log WHERE action = 'retention clean-up'").contains("3 room bookings and 1 loans"));
+    // Nothing more to do: nothing is written.
+    let changes_before = conn.total_changes();
+    assert_eq!(crate::maintenance::run(&mut conn).unwrap(), crate::maintenance::Summary::default());
+    assert_eq!(conn.total_changes(), changes_before);
+
+    // A shorter setting removes more.
+    db::set_setting(&conn, "retention_months", "6").unwrap();
+    assert_eq!(crate::maintenance::run(&mut conn).unwrap().bookings, 1);
+}
+
+#[tokio::test]
+async fn admins_answer_data_requests_for_people_without_a_link() {
+    let mut admin = Client::new();
+    admin.login_admin().await;
+    let hall = admin.ok("POST", "/api/rooms", Some(json!({"name": "Hall"}))).await["id"].as_i64().unwrap();
+    let mic = admin.ok("POST", "/api/equipment", Some(json!({"name": "SM58"}))).await["id"].as_i64().unwrap();
+    admin.ok("PUT", "/api/stock", Some(json!({"room_id": hall, "type_id": mic, "quantity": 4}))).await;
+    let mut public = admin.same_system();
+    let day = next_sunday() + Duration::days(2);
+    public
+        .ok("POST", "/api/public/bookings", Some(json!({"room_id": hall, "title": "Choir", "organiser_name": "Sam Jones",
+            "email": "sam@example.org", "phone": "07700 900123", "start_at": at(day, "10:00"), "end_at": at(day, "11:00")})))
+        .await;
+    public
+        .ok("POST", "/api/public/requests", Some(json!({"organiser_name": "Sam Jones", "phone": "+44 7700 900123", "event_name": "Camp",
+            "pickup_at": at(day + Duration::days(1), "10:00"), "return_at": at(day + Duration::days(2), "10:00"),
+            "items": [{"type_id": mic, "quantity": 1}]})))
+        .await;
+    admin.ok("POST", "/api/groups", Some(json!({"name": "Youth", "contact_name": "Sam Jones", "contact_email": "SAM@example.org"}))).await;
+    admin.ok("PATCH", "/api/bookings/1", Some(json!({"admin_notes": "Sam asked for the piano"}))).await;
+
+    // Found by email (any case), and by phone written another way.
+    let found = admin.ok("GET", "/api/data-requests?q=sam@example.org", None).await;
+    let kinds: Vec<&str> = found.as_array().unwrap().iter().map(|f| f["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["booking", "group"]);
+    let found = admin.ok("GET", "/api/data-requests?q=07700%20900%20123", None).await;
+    let kinds: Vec<&str> = found.as_array().unwrap().iter().map(|f| f["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["booking", "loan"]);
+    assert_eq!(admin.call("GET", "/api/data-requests?q=sa", None).await.0, StatusCode::BAD_REQUEST);
+
+    // A copy of everything, staff notes included (the church checks it before sending).
+    let (st, _, file) = admin.call_with("POST", "/api/data-requests/export", Some(json!({"q": "Sam Jones"})), &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    let text = file.to_string();
+    assert!(text.contains("Sam asked for the piano") && text.contains("sam@example.org") && text.contains("Camp"), "{text}");
+    assert_eq!(file["records"].as_array().unwrap().len(), 3);
+
+    // Hold one past the retention period; pause another; then erase.
+    admin.ok("POST", "/api/data-requests/hold", Some(json!({"q": "Sam Jones", "items": ["booking:1"], "reason": "Complaint"}))).await;
+    admin.ok("POST", "/api/data-requests/pause", Some(json!({"q": "Sam Jones", "items": ["loan:1"], "paused": true}))).await;
+    let found = admin.ok("GET", "/api/data-requests?q=Sam%20Jones", None).await;
+    assert_eq!(found[0]["held"], "Complaint");
+    assert_eq!(found[1]["paused"], true);
+    let r = admin.ok("POST", "/api/data-requests/erase", Some(json!({"q": "Sam Jones"}))).await;
+    assert_eq!(r["erased"], 3);
+    assert_eq!(admin.ok("GET", "/api/data-requests?q=Sam%20Jones", None).await, json!([]));
+    assert_eq!(admin.ok("GET", "/api/groups", None).await[0]["contact_name"], "");
+    assert_eq!(admin.ok("GET", "/api/bookings/1", None).await["booking"]["organiser_name"], "Removed");
+    let log = admin.ok("GET", "/api/audit", None).await.to_string();
+    assert!(log.contains("data request: erased") && !log.contains("Sam"), "the log says what, not who: {log}");
+
+    // Admins only, and never the last admin's account.
+    admin.ok("POST", "/api/users", Some(json!({"username": "av", "display_name": "AV", "roles": ["av"], "password": "password1"}))).await;
+    let mut av = admin.same_system();
+    av.login("av", "password1").await;
+    assert_eq!(av.call("GET", "/api/data-requests?q=Admin", None).await.0, StatusCode::FORBIDDEN);
+    let (st, _) = admin.call("POST", "/api/data-requests/erase", Some(json!({"q": "Admin"}))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "includes their own account");
+}
+
+#[tokio::test]
+async fn hosted_churches_can_close_themselves() {
+    let (app, store, dir) = multi_server("close");
+    let mut grace = client_at(&app, "grace.roomlog.test");
+    grace.login("admin", "correct horse").await;
+    let (st, _) = grace.call("POST", "/api/church/close", Some(json!({"password": "correct horse", "name": "Wrong"}))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let r = grace.ok("POST", "/api/church/close", Some(json!({"password": "correct horse", "name": "grace church"}))).await;
+    assert!(r["delete_after"].as_str().is_some());
+    // Closed at once: nobody can use it.
+    assert_eq!(grace.call("GET", "/api/public/info", None).await.0, StatusCode::FORBIDDEN);
+    let m = store.multi().unwrap();
+    let id = m.find("grace").unwrap().unwrap().id;
+    assert!(m.closing(id).unwrap().is_some());
+    // Resuming (the operator) keeps it.
+    m.set_status("grace", "active").unwrap();
+    assert!(m.closing(id).unwrap().is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn restoring_an_older_copy_doesnt_bring_erased_data_back() {
     let dir = std::env::temp_dir().join(format!("roomlog-journal-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

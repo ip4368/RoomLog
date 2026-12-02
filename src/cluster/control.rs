@@ -57,7 +57,17 @@ CREATE TABLE IF NOT EXISTS churches (
     version    INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS churches_by_version ON churches(version);
+-- When churches go for good (docs/gdpr-plan.md, B6, B7), in unix ms: a closing
+-- church is deleted after `delete_after` (unless resumed); a deleted church's
+-- copies in the replica storage are removed after `purge_after`.
+CREATE TABLE IF NOT EXISTS lifecycle (
+    church_id    INTEGER PRIMARY KEY,
+    delete_after INTEGER,
+    purge_after  INTEGER
+);
 ";
+
+const GRACE_MS: i64 = crate::tenancy::GRACE_DAYS * 86_400_000;
 
 /// A church as nodes and routers see it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -291,11 +301,58 @@ impl Control {
     }
 
     pub fn set_suspended(&self, id: i64, suspended: bool) -> Result<ChurchEntry> {
-        self.update(
+        let c = self.update(
             id,
             "UPDATE churches SET suspended = ?3, version = ?1 WHERE id = ?2 AND status = 'active'",
             &[&suspended],
-        )
+        )?;
+        if !suspended {
+            // Resuming a closing church keeps it.
+            self.conn().execute("UPDATE lifecycle SET delete_after = NULL WHERE church_id = ?1", [id])?;
+        }
+        Ok(c)
+    }
+
+    /// The church's admin closed it: suspended now, deleted after the grace
+    /// period unless resumed. Returns when (unix ms).
+    pub fn close(&self, id: i64, now: i64) -> Result<i64> {
+        self.set_suspended(id, true)?;
+        let when = now + GRACE_MS;
+        self.conn().execute(
+            "INSERT INTO lifecycle(church_id, delete_after) VALUES (?1, ?2)
+             ON CONFLICT(church_id) DO UPDATE SET delete_after = ?2",
+            params![id, when],
+        )?;
+        Ok(when)
+    }
+
+    /// Churches whose closing period is over (to delete now), and deleted
+    /// churches whose copies are due to go.
+    pub fn lifecycle_due(&self, now: i64) -> Result<(Vec<i64>, Vec<i64>)> {
+        let conn = self.conn();
+        let ids = |sql: &str| -> rusqlite::Result<Vec<i64>> { conn.prepare(sql)?.query_map([now], |r| r.get(0))?.collect() };
+        Ok((
+            ids("SELECT church_id FROM lifecycle WHERE delete_after <= ?1")?,
+            ids("SELECT church_id FROM lifecycle WHERE purge_after <= ?1")?,
+        ))
+    }
+
+    /// A deleted church's copies are gone.
+    pub fn purged(&self, id: i64) -> Result<()> {
+        self.conn().execute("DELETE FROM lifecycle WHERE church_id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Deletes a church and schedules its copies' removal: after the grace
+    /// period, or now (`closed`: the church itself asked to go).
+    pub fn delete_at(&self, id: i64, now: i64, closed: bool) -> Result<ChurchEntry> {
+        let c = self.delete(id)?;
+        self.conn().execute(
+            "INSERT INTO lifecycle(church_id, purge_after) VALUES (?1, ?2)
+             ON CONFLICT(church_id) DO UPDATE SET purge_after = ?2, delete_after = NULL",
+            params![id, if closed { now } else { now + GRACE_MS }],
+        )?;
+        Ok(c)
     }
 
     /// Its copies in the replica storage stay, for recovery.
@@ -460,6 +517,28 @@ mod tests {
     fn church(c: &Control, slug: &str) -> ChurchEntry {
         let e = c.create(slug, "Church", T0).unwrap();
         c.activate(e.id).unwrap()
+    }
+
+    #[test]
+    fn closing_and_deleting_schedule_removal() {
+        let c = two_nodes();
+        let closing = church(&c, "closing");
+        let deleted = church(&c, "deleted");
+        let when = c.close(closing.id, T0).unwrap();
+        assert!(c.get(closing.id).unwrap().suspended);
+        assert_eq!(c.lifecycle_due(T0).unwrap(), (vec![], vec![]));
+        assert_eq!(c.lifecycle_due(when).unwrap().0, vec![closing.id]);
+        // Resuming keeps it.
+        c.set_suspended(closing.id, false).unwrap();
+        assert_eq!(c.lifecycle_due(when).unwrap().0, Vec::<i64>::new());
+        // A deleted church's copies go after the grace period; a closed one's at once.
+        c.delete_at(deleted.id, T0, false).unwrap();
+        assert_eq!(c.lifecycle_due(T0).unwrap().1, Vec::<i64>::new());
+        assert_eq!(c.lifecycle_due(T0 + GRACE_MS).unwrap().1, vec![deleted.id]);
+        c.delete_at(closing.id, T0, true).unwrap();
+        assert_eq!(c.lifecycle_due(T0).unwrap().1, vec![closing.id]);
+        c.purged(closing.id).unwrap();
+        assert_eq!(c.lifecycle_due(T0).unwrap().1, Vec::<i64>::new());
     }
 
     #[test]

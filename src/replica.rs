@@ -464,6 +464,16 @@ impl Replicator {
         if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
     }
 
+    /// Deletes every stored copy of `name` (a church that's gone for good).
+    /// Returns how many.
+    pub fn delete_all(&self, name: &str) -> Result<usize, String> {
+        let keys = self.backend.list(&format!("{name}/"))?;
+        for k in &keys {
+            self.backend.delete(k)?;
+        }
+        Ok(keys.len())
+    }
+
     /// Stored copies of `name`, oldest first.
     pub fn snapshots(&self, name: &str) -> Result<Vec<Snapshot>, String> {
         let mut snaps: Vec<Snapshot> = self.backend.list(&format!("{name}/"))?.iter().filter_map(|k| parse_key(k)).collect();

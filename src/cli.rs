@@ -148,6 +148,12 @@ With no command, runs the server.
   reset-password <username>      Set a staff member's password (read from stdin)
   check-database <file>          Check a database file is undamaged and usable by this
                                  RoomLog (e.g. before importing it); changes nothing
+  person find <email, phone or name>
+                                 Everything held about someone (a data request), as
+                                 Settings → Data requests does
+  person export <...>            A copy of it, as JSON
+  person erase <...> --yes       Erase it (requests are depersonalised, accounts deleted,
+                                 group contacts removed)
 
 With REPLICA_URL set (continuous copies; also with --church):
 
@@ -251,7 +257,7 @@ pub fn run(mode: &Mode, mut args: Vec<String>) {
     let rep = replicator_from_env().unwrap_or_else(|e| fail(e));
     match cmd.as_str() {
         "help" | "--help" | "-h" => print!("{USAGE}"),
-        "backup" | "seed-demo" | "reset-password" => {
+        "backup" | "seed-demo" | "reset-password" | "person" => {
             let (db, label) = church_db(mode, church.as_deref(), rep.clone());
             church_command(&cmd, &args[1..], &db, &label);
         }
@@ -532,12 +538,66 @@ fn church_command(cmd: &str, args: &[String], db: &ChurchDb, label: &str) {
             let Some(username) = args.first() else { usage_error("Usage: roomlog reset-password <username>") };
             let password = read_password(&format!("New password for {username}: "));
             match auth::reset_password(&conn, username, &password) {
-                Ok(true) => println!("Password reset for {username}; the account is enabled."),
+                Ok(true) => {
+                    crate::audit::record(&conn, &crate::audit::Actor::operator(), "password reset", &format!("username {username}"), "account enabled, two-factor sign-in off");
+                    println!("Password reset for {username}; the account is enabled and two-factor sign-in is off.");
+                }
                 Ok(false) => fail(format!("No account called {username}")),
                 Err(e) => fail(e),
             }
         }
+        "person" => person_command(&conn, args),
         _ => unreachable!(),
+    }
+}
+
+/// `roomlog person find|export|erase <email, phone or name> [--yes]`: data
+/// requests from the command line (docs/gdpr-plan.md, B4), the same as
+/// Settings → Data requests. Logged in the church's activity log.
+fn person_command(conn: &rusqlite::Connection, args: &[String]) {
+    let mut args = args.to_vec();
+    let yes = take_flag(&mut args, "--yes");
+    let usage = "Usage: roomlog person find|export|erase <email, phone or name> [--yes] [--church <address>]";
+    let (Some(sub), Some(q)) = (args.first(), args.get(1..).map(|a| a.join(" "))) else { usage_error(usage) };
+    let found = crate::privacy::find_person(conn, &q).unwrap_or_else(|e| fail(e));
+    let who = crate::audit::Actor::operator();
+    match sub.as_str() {
+        "find" => {
+            for f in &found {
+                let flags: Vec<&str> = [(!f.status.is_empty()).then_some(f.status.as_str()), f.paused.then_some("paused"),
+                    (!f.held.is_empty()).then_some("held")].into_iter().flatten().collect();
+                println!("{}:{:<6} {}  [{}]  matched {}", f.kind, f.id, f.label, flags.join(", "), f.matched.join(", "));
+            }
+            eprintln!("{} records", found.len());
+        }
+        "export" => {
+            let all: Vec<&crate::privacy::Found> = found.iter().collect();
+            let records = crate::privacy::export_person(conn, &all).unwrap_or_else(|e| fail(e));
+            crate::audit::record(conn, &who, "data request: copy made", "person", &format!("{} records", found.len()));
+            println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "records": records })).unwrap_or_default());
+        }
+        "erase" => {
+            if !yes {
+                for f in &found {
+                    println!("{}:{:<6} {}", f.kind, f.id, f.label);
+                }
+                fail(format!("This erases the {} records above. Add --yes if you're sure.", found.len()));
+            }
+            let mut done = 0;
+            for f in &found {
+                if let Some(why) = &f.erase_blocked {
+                    eprintln!("Skipped {}:{}: {why}", f.kind, f.id);
+                    continue;
+                }
+                match crate::privacy::erase_found(conn, f.kind, f.id).and_then(|()| auth::check_an_admin_remains(conn)) {
+                    Ok(()) => done += 1,
+                    Err(e) => eprintln!("Skipped {}:{}: {e}", f.kind, f.id),
+                }
+            }
+            crate::audit::record(conn, &who, "data request: erased", "person", &format!("{done} records"));
+            println!("Erased {done} records");
+        }
+        _ => usage_error(usage),
     }
 }
 

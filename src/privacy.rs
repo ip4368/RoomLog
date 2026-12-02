@@ -438,6 +438,12 @@ pub fn routes() -> Router<AppState> {
         .route("/api/settings/data-protection", get(get_policy).put(put_policy))
         .route("/api/public/privacy", get(public_notice))
         .route("/api/terms/accept", axum::routing::post(post_accept_terms))
+        .route("/api/data-requests", get(search_person))
+        .route("/api/data-requests/export", axum::routing::post(export_person_handler))
+        .route("/api/data-requests/erase", axum::routing::post(erase_person))
+        .route("/api/data-requests/pause", axum::routing::post(pause_person))
+        .route("/api/data-requests/hold", axum::routing::post(hold_person))
+        .route("/api/church/close", axum::routing::post(close_church))
 }
 
 // -------------------------------------------------------- terms and the DPA
@@ -631,4 +637,419 @@ pub fn apply_journal(target: &Connection, source: &Connection) -> rusqlite::Resu
         redone += 1;
     }
     Ok(redone)
+}
+
+// ------------------------------------------------------ data requests (B4)
+//
+// For people who can't use the self-service pages: group contacts, organisers
+// who lost their link, requests by letter. An admin (Settings → Data requests)
+// or the operator (`roomlog person`) finds everything held about a person by
+// email, phone or name, downloads it, and erases, pauses or holds it.
+
+/// One record found about a person.
+#[derive(Debug, serde::Serialize)]
+pub struct Found {
+    /// booking | loan | user | group | message
+    pub kind: &'static str,
+    pub id: Id,
+    /// What it is, for the list ("Room booking #12, Hall, 3 Mar 2026").
+    pub label: String,
+    /// Which fields matched.
+    pub matched: Vec<&'static str>,
+    pub status: String,
+    pub paused: bool,
+    pub held: String,
+    /// Can it be erased now, and if not, why.
+    pub erase_blocked: Option<String>,
+}
+
+/// Digits only, for comparing phone numbers written differently.
+fn digits(s: &str) -> String {
+    s.chars().filter(char::is_ascii_digit).collect()
+}
+
+/// Which of `fields` (name, value) contain `q` (case-insensitive; phone
+/// numbers by their digits, at least 6 of them).
+fn matching(q: &str, fields: &[(&'static str, &str)]) -> Vec<&'static str> {
+    let q_low = q.to_lowercase();
+    let q_digits = digits(q);
+    fields
+        .iter()
+        .filter(|(name, v)| {
+            if v.is_empty() {
+                return false;
+            }
+            if *name == "phone" && q_digits.len() >= 6 {
+                let d = digits(v);
+                // "07700 900123" and "+44 7700 900123" are the same number: compare the last 9 digits.
+                let tail = |s: &str| s[s.len().saturating_sub(9)..].to_string();
+                return d.contains(&q_digits) || (d.len() >= 9 && q_digits.len() >= 9 && tail(&d) == tail(&q_digits));
+            }
+            v.to_lowercase().contains(&q_low)
+        })
+        .map(|(n, _)| *n)
+        .collect()
+}
+
+/// Everything held about whoever `q` (an email, phone number or name) is.
+pub fn find_person(conn: &Connection, q: &str) -> Result<Vec<Found>, ApiError> {
+    let q = q.trim();
+    if q.chars().count() < 3 {
+        return Err(ApiError::bad("Search for at least 3 characters: an email address, phone number or name"));
+    }
+    let mut out = Vec::new();
+    let today = crate::api::now(conn).date().format("%Y-%m-%d").to_string();
+    let mut stmt = conn.prepare(
+        "SELECT b.id, b.status, b.title, b.organiser_name, b.organisation, b.email, b.phone, b.notes, b.admin_notes,
+                b.message_to_organiser, b.start_date, b.paused_at IS NOT NULL, b.hold_reason, r.name,
+                COALESCE(b.until, b.start_date) >= ?1
+         FROM bookings b JOIN rooms r ON r.id = b.room_id WHERE b.anonymised_at IS NULL ORDER BY b.id",
+    )?;
+    let rows = stmt.query_map([&today], |r| {
+        Ok((
+            r.get::<_, Id>(0)?,
+            r.get::<_, String>(1)?,
+            [r.get::<_, String>(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?],
+            r.get::<_, String>(10)?,
+            r.get::<_, bool>(11)?,
+            r.get::<_, String>(12)?,
+            r.get::<_, String>(13)?,
+            r.get::<_, bool>(14)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, status, f, start, paused, held, room, upcoming) = row?;
+        let matched = matching(q, &[
+            ("event", &f[0]), ("name", &f[1]), ("organisation", &f[2]), ("email", &f[3]), ("phone", &f[4]),
+            ("notes", &f[5]), ("staff notes", &f[6]), ("message", &f[7]),
+        ]);
+        if !matched.is_empty() {
+            out.push(Found {
+                kind: "booking",
+                id,
+                label: format!("Room booking #{id}: {}, {room}, {start}", f[0]),
+                erase_blocked: None,
+                matched,
+                status: if status == "approved" && upcoming { "approved, still to happen".into() } else { status },
+                paused,
+                held,
+            });
+        }
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id, status, event_name, organiser_name, organisation, email, phone, notes, admin_notes, message_to_organiser,
+                event_location, substr(pickup_at, 1, 10), paused_at IS NOT NULL, hold_reason
+         FROM loans WHERE anonymised_at IS NULL ORDER BY id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, Id>(0)?,
+            r.get::<_, String>(1)?,
+            [r.get::<_, String>(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?],
+            r.get::<_, String>(11)?,
+            r.get::<_, bool>(12)?,
+            r.get::<_, String>(13)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, status, f, pickup, paused, held) = row?;
+        let matched = matching(q, &[
+            ("event", &f[0]), ("name", &f[1]), ("organisation", &f[2]), ("email", &f[3]), ("phone", &f[4]),
+            ("notes", &f[5]), ("staff notes", &f[6]), ("message", &f[7]), ("location", &f[8]),
+        ]);
+        if !matched.is_empty() {
+            out.push(Found {
+                kind: "loan",
+                id,
+                label: format!("Equipment loan #{id}: {}, from {pickup}", if f[0].is_empty() { "(no event name)" } else { &f[0] }),
+                erase_blocked: (status == "collected").then(|| "The equipment is out: erase it once it's back".to_string()),
+                matched,
+                status,
+                paused,
+                held,
+            });
+        }
+    }
+    let mut stmt = conn.prepare("SELECT id, username, display_name, email, phone, active FROM users ORDER BY id")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, Id>(0)?, [r.get::<_, String>(1)?, r.get(2)?, r.get(3)?, r.get(4)?], r.get::<_, bool>(5)?))
+    })?;
+    for row in rows {
+        let (id, f, active) = row?;
+        let matched = matching(q, &[("username", &f[0]), ("name", &f[1]), ("email", &f[2]), ("phone", &f[3])]);
+        if !matched.is_empty() {
+            out.push(Found {
+                kind: "user",
+                id,
+                label: format!("Staff account: {} ({})", f[1], f[0]),
+                erase_blocked: None,
+                matched,
+                status: if active { "active".into() } else { "paused or disabled".into() },
+                paused: false,
+                held: String::new(),
+            });
+        }
+    }
+    let mut stmt = conn.prepare("SELECT id, name, contact_name, contact_phone, contact_email, notes FROM groups ORDER BY id")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, Id>(0)?, [r.get::<_, String>(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?])))?;
+    for row in rows {
+        let (id, f) = row?;
+        let matched = matching(q, &[("name", &f[1]), ("phone", &f[2]), ("email", &f[3]), ("notes", &f[4])]);
+        if !matched.is_empty() {
+            out.push(Found {
+                kind: "group",
+                id,
+                label: format!("Contact of the group {}", f[0]),
+                erase_blocked: None,
+                matched,
+                status: String::new(),
+                paused: false,
+                held: String::new(),
+            });
+        }
+    }
+    let mut stmt = conn.prepare("SELECT id, to_phone, body, substr(created_at, 1, 10) FROM whatsapp_outbox ORDER BY id")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, Id>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?;
+    for row in rows {
+        let (id, to, body, at) = row?;
+        let matched = matching(q, &[("phone", &to), ("message", &body)]);
+        if !matched.is_empty() {
+            out.push(Found {
+                kind: "message",
+                id,
+                label: format!("WhatsApp message of {at}"),
+                erase_blocked: None,
+                matched,
+                status: String::new(),
+                paused: false,
+                held: String::new(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Every field of the records found, for a person's copy (Art. 15, 20). As
+/// the church answering a request, this includes staff notes: check them for
+/// anything about other people before sending.
+pub fn export_person(conn: &Connection, found: &[&Found]) -> rusqlite::Result<Value> {
+    let row_json = |sql: &str, id: Id| -> rusqlite::Result<Value> {
+        let mut stmt = conn.prepare(sql)?;
+        let names: Vec<String> = stmt.column_names().map(str::to_string).collect();
+        stmt.query_row([id], |r| {
+            let mut m = serde_json::Map::new();
+            for (i, n) in names.iter().enumerate() {
+                let v: rusqlite::types::Value = r.get(i)?;
+                m.insert(n.clone(), match v {
+                    rusqlite::types::Value::Null => Value::Null,
+                    rusqlite::types::Value::Integer(n) => json!(n),
+                    rusqlite::types::Value::Real(f) => json!(f),
+                    rusqlite::types::Value::Text(t) => json!(t),
+                    rusqlite::types::Value::Blob(_) => json!("(binary)"),
+                });
+            }
+            Ok(Value::Object(m))
+        })
+    };
+    let mut records = Vec::new();
+    for f in found {
+        let sql = match f.kind {
+            "booking" => "SELECT id, status, title AS event_name, organiser_name, organisation, email, phone, attendees,
+                          start_date, start_time, duration_minutes, recurrence, until, av_support, public_title,
+                          notes, admin_notes AS staff_notes, message_to_organiser, decided_by, decided_at,
+                          whatsapp_updates, created_at, updated_at FROM bookings WHERE id = ?1",
+            "loan" => "SELECT id, status, event_name, event_location, organiser_name, organisation, email, phone, pickup_at,
+                       return_at, notes, admin_notes AS staff_notes, message_to_organiser, decided_by, whatsapp_updates,
+                       created_at, updated_at FROM loans WHERE id = ?1",
+            "user" => "SELECT id, username, display_name, email, phone, whatsapp, roles, active, created_at FROM users WHERE id = ?1",
+            "group" => "SELECT id, name AS group_name, contact_name, contact_phone, contact_email, notes,
+                        contact_informed_at FROM groups WHERE id = ?1",
+            "message" => "SELECT id, to_phone, body, status, answer, created_at, sent_at FROM whatsapp_outbox WHERE id = ?1",
+            _ => continue,
+        };
+        records.push(json!({ "kind": f.kind, "label": f.label, "record": row_json(sql, f.id)? }));
+    }
+    Ok(json!(records))
+}
+
+/// Erases one record found about a person: requests are depersonalised (not
+/// cancelled: do that first if needed), accounts deleted, group contacts
+/// removed, messages deleted. Journaled, so a restore doesn't undo it.
+pub fn erase_found(conn: &Connection, kind: &str, id: Id) -> Result<(), ApiError> {
+    match kind {
+        "booking" => {
+            journal(conn, "bookings", id)?;
+            depersonalise_booking(conn, id)?;
+        }
+        "loan" => {
+            let status: String = conn.query_row("SELECT status FROM loans WHERE id = ?1", [id], |r| r.get(0))?;
+            if status == "collected" {
+                return Err(ApiError::conflict(format!("Loan #{id}: the equipment is out; erase it once it's back"), None));
+            }
+            journal(conn, "loans", id)?;
+            depersonalise_loan(conn, id)?;
+        }
+        "user" => crate::auth::remove_account(conn, id)?,
+        "group" => {
+            note_erasure(conn, "clear-group-contact", id)?;
+            clear_group_contact(conn, id)?;
+        }
+        "message" => {
+            conn.execute("DELETE FROM whatsapp_outbox WHERE id = ?1", [id])?;
+        }
+        _ => return Err(ApiError::bad("Unknown kind of record")),
+    }
+    Ok(())
+}
+
+/// Keeps a request's details past the retention period (e.g. for a legal
+/// claim), or stops keeping them (empty reason).
+pub fn set_hold(conn: &Connection, kind: &str, id: Id, reason: &str) -> Result<(), ApiError> {
+    let table = match kind {
+        "booking" => "bookings",
+        "loan" => "loans",
+        _ => return Err(ApiError::bad("Only requests can be held")),
+    };
+    if conn.execute(&format!("UPDATE {table} SET hold_reason = ?1 WHERE id = ?2"), params![clean(reason, "Reason")?, id])? == 0 {
+        return Err(ApiError::not_found());
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    q: String,
+}
+
+async fn search_person(staff: Staff, church: Church, axum::extract::Query(q): axum::extract::Query<SearchQuery>) -> ApiResult<Value> {
+    staff.require(Role::Admin)?;
+    Ok(Json(json!(find_person(&church.conn(), &q.q)?)))
+}
+
+#[derive(Deserialize)]
+struct PersonIn {
+    q: String,
+    /// The records to act on ("booking:12"); all found if empty.
+    #[serde(default)]
+    items: Vec<String>,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    paused: bool,
+}
+
+fn selected<'a>(found: &'a [Found], items: &[String]) -> Vec<&'a Found> {
+    found.iter().filter(|f| items.is_empty() || items.contains(&format!("{}:{}", f.kind, f.id))).collect()
+}
+
+async fn export_person_handler(
+    staff: Staff,
+    church: Church,
+    Extension(client): Extension<crate::limits::Client>,
+    Json(b): Json<PersonIn>,
+) -> Result<axum::response::Response, ApiError> {
+    staff.require(Role::Admin)?;
+    let conn = church.conn();
+    let found = find_person(&conn, &b.q)?;
+    let chosen = selected(&found, &b.items);
+    let church_name = crate::db::get_settings(&conn)?.church_name;
+    let file = crate::mydata::file(
+        &conn,
+        "data-request",
+        crate::mydata::About {
+            what: "the person this was prepared for",
+            why: "Room bookings and equipment loans: to decide requests, keep rooms and equipment for people, and contact them. \
+                  Staff accounts: to let staff use RoomLog. Group contacts: to arrange rooms and equipment with regular groups.",
+            who_sees_it: format!("Staff at {church_name} whose role needs it, and its administrators."),
+            source: "From the person, or from church staff who entered it.",
+            kept: format!(
+                "Organisers' details are removed {} months after a request ends. Staff accounts and group contacts are kept \
+                 while they're needed.",
+                policy(&conn)?.retention_months
+            ),
+        },
+        json!({ "records": export_person(&conn, &chosen)? }),
+    )?;
+    crate::audit::record(&conn, &crate::audit::Actor::staff(&staff, &client.0), "data request: copy made", "person", &format!("{} records", chosen.len()));
+    Ok(file)
+}
+
+async fn erase_person(staff: Staff, church: Church, Extension(client): Extension<crate::limits::Client>, Json(b): Json<PersonIn>) -> ApiResult<Value> {
+    staff.require(Role::Admin)?;
+    let mut conn = church.conn();
+    let found = find_person(&conn, &b.q)?;
+    let chosen: Vec<(&'static str, Id)> = selected(&found, &b.items).iter().map(|f| (f.kind, f.id)).collect();
+    if chosen.iter().any(|(k, id)| *k == "user" && *id == staff.id) {
+        return Err(ApiError::bad("That includes your own account: delete it under Settings → Your account instead"));
+    }
+    let tx = conn.transaction()?;
+    for (kind, id) in &chosen {
+        erase_found(&tx, kind, *id)?;
+    }
+    crate::auth::check_an_admin_remains(&tx)?;
+    crate::audit::record(&tx, &crate::audit::Actor::staff(&staff, &client.0), "data request: erased", "person", &format!("{} records", chosen.len()));
+    tx.commit()?;
+    Ok(Json(json!({ "erased": chosen.len() })))
+}
+
+async fn pause_person(staff: Staff, church: Church, Extension(client): Extension<crate::limits::Client>, Json(b): Json<PersonIn>) -> ApiResult<Value> {
+    staff.require(Role::Admin)?;
+    let conn = church.conn();
+    let found = find_person(&conn, &b.q)?;
+    let mut n = 0;
+    for f in selected(&found, &b.items) {
+        let table = match f.kind {
+            "booking" => Table::Bookings,
+            "loan" => Table::Loans,
+            _ => continue,
+        };
+        set_paused(&conn, table, f.id, b.paused)?;
+        n += 1;
+    }
+    let what = if b.paused { "data request: paused" } else { "data request: resumed" };
+    crate::audit::record(&conn, &crate::audit::Actor::staff(&staff, &client.0), what, "person", &format!("{n} requests"));
+    Ok(Json(json!({ "changed": n })))
+}
+
+async fn hold_person(staff: Staff, church: Church, Extension(client): Extension<crate::limits::Client>, Json(b): Json<PersonIn>) -> ApiResult<Value> {
+    staff.require(Role::Admin)?;
+    let conn = church.conn();
+    let found = find_person(&conn, &b.q)?;
+    let mut n = 0;
+    for f in selected(&found, &b.items).into_iter().filter(|f| matches!(f.kind, "booking" | "loan")) {
+        set_hold(&conn, f.kind, f.id, &b.reason)?;
+        n += 1;
+    }
+    let what = if b.reason.trim().is_empty() { "data request: hold released" } else { "data request: held past retention" };
+    crate::audit::record(&conn, &crate::audit::Actor::staff(&staff, &client.0), what, "person", &format!("{n} requests"));
+    Ok(Json(json!({ "changed": n })))
+}
+
+#[derive(Deserialize)]
+struct CloseIn {
+    password: String,
+    /// The church's name, typed to confirm.
+    name: String,
+}
+
+/// Settings → Close this church (hosted only, docs/gdpr-plan.md, B7).
+async fn close_church(
+    State(st): State<AppState>,
+    staff: Staff,
+    church: Church,
+    Extension(client): Extension<crate::limits::Client>,
+    Json(b): Json<CloseIn>,
+) -> ApiResult<Value> {
+    staff.require(Role::Admin)?;
+    if !hosted(&st) {
+        return Err(ApiError::not_found());
+    }
+    crate::auth::confirm_password(&church, &staff, b.password).await?;
+    let name = crate::db::get_settings(&church.conn())?.church_name;
+    if b.name.trim().to_lowercase() != name.trim().to_lowercase() {
+        return Err(ApiError::bad(format!("Type the church's name, {name}, to confirm")));
+    }
+    crate::audit::record(&church.conn(), &crate::audit::Actor::staff(&staff, &client.0), "church closed", "church", "deleted after 30 days");
+    let when = st.store.close(church.key(), &format!("{} ({})", staff.display_name, staff.username))?;
+    Ok(Json(json!({ "delete_after": when })))
 }

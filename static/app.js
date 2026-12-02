@@ -262,6 +262,7 @@ async function route() {
     if (path === '/admin/settings') return await pageSettings();
     if (path === '/admin/users') return await pageUsers();
     if (path === '/admin/activity') return await pageActivity();
+    if (path === '/admin/data-requests') return await pageDataRequests();
     render(h('h1', {}, 'Not found'), h('p', {}, h('a', { href: '/', 'data-link': true }, 'Go home')));
   } catch (e) {
     if (e.status === 401) return;
@@ -2272,6 +2273,7 @@ async function pageSettings() {
     await dataProtectionCard(isAdmin),
     isAdmin ? whatsappCard() : null,
     dataCard,
+    isAdmin && me.hosted ? closeChurchCard() : null,
     h('div', { class: 'card' }, h('h2', {}, 'Links for organisers'),
       links.map(([label, path]) => {
         const link = `${location.origin}${path}`;
@@ -2350,7 +2352,8 @@ async function dataProtectionCard(isAdmin) {
     h('div', { class: 'grid' },
       field("Remove organisers' details after (months)", f.retention_months, { hint: 'After the request ends. The record that a room or equipment was used is kept, without anyone\'s details.' }),
       field('Keep the activity log for (months)', f.audit_months)),
-    h('p', {}, h('a', { href: '/privacy', target: '_blank' }, 'See the privacy notice')),
+    h('p', {}, h('a', { href: '/privacy', target: '_blank' }, 'See the privacy notice'),
+      isAdmin ? [' · ', h('a', { href: '/admin/data-requests', 'data-link': true }, 'Data requests'), ' (someone asks what you hold about them, or to delete it)'] : null),
     isAdmin ? save : needsRoleNote('admin'));
   form.addEventListener('submit', busy(save, async () => {
     const body = Object.fromEntries(Object.entries(f).map(([k, el]) => [k, el.type === 'number' ? +el.value : el.value]));
@@ -2721,6 +2724,97 @@ async function pageUsers() {
           u.two_factor ? h('span', { class: 'pill' }, 'two-factor') : null)))))),
     h('p', {}, h('a', { href: '/admin/activity', 'data-link': true }, 'Activity log'), ': logins and changes to accounts and settings.'),
   );
+}
+
+/**
+ * Settings → Data requests (docs/gdpr-plan.md, B4): for people who can't use
+ * the self-service pages (group contacts, lost links, letters).
+ */
+async function pageDataRequests() {
+  const q = h('input', { type: 'search', placeholder: 'Email address, phone number or name', autocomplete: 'off' });
+  const results = h('div');
+  const find = h('button', { class: 'primary', type: 'submit' }, 'Find');
+  const form = h('form', { class: 'row' }, q, find);
+  let found = [];
+  let boxes = [];
+  const chosen = () => boxes.filter(([, b]) => b.checked).map(([f]) => `${f.kind}:${f.id}`);
+  const show = () => {
+    boxes = found.map((f) => [f, h('input', { type: 'checkbox', checked: true, disabled: !!f.erase_blocked })]);
+    const act = (label, cls, fn) => {
+      const b = h('button', { class: cls, type: 'button' }, label);
+      b.addEventListener('click', busy(b, fn));
+      return b;
+    };
+    const download = act('Download a copy', '', async () => {
+      const res = await fetch('/api/data-requests/export', {
+        method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ q: q.value, items: chosen() }),
+      });
+      if (!res.ok) throw new ApiError(res.status, await res.json().catch(() => null));
+      saveJson(`roomlog-data-request-${isoDate(new Date())}.json`, await res.json());
+      toast('Check it for anything about other people (e.g. in staff notes) before sending it');
+    });
+    const erase = act('Erase', 'danger', async () => {
+      if (!confirm(`Erase the ${chosen().length} records ticked? Requests keep their room and dates but lose everything about the person; accounts are deleted; group contacts are removed. This can't be undone.`)) return;
+      const r = await POST('/api/data-requests/erase', { q: q.value, items: chosen() });
+      toast(`Erased ${r.erased} records`);
+      search();
+    });
+    const pause = act('Pause', '', async () => { await POST('/api/data-requests/pause', { q: q.value, items: chosen(), paused: true }); search(); });
+    const resume = act('Resume', '', async () => { await POST('/api/data-requests/pause', { q: q.value, items: chosen(), paused: false }); search(); });
+    const hold = act('Keep past the usual time…', '', async () => {
+      const reason = prompt('Why must these be kept longer (e.g. a legal claim)? Leave empty to stop keeping them.');
+      if (reason === null) return;
+      await POST('/api/data-requests/hold', { q: q.value, items: chosen(), reason });
+      search();
+    });
+    results.replaceChildren(
+      found.length === 0 ? h('p', { class: 'muted' }, 'Nothing found.') : [
+        h('div', { class: 'card table-wrap' }, h('table', {},
+          h('thead', {}, h('tr', {}, ['', 'Record', 'Matched', 'Status'].map((t) => h('th', {}, t)))),
+          h('tbody', {}, boxes.map(([f, box]) => h('tr', {},
+            h('td', {}, box),
+            h('td', {}, f.kind === 'booking' ? h('a', { href: `/admin/bookings/${f.id}`, 'data-link': true }, f.label)
+              : f.kind === 'loan' ? h('a', { href: `/admin/loans/${f.id}`, 'data-link': true }, f.label) : f.label,
+              f.erase_blocked ? h('div', { class: 'muted small' }, f.erase_blocked) : null),
+            h('td', { class: 'small' }, f.matched.join(', ')),
+            h('td', { class: 'small' }, [f.status, f.paused ? 'paused' : '', f.held ? `kept: ${f.held}` : ''].filter(Boolean).join(' · '))))))),
+        h('div', { class: 'row' }, download, erase, pause, resume, hold)],
+    );
+  };
+  const search = async () => {
+    found = await GET(`/api/data-requests?q=${encodeURIComponent(q.value)}`);
+    show();
+  };
+  form.addEventListener('submit', busy(find, search));
+  render(
+    h('div', { class: 'row' }, h('a', { href: '/admin/settings', 'data-link': true }, '← Settings')),
+    h('h1', {}, 'Data requests'),
+    h('div', { class: 'card' },
+      h('p', {}, 'When someone asks what you hold about them, to correct it or to delete it, you must answer within a month. Organisers can do most of this themselves from their request\'s page; use this for everyone else (group contacts, people who lost their link, requests by letter or email).'),
+      h('p', { class: 'muted small' }, 'Check it\'s really them first, e.g. by replying to the email address you hold. Everything done here is recorded in the activity log, without the search.')),
+    form, results);
+  q.focus();
+}
+
+/** Settings → Close this church (hosted only, docs/gdpr-plan.md, B7). */
+function closeChurchCard() {
+  const password = h('input', { type: 'password', autocomplete: 'current-password' });
+  const name = h('input', { autocomplete: 'off', placeholder: churchName });
+  const btn = h('button', { class: 'danger', type: 'submit' }, 'Close this church');
+  const form = h('form', { class: 'card' },
+    h('h2', {}, 'Close this church'),
+    h('p', {}, 'Stops your RoomLog straight away, and deletes everything 30 days later: all rooms, bookings, loans, accounts and the copies kept for safety. Download the church\'s data first if you want to keep it. To change your mind within the 30 days, contact whoever hosts RoomLog for you.'),
+    h('div', { class: 'grid' }, field(`Type the church's name (${churchName}) to confirm`, name), field('Your password', password)),
+    btn);
+  form.addEventListener('submit', busy(btn, async () => {
+    if (!confirm(`Close ${churchName}? Nobody will be able to use it, and it will be deleted in 30 days.`)) return;
+    const r = await POST('/api/church/close', { password: password.value, name: name.value });
+    me = null;
+    render(h('h1', {}, `${churchName} is closed`),
+      h('div', { class: 'card' }, h('p', {}, `It will be deleted on ${fmtDate(r.delete_after)}. Until then, whoever hosts RoomLog for you can reopen it.`)));
+  }));
+  return form;
 }
 
 /** Settings → Activity: what accounts did (docs/gdpr-plan.md, C2). */

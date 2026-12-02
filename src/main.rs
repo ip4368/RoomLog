@@ -9,6 +9,7 @@ mod db;
 mod demo;
 mod engine;
 mod limits;
+mod maintenance;
 mod mydata;
 mod platform;
 mod privacy;
@@ -315,6 +316,7 @@ async fn serve(mode: cli::Mode) {
                 }
             }
             let db = Arc::new(tenancy::ChurchDb::new("", conn));
+            maintenance::start_single(db.clone(), db_path.clone());
             whatsapp_db = Some(db.clone());
             (tenancy::Store::Single(db), format!("database: {db_path}"))
         }
@@ -345,6 +347,9 @@ async fn serve(mode: cli::Mode) {
     let mut state = api::AppState::with_store(store, cookie_secure)
         .with_trust_proxy(trust_proxy)
         .with_require_admin_2fa(require_admin_2fa());
+    if state.store.multi().is_some() {
+        maintenance::start_store(state.store.clone());
+    }
     match (whatsapp, whatsapp_db) {
         (Some(helper), Some(db)) => {
             let helper = Arc::new(helper);
@@ -390,7 +395,7 @@ async fn run_control() {
         rep.start(1);
         rep.mark("cluster", &data_dir.join("cluster.db"), 0);
     }
-    cluster::serve_control(&bind, control, secret).await;
+    cluster::serve_control(&bind, control, secret, replicator.clone()).await;
     if let Some(rep) = &replicator
         && let Err(e) = rep.flush()
     {
@@ -429,6 +434,7 @@ async fn run_node() {
     let state = api::AppState::with_store(tenancy::Store::Cluster(node), cookie_secure(true))
         .with_trust_proxy(trust_proxy)
         .with_require_admin_2fa(require_admin_2fa());
+    maintenance::start_store(state.store.clone());
     run_app(state, &bind, &serving, Some(replicator)).await;
 }
 

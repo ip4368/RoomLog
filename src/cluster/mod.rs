@@ -120,7 +120,13 @@ pub fn control_app(control: Arc<Control>, secret: String) -> Router {
         )
         .route(
             "/control/churches/{id}",
-            delete(|State(st): State<ControlState>, Path(id): Path<i64>| async move { reply(st.control.delete(id)) }),
+            delete(|State(st): State<ControlState>, Path(id): Path<i64>| async move { reply(st.control.delete_at(id, now_ms(), false)) }),
+        )
+        .route(
+            "/control/churches/{id}/close",
+            post(|State(st): State<ControlState>, Path(id): Path<i64>| async move {
+                reply(st.control.close(id, now_ms()).map(|at| json!({ "delete_after_ms": at })))
+            }),
         )
         .route(
             "/control/churches/{id}/activate",
@@ -165,8 +171,41 @@ pub fn control_app(control: Arc<Control>, secret: String) -> Router {
     api.route("/healthz", get(|| async { "ok" })).with_state(st)
 }
 
+/// Hourly: deletes churches whose closing period is over, and removes deleted
+/// churches' copies from the replica storage once their grace period is over
+/// (docs/gdpr-plan.md, B6, B7). Nodes drop their files when a church leaves.
+fn lifecycle_sweep(control: &Control, replicator: Option<&crate::replica::Replicator>) -> Result<(), String> {
+    let now = now_ms();
+    for id in control.lifecycle_due(now).map_err(|e| format!("{e:?}"))?.0 {
+        control.delete_at(id, now, true).map_err(|e| format!("{e:?}"))?;
+        tracing::info!(church = id, "deleted a church that closed itself");
+    }
+    // Including the ones just deleted.
+    for id in control.lifecycle_due(now).map_err(|e| format!("{e:?}"))?.1 {
+        if let Some(rep) = replicator {
+            let n = rep.delete_all(&crate::tenancy::replica_name(id))?;
+            tracing::info!(church = id, copies = n, "removed a deleted church's copies");
+        }
+        control.purged(id).map_err(|e| format!("{e:?}"))?;
+    }
+    Ok(())
+}
+
 /// Runs the control service until Ctrl-C or SIGTERM.
-pub async fn serve_control(bind: &str, control: Arc<Control>, secret: String) {
+pub async fn serve_control(bind: &str, control: Arc<Control>, secret: String, replicator: Option<Arc<crate::replica::Replicator>>) {
+    let c = control.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(3600));
+        loop {
+            tick.tick().await;
+            let (c, rep) = (c.clone(), replicator.clone());
+            match tokio::task::spawn_blocking(move || lifecycle_sweep(&c, rep.as_deref())).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::error!("removing deleted churches: {e}"),
+                Err(e) => tracing::error!("removing deleted churches: {e}"),
+            }
+        }
+    });
     // Failover: once a second, give silent nodes' churches to live ones.
     let c = control.clone();
     tokio::spawn(async move {
@@ -267,6 +306,11 @@ impl ControlClient {
     }
     pub fn delete(&self, id: i64) -> Result<ChurchEntry, String> {
         self.call("DELETE", &format!("/control/churches/{id}"), None)
+    }
+    /// The church's admin closes it. Returns when it will be deleted (unix ms).
+    pub fn close(&self, id: i64) -> Result<i64, String> {
+        self.call::<Value>("POST", &format!("/control/churches/{id}/close"), None)
+            .map(|v| v["delete_after_ms"].as_i64().unwrap_or_default())
     }
     pub fn start_move(&self, id: i64, to: Option<&str>) -> Result<ChurchEntry, String> {
         self.call("POST", &format!("/control/churches/{id}/move"), Some(json!({ "to": to })))

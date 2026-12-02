@@ -647,6 +647,16 @@ async fn delete_user(
     Ok(Json(json!({ "ok": true })))
 }
 
+/// Deletes an account (a data request, `privacy::erase_found`).
+pub fn remove_account(conn: &Connection, id: Id) -> Result<(), ApiError> {
+    remove_user(conn, id)
+}
+
+/// Fails if no active admin would be left.
+pub fn check_an_admin_remains(conn: &Connection) -> Result<(), ApiError> {
+    ensure_an_admin_remains(conn)
+}
+
 /// Shown on requests a deleted account decided.
 pub const FORMER_STAFF: &str = "Former staff member";
 

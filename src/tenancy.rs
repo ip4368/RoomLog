@@ -146,6 +146,33 @@ impl Store {
         }
     }
 
+    /// The daily clean-up of every church this process serves, and of
+    /// deleted churches (`maintenance`). Single mode has its own (`start_single`).
+    pub fn sweep(&self) {
+        match self {
+            Store::Single(_) => {}
+            Store::Multi(m) => match m.sweep() {
+                Ok(done) => tracing::info!("daily clean-up: {done}"),
+                Err(e) => tracing::error!("daily clean-up failed: {e}"),
+            },
+            Store::Cluster(n) => n.sweep(),
+        }
+    }
+
+    /// A church's admin closes it (hosted only). Returns when it's deleted.
+    pub fn close(&self, church_key: &str, by: &str) -> Result<String, ApiError> {
+        let id: i64 = church_key.parse().map_err(|_| ApiError::not_found())?;
+        let r = match self {
+            Store::Single(_) => return Err(ApiError::not_found()),
+            Store::Multi(m) => m.close(id, by),
+            Store::Cluster(n) => n.close(id),
+        };
+        r.map_err(|e| {
+            tracing::error!(church = id, "closing: {e}");
+            ApiError::unavailable("The church couldn't be closed just now. Please try again.")
+        })
+    }
+
     /// Before exiting: fold write-ahead logs back into the database files.
     pub fn checkpoint(&self) -> rusqlite::Result<()> {
         const SQL: &str = "PRAGMA wal_checkpoint(TRUNCATE)";
@@ -230,7 +257,24 @@ CREATE TABLE IF NOT EXISTS churches (
     status      TEXT NOT NULL DEFAULT 'creating' CHECK (status IN ('creating', 'active', 'suspended')),
     created_at  TEXT NOT NULL
 );
+-- When churches go for good (docs/gdpr-plan.md, B6, B7). A closing church is
+-- deleted after `delete_after` (unless resumed); a deleted church's trash copy,
+-- pre-upgrade copies and replicas are removed after `purge_after`.
+CREATE TABLE IF NOT EXISTS lifecycle (
+    church_id    INTEGER PRIMARY KEY,
+    delete_after TEXT,
+    purge_after  TEXT,
+    closed_by    TEXT NOT NULL DEFAULT ''
+);
 ";
+
+/// How long a closing church waits before it's deleted, and how long a
+/// deleted church's copies are kept.
+pub const GRACE_DAYS: i64 = 30;
+
+fn days_from_now(days: i64) -> String {
+    db::fmt_dt(chrono::Utc::now().naive_utc() + chrono::Duration::days(days))
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ChurchRow {
@@ -623,14 +667,133 @@ impl Multi {
         if n == 0 {
             return Err(format!("No church called {slug}"));
         }
+        if status == "active" {
+            // Resuming a closing church keeps it.
+            self.control()
+                .execute(
+                    "UPDATE lifecycle SET delete_after = NULL WHERE church_id = (SELECT id FROM churches WHERE slug = ?1)",
+                    [slug],
+                )
+                .map_err(|e| e.to_string())?;
+        }
         Ok(())
     }
 
-    /// Removes a church. A copy is kept in `trash/`; the slug can then be reused.
+    /// A church's admin closes it (docs/gdpr-plan.md, B7): it's suspended now
+    /// and deleted for good after `GRACE_DAYS`, unless resumed. Returns when.
+    pub fn close(&self, id: i64, by: &str) -> Result<String, String> {
+        let when = days_from_now(GRACE_DAYS);
+        let c = self.control();
+        c.execute("UPDATE churches SET status = 'suspended' WHERE id = ?1", [id]).map_err(|e| e.to_string())?;
+        c.execute(
+            "INSERT INTO lifecycle(church_id, delete_after, closed_by) VALUES (?1, ?2, ?3)
+             ON CONFLICT(church_id) DO UPDATE SET delete_after = ?2, closed_by = ?3",
+            params![id, when, by],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(when)
+    }
+
+    /// When a church is due to be deleted, if it's closing.
+    pub fn closing(&self, id: i64) -> Result<Option<String>, String> {
+        self.control()
+            .query_row("SELECT delete_after FROM lifecycle WHERE church_id = ?1", [id], |r| r.get::<_, Option<String>>(0))
+            .optional()
+            .map(Option::flatten)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Daily (docs/gdpr-plan.md, B1, B6, B7): deletes churches whose closing
+    /// period is over, removes what's left of deleted churches once their
+    /// grace period is over, prunes old copies, and runs every church's
+    /// clean-up. Returns what it did, for the log.
+    pub fn sweep(&self) -> Result<String, String> {
+        let now = db::fmt_dt(chrono::Utc::now().naive_utc());
+        let due = |sql: &str| -> Result<Vec<i64>, String> {
+            let c = self.control();
+            let mut stmt = c.prepare(sql).map_err(|e| e.to_string())?;
+            let ids = stmt.query_map([&now], |r| r.get(0)).map_err(|e| e.to_string())?.collect::<Result<Vec<i64>, _>>();
+            ids.map_err(|e| e.to_string())
+        };
+        let mut closed = 0;
+        for id in due("SELECT church_id FROM lifecycle WHERE delete_after <= ?1")? {
+            let slug: Option<String> = self
+                .control()
+                .query_row("SELECT slug FROM churches WHERE id = ?1", [id], |r| r.get(0))
+                .optional()
+                .map_err(|e| e.to_string())?;
+            match slug {
+                // Closed by the church: nothing to keep, so it all goes now.
+                Some(slug) => {
+                    self.delete_inner(&slug, false)?;
+                    closed += 1;
+                }
+                None => {
+                    self.control().execute("DELETE FROM lifecycle WHERE church_id = ?1", [id]).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        let mut purged = 0;
+        for id in due("SELECT church_id FROM lifecycle WHERE purge_after <= ?1")? {
+            self.purge(id)?;
+            purged += 1;
+        }
+        crate::maintenance::prune_files(&self.data_dir.join("trash"), "", usize::MAX, crate::maintenance::FILE_DAYS);
+        let mut cleaned = 0;
+        // Opening every church is the slow part: once a day.
+        let churches = if crate::maintenance::first_today("multi") { self.list().map_err(|e| e.to_string())? } else { vec![] };
+        for row in churches.into_iter().filter(|r| r.status != "creating") {
+            prune_backups(&self.data_dir.join("backups"), row.id);
+            match self.church(row.id) {
+                Ok(db) => match crate::maintenance::if_due(db.key_str(), &mut db.conn()) {
+                    Ok(Some(s)) if s.bookings + s.loans > 0 => cleaned += 1,
+                    Ok(_) => {}
+                    Err(e) => tracing::error!(church = row.id, "daily clean-up failed: {e}"),
+                },
+                Err(e) => tracing::error!(church = row.id, "can't open church database for its clean-up: {e}"),
+            }
+        }
+        Ok(format!("{closed} closed churches deleted, {purged} deleted churches' copies removed, {cleaned} churches had details removed"))
+    }
+
+    /// Removes a deleted church's trash copy, pre-upgrade copies and replicas.
+    fn purge(&self, id: i64) -> Result<(), String> {
+        for (dir, prefix) in [("trash", format!("{id}-")), ("backups", format!("{id}.v"))] {
+            crate::maintenance::prune_files(&self.data_dir.join(dir), &prefix, 0, 0);
+        }
+        if let Some(rep) = &self.replicator {
+            rep.forget(&replica_name(id));
+            rep.delete_all(&replica_name(id))?;
+        }
+        self.control().execute("DELETE FROM lifecycle WHERE church_id = ?1", [id]).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Removes a church. A copy is kept in `trash/` for `GRACE_DAYS`, then it
+    /// and the church's replicas and pre-upgrade copies are removed (`sweep`).
+    /// The slug can be reused at once.
     pub fn delete(&self, slug: &str) -> Result<PathBuf, String> {
+        self.delete_inner(slug, true).map(|p| p.unwrap_or_default())
+    }
+
+    fn delete_inner(&self, slug: &str, keep_copy: bool) -> Result<Option<PathBuf>, String> {
         let row = self.find(slug).map_err(|e| e.to_string())?.ok_or_else(|| format!("No church called {slug}"))?;
         let path = self.church_path(row.id);
         let copy = self.data_dir.join("trash").join(format!("{}-{}-{}.db", row.id, row.slug, db::backup_stamp()));
+        self.control()
+            .execute(
+                "INSERT INTO lifecycle(church_id, purge_after) VALUES (?1, ?2)
+                 ON CONFLICT(church_id) DO UPDATE SET purge_after = ?2, delete_after = NULL",
+                params![row.id, if keep_copy { days_from_now(GRACE_DAYS) } else { days_from_now(0) }],
+            )
+            .map_err(|e| e.to_string())?;
+        if !keep_copy {
+            self.control().execute("DELETE FROM churches WHERE id = ?1", [row.id]).map_err(|e| e.to_string())?;
+            self.open.forget(row.id);
+            remove_db_files(&path);
+            self.purge(row.id)?;
+            return Ok(None);
+        }
         if path.exists() {
             let conn = Connection::open(&path).map_err(|e| e.to_string())?;
             conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;
@@ -639,7 +802,7 @@ impl Multi {
         self.control().execute("DELETE FROM churches WHERE id = ?1", [row.id]).map_err(|e| e.to_string())?;
         self.open.forget(row.id);
         remove_db_files(&path);
-        Ok(copy)
+        Ok(Some(copy))
     }
 }
 
@@ -660,19 +823,10 @@ fn remove_db_files(path: &Path) {
     }
 }
 
-/// Keeps the newest `BACKUPS_KEPT` pre-upgrade copies of a church.
+/// Keeps the newest `BACKUPS_KEPT` pre-upgrade copies of a church, none older
+/// than `maintenance::FILE_DAYS`.
 fn prune_backups(dir: &Path, id: i64) {
-    let prefix = format!("{id}.v");
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    let mut copies: Vec<(std::time::SystemTime, PathBuf)> = entries
-        .filter_map(Result::ok)
-        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-        .collect();
-    copies.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-    for (_, p) in copies.into_iter().skip(BACKUPS_KEPT) {
-        let _ = std::fs::remove_file(p);
-    }
+    crate::maintenance::prune_files(dir, &format!("{id}.v"), BACKUPS_KEPT, crate::maintenance::FILE_DAYS);
 }
 
 /// Extractor: the church the request is for. Resolved once per request.
@@ -685,6 +839,12 @@ impl Church {
     }
     pub fn key(&self) -> &str {
         &self.0.key
+    }
+}
+
+impl ChurchDb {
+    pub fn key_str(&self) -> &str {
+        &self.key
     }
 }
 
@@ -763,6 +923,43 @@ mod tests {
         let b = m.create("grace", "Grace Again", |_| Ok(())).unwrap();
         assert_ne!(a.id, b.id);
         assert_eq!(db::get_settings(&m.church(b.id).unwrap().conn()).unwrap().church_name, "Grace Again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closed_and_deleted_churches_go_for_good() {
+        use crate::replica::{Backend, Replicator};
+        let dir = temp_dir("lifecycle-purge");
+        let rep = Replicator::new(Backend::Dir(dir.join("replicas")));
+        let m = Multi::open(&dir, "roomlog.test", 10, Some(rep.clone())).unwrap();
+        let closing = m.create("closing", "Closing", |_| Ok(())).unwrap();
+        let deleted = m.create("deleted", "Deleted", |_| Ok(())).unwrap();
+        rep.flush().unwrap();
+        let copies = |id: i64| rep.snapshots(&replica_name(id)).unwrap().len();
+        assert!(copies(closing.id) > 0 && copies(deleted.id) > 0);
+        let past = db::fmt_dt(chrono::Utc::now().naive_utc() - chrono::Duration::days(1));
+
+        // Closed by its admin: suspended, then deleted with everything once the 30 days are up.
+        m.close(closing.id, "admin").unwrap();
+        assert_eq!(m.find("closing").unwrap().unwrap().status, "suspended");
+        m.sweep().unwrap();
+        assert!(m.find("closing").unwrap().is_some(), "not yet");
+        m.control().execute("UPDATE lifecycle SET delete_after = ?1", [&past]).unwrap();
+        m.sweep().unwrap();
+        assert!(m.find("closing").unwrap().is_none());
+        assert!(!m.church_path(closing.id).exists());
+        assert_eq!(copies(closing.id), 0, "its replicas are gone");
+
+        // Deleted by the operator: a trash copy for 30 days, then that and the replicas go.
+        let trash = m.delete("deleted").unwrap();
+        assert!(trash.exists() && copies(deleted.id) > 0);
+        m.sweep().unwrap();
+        assert!(trash.exists(), "kept for the grace period");
+        m.control().execute("UPDATE lifecycle SET purge_after = ?1", [&past]).unwrap();
+        m.sweep().unwrap();
+        assert!(!trash.exists());
+        assert_eq!(copies(deleted.id), 0);
+        assert_eq!(m.control().query_row("SELECT COUNT(*) FROM lifecycle", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
