@@ -269,6 +269,7 @@ async fn serve(mode: cli::Mode) {
             (tenancy::Store::Single(db), format!("database: {db_path}"))
         }
         cli::Mode::Multi { data_dir, base_domain, max_open, signup } => {
+            or_exit(cli::require_region_when_hosted());
             if std::env::var("ADMIN_PASSWORD").is_ok() {
                 tracing::warn!("ADMIN_PASSWORD is ignored when hosting many churches; each church gets its own admin");
             }
@@ -324,6 +325,7 @@ fn or_exit<T>(r: Result<T, String>) -> T {
 /// `roomlog control`: the control service for a cluster.
 async fn run_control() {
     let secret = or_exit(cluster::secret_from_env());
+    or_exit(cli::require_region_when_hosted());
     let bind = std::env::var("BIND").unwrap_or_else(|_| "0.0.0.0:7070".into());
     let data_dir = std::path::PathBuf::from(std::env::var("DATA_DIR").unwrap_or_else(|_| ".".into()));
     let replicator = or_exit(cli::replicator_from_env());
@@ -347,6 +349,7 @@ async fn run_control() {
 /// `roomlog node`: serves the churches the control service assigns to it.
 async fn run_node() {
     let client = or_exit(cluster::ControlClient::from_env());
+    or_exit(cli::require_region_when_hosted());
     let replicator = or_exit(cli::replicator_from_env()).unwrap_or_else(|| {
         eprintln!("A cluster node needs REPLICA_URL: it's how churches move between servers");
         std::process::exit(2);

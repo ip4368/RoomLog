@@ -11,7 +11,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::api::{ApiError, ApiResult, AppState, clean, required};
+use crate::api::{ApiError, ApiResult, AppState, required};
 use crate::auth::{self, Role};
 use crate::tenancy::{Site, check_slug, request_host};
 use crate::{db, demo, limits};
@@ -33,7 +33,12 @@ impl FromRequestParts<AppState> for OnPlatform {
 
 async fn info(_: OnPlatform, State(st): State<AppState>) -> ApiResult<Value> {
     let (base_domain, signup_open) = st.store.platform().ok_or_else(ApiError::not_found)?;
-    Ok(Json(json!({ "base_domain": base_domain, "signup_open": signup_open })))
+    Ok(Json(json!({
+        "base_domain": base_domain,
+        "signup_open": signup_open,
+        "operator": crate::privacy::operator_links(),
+        "terms_version": crate::privacy::TERMS_VERSION,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -49,6 +54,9 @@ struct SignupIn {
     time_zone: String,
     #[serde(default)]
     demo: bool,
+    /// Accepts the terms of service and the data processing agreement for the church.
+    #[serde(default)]
+    accept_terms: bool,
 }
 
 async fn signup(
@@ -67,7 +75,14 @@ async fn signup(
     let address = b.address.trim().to_ascii_lowercase();
     check_slug(&address).map_err(ApiError::bad)?;
     let your_name = required(&b.your_name, "Your name")?;
-    let email = clean(&b.email, "Email")?;
+    // Also the church's data-protection contact, which the operator needs (e.g. about a breach).
+    let email = required(&b.email, "Email")?;
+    if !email.contains('@') {
+        return Err(ApiError::bad("The email address doesn't look right"));
+    }
+    if !b.accept_terms {
+        return Err(ApiError::bad("Please accept the terms of service and the data processing agreement"));
+    }
     db::parse_time_zone(&b.time_zone).map_err(ApiError::bad)?;
     auth::check_new_account(&b.username, &b.password)?;
     if st.store.address_taken(&address)? {
@@ -83,6 +98,8 @@ async fn signup(
     let created = st.store.create_church(&address, &church_name, |conn| {
         auth::insert_user(conn, &b.username, &your_name, &email, &password_hash, &[Role::Admin]).map_err(|e| e.to_string())?;
         db::set_setting(conn, "time_zone", b.time_zone.trim()).map_err(|e| e.to_string())?;
+        db::set_setting(conn, "dp_contact_email", &email).map_err(|e| e.to_string())?;
+        crate::privacy::accept_terms(conn, &format!("{your_name} ({}) at sign-up", b.username.trim())).map_err(|e| e.to_string())?;
         if b.demo {
             demo::seed(conn).map_err(|e| e.to_string())?;
         }

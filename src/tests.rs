@@ -589,7 +589,7 @@ async fn room_booking_workflow() {
     let (s, _) = av.call("POST", &format!("/api/bookings/{choir_id}/approve"), Some(json!({}))).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
     let approved = office
-        .ok("POST", &format!("/api/bookings/{choir_id}/approve"), Some(json!({"create_group": true, "message": "See you then"})))
+        .ok("POST", &format!("/api/bookings/{choir_id}/approve"), Some(json!({"create_group": true, "contact_agreed": true, "message": "See you then"})))
         .await;
     let choir_event = approved["event_id"].as_i64().unwrap();
     let detail = office.ok("GET", &format!("/api/bookings/{choir_id}"), None).await;
@@ -1092,6 +1092,28 @@ fn client_at(app: &Router, host: &str) -> Client {
 }
 
 #[tokio::test]
+async fn hosted_churches_accept_terms_and_give_a_contact() {
+    let (app, _store, dir) = multi_server("terms");
+    let mut grace = client_at(&app, "grace.roomlog.test");
+    grace.login("admin", "correct horse").await;
+    // Set up from the command line: nothing accepted, no contact yet.
+    let me = grace.ok("GET", "/api/me", None).await;
+    assert_eq!((me["hosted"].as_bool(), me["needs_dp_contact"].as_bool()), (Some(true), Some(true)));
+    assert_eq!(me["terms_to_accept"]["version"], crate::privacy::TERMS_VERSION);
+    grace.ok("POST", "/api/terms/accept", None).await;
+    assert_eq!(grace.ok("GET", "/api/me", None).await["terms_to_accept"], Value::Null);
+    // Hosted, the contact email is required.
+    let mut p = grace.ok("GET", "/api/settings/data-protection", None).await;
+    assert_eq!(grace.call("PUT", "/api/settings/data-protection", Some(p.clone())).await.0, StatusCode::BAD_REQUEST);
+    p["contact_email"] = json!("office@grace.example");
+    grace.ok("PUT", "/api/settings/data-protection", Some(p)).await;
+    assert_eq!(grace.ok("GET", "/api/me", None).await["needs_dp_contact"], false);
+    // The notice says someone hosts it for the church.
+    assert!(grace.ok("GET", "/api/public/privacy", None).await.to_string().contains("run for us by"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn churches_are_found_by_subdomain_and_kept_apart() {
     let (app, store, dir) = multi_server("apart");
     let mut grace = client_at(&app, "grace.roomlog.test");
@@ -1145,8 +1167,16 @@ async fn churches_can_sign_up_on_the_main_domain() {
         json!({
             "church_name": "St Peter's", "address": address, "your_name": "Pat Vicar", "username": "pat",
             "email": "pat@example.org", "password": password, "time_zone": "Europe/London", "demo": true,
+            "accept_terms": true,
         })
     };
+    // The terms must be accepted, and a contact email given.
+    for (field, value) in [("accept_terms", json!(false)), ("email", json!(""))] {
+        let mut f = form("st-peters", "long enough");
+        f[field] = value;
+        let (s, v) = main.call("POST", "/api/platform/signup", Some(f)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{field}: {v}");
+    }
 
     for (address, password, status) in [
         ("ab", "long enough", StatusCode::BAD_REQUEST),
@@ -1166,7 +1196,11 @@ async fn churches_can_sign_up_on_the_main_domain() {
     let settings = church.ok("GET", "/api/settings", None).await;
     assert_eq!((settings["church_name"].as_str(), settings["time_zone"].as_str()), (Some("St Peter's"), Some("Europe/London")));
     assert!(!church.ok("GET", "/api/rooms", None).await.as_array().unwrap().is_empty());
-    assert_eq!(church.ok("GET", "/api/me", None).await["display_name"], "Pat Vicar");
+    let me = church.ok("GET", "/api/me", None).await;
+    assert_eq!(me["display_name"], "Pat Vicar");
+    // Signing up accepted the current terms and set the data-protection contact.
+    assert_eq!((me["terms_to_accept"].clone(), me["needs_dp_contact"].clone()), (Value::Null, json!(false)));
+    assert_eq!(church.ok("GET", "/api/settings/data-protection", None).await["contact_email"], "pat@example.org");
 
     // Mistakes above didn't count against the limit; creating churches does.
     for address in ["second", "third"] {
@@ -1469,6 +1503,69 @@ async fn organisers_correct_pause_and_delete_their_details() {
     assert_eq!((l["loan"]["status"].as_str(), l["loan"]["anonymised"].as_bool()), (Some("returned"), Some(true)));
     assert!(!l.to_string().contains("Pat") && !l.to_string().contains("Camp"), "{l}");
     assert_eq!(l["loan"]["allocations"][0]["quantity"], 2, "the equipment record stays");
+}
+
+#[tokio::test]
+async fn privacy_notice_settings_and_public_names() {
+    let mut admin = Client::new();
+    admin.login_admin().await;
+    let mut public = admin.same_system();
+
+    // The notice RoomLog writes, from the church's settings.
+    let p = admin.ok("GET", "/api/settings/data-protection", None).await;
+    assert_eq!((p["retention_months"].as_i64(), p["contact_email"].as_str()), (Some(12), Some("")));
+    for (field, value) in [("retention_months", json!(0)), ("retention_months", json!(73)), ("audit_months", json!(3)), ("contact_email", json!("nope"))] {
+        let mut b = p.clone();
+        b[field] = value;
+        assert_eq!(admin.call("PUT", "/api/settings/data-protection", Some(b)).await.0, StatusCode::BAD_REQUEST, "{field}");
+    }
+    let mut b = p.clone();
+    b["contact_email"] = json!("office@church.example");
+    b["retention_months"] = json!(18);
+    b["notice_text"] = json!("Registered charity 123456");
+    admin.ok("PUT", "/api/settings/data-protection", Some(b)).await;
+    let notice = public.ok("GET", "/api/public/privacy", None).await.to_string();
+    for expect in ["office@church.example", "18 months", "Registered charity 123456", "ico.org.uk", "pause"] {
+        assert!(notice.contains(expect), "{expect} in {notice}");
+    }
+    let info = public.ok("GET", "/api/public/info", None).await;
+    assert_eq!(info["privacy"], json!({"retention_months": 18, "notice_url": "/privacy"}));
+    // Only admins change it; single-church servers don't ask for terms.
+    admin.ok("POST", "/api/users", Some(json!({"username": "av", "display_name": "AV", "roles": ["av"], "password": "password1"}))).await;
+    let mut av = admin.same_system();
+    av.login("av", "password1").await;
+    assert_eq!(av.call("PUT", "/api/settings/data-protection", Some(p.clone())).await.0, StatusCode::FORBIDDEN);
+    let me = admin.ok("GET", "/api/me", None).await;
+    assert_eq!((me["hosted"].as_bool(), me["terms_to_accept"].clone()), (Some(false), Value::Null));
+    assert_eq!(admin.call("POST", "/api/terms/accept", None).await.0, StatusCode::NOT_FOUND);
+
+    // Group contacts: whether they've been told.
+    let g = admin.ok("POST", "/api/groups", Some(json!({"name": "Youth", "contact_name": "Sam", "contact_informed": true}))).await;
+    assert_eq!(g["contact_informed"], true);
+    let gid = g["id"].as_i64().unwrap();
+    admin.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({"name": "Youth", "contact_name": "Sam", "contact_informed": false}))).await;
+    assert_eq!(admin.ok("GET", "/api/groups", None).await[0]["contact_informed"], false);
+
+    // Church events of a regular group show as "Booked" unless staff choose otherwise.
+    let hall = admin.ok("POST", "/api/rooms", Some(json!({"name": "Hall"}))).await["id"].as_i64().unwrap();
+    let day = next_sunday() + Duration::days(1);
+    let event = |title: &str, group: Option<i64>, start: &str, public_title: Option<bool>| {
+        let mut e = json!({"title": title, "room_id": hall, "group_id": group, "start_date": day.to_string(),
+                           "start_time": start, "duration_minutes": 60, "recurrence": "none"});
+        if let Some(p) = public_title {
+            e["public_title"] = json!(p);
+        }
+        e
+    };
+    admin.ok("POST", "/api/events", Some(event("Bereavement support", Some(gid), "10:00", None))).await;
+    admin.ok("POST", "/api/events", Some(event("Coffee morning", None, "12:00", None))).await;
+    admin.ok("POST", "/api/events", Some(event("Choir", Some(gid), "14:00", Some(true)))).await;
+    let cal = public.ok("GET", &format!("/api/public/availability?from={day}&days=1"), None).await.to_string();
+    assert!(!cal.contains("Bereavement"), "{cal}");
+    assert!(cal.contains("Coffee morning") && cal.contains("Choir") && cal.contains("Booked"), "{cal}");
+    let events = admin.ok("GET", "/api/events", None).await;
+    let flag = |t: &str| events.as_array().unwrap().iter().find(|e| e["title"] == t).unwrap()["public_title"].clone();
+    assert_eq!((flag("Bereavement support"), flag("Coffee morning")), (json!(false), json!(true)));
 }
 
 #[tokio::test]

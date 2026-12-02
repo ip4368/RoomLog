@@ -304,6 +304,40 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE bookings ADD COLUMN anonymised_at TEXT;
     ALTER TABLE loans ADD COLUMN paused_at TEXT;
     ALTER TABLE loans ADD COLUMN anonymised_at TEXT;
+    -- An admin can keep a request's details past the retention period (e.g. a legal claim).
+    ALTER TABLE bookings ADD COLUMN hold_reason TEXT NOT NULL DEFAULT '';
+    ALTER TABLE loans ADD COLUMN hold_reason TEXT NOT NULL DEFAULT '';
+    -- The group's contact knows the church keeps their details (Art. 14).
+    ALTER TABLE groups ADD COLUMN contact_informed_at TEXT;
+    -- Whether the public calendar shows a church event's name, or just "Booked".
+    ALTER TABLE events ADD COLUMN public_title INTEGER NOT NULL DEFAULT 1;
+    -- Sessions end after a week unused; staff see their devices.
+    ALTER TABLE sessions ADD COLUMN created_at TEXT;
+    ALTER TABLE sessions ADD COLUMN last_seen_at TEXT;
+    ALTER TABLE sessions ADD COLUMN device TEXT NOT NULL DEFAULT '';
+    -- Two-factor sign-in: a TOTP secret, and hashes of unused recovery codes.
+    ALTER TABLE users ADD COLUMN totp_secret TEXT NOT NULL DEFAULT '';
+    ALTER TABLE users ADD COLUMN totp_recovery TEXT NOT NULL DEFAULT '';
+    ALTER TABLE users ADD COLUMN totp_last_step INTEGER NOT NULL DEFAULT 0;
+    -- What accounts did, for security and accountability. `detail` never holds personal data.
+    CREATE TABLE audit_log (
+        id       INTEGER PRIMARY KEY,
+        at       TEXT NOT NULL,
+        user_id  INTEGER,
+        username TEXT NOT NULL DEFAULT '',
+        action   TEXT NOT NULL,
+        target   TEXT NOT NULL DEFAULT '',
+        detail   TEXT NOT NULL DEFAULT '',
+        client   TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX idx_audit_at ON audit_log(at);
+    -- Rows depersonalised or deleted at someone's request, re-applied after a restore.
+    CREATE TABLE erasures (
+        id     INTEGER PRIMARY KEY,
+        at     TEXT NOT NULL,
+        tbl    TEXT NOT NULL,
+        row_id INTEGER NOT NULL
+    );
     "#,
 ];
 
@@ -598,6 +632,8 @@ pub struct EventRow {
     pub rule: Rule,
     pub notes: String,
     pub needs: BTreeMap<Want, i64>,
+    /// The public calendar shows its name; otherwise "Booked".
+    pub public_title: bool,
 }
 
 pub fn recurrence_from_db(kind: &str, interval: i64, nth: i64) -> Recurrence {
@@ -621,7 +657,7 @@ pub fn load_events(conn: &Connection) -> rusqlite::Result<Vec<EventRow>> {
     }
     let mut stmt = conn.prepare(
         "SELECT id, title, room_id, group_id, start_date, start_time, duration_minutes,
-                recurrence, interval_weeks, nth, until, notes
+                recurrence, interval_weeks, nth, until, notes, public_title
          FROM events ORDER BY title",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -643,6 +679,7 @@ pub fn load_events(conn: &Connection) -> rusqlite::Result<Vec<EventRow>> {
             },
             notes: r.get(11)?,
             needs: BTreeMap::new(),
+            public_title: r.get(12)?,
         })
     })?;
     let mut out = Vec::new();
@@ -768,6 +805,13 @@ pub fn room_occupancy(
 
 /// event_id -> (booking_id, show the booking's title publicly) for events
 /// that came from an approved room booking.
+/// Church events whose name the public calendar doesn't show.
+pub fn private_events(conn: &Connection) -> rusqlite::Result<std::collections::HashSet<Id>> {
+    let mut stmt = conn.prepare("SELECT id FROM events WHERE public_title = 0")?;
+    let rows = stmt.query_map([], |r| r.get::<_, Id>(0))?;
+    rows.collect()
+}
+
 pub fn booked_events(conn: &Connection) -> rusqlite::Result<HashMap<Id, (Id, bool)>> {
     let mut stmt = conn.prepare("SELECT event_id, id, public_title FROM bookings WHERE event_id IS NOT NULL")?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, Id>(0)?, (r.get::<_, Id>(1)?, r.get::<_, bool>(2)?))))?;

@@ -382,3 +382,10 @@ button.linkish:hover, button.linkish:focus-visible { color: var(--accent); text-
   button.linkish { display: inline !important; }
   .cal-selbar, .cal-pop, .tg-sel { display: none !important; }
 }
+
+/* Site footer: the privacy notice, on every page of a church's site. */
+.footer { text-align: center; padding: 1.5rem 1rem 2rem; font-size: 0.85rem; }
+.footer a { color: var(--muted, #6b7280); }
+@media print { .footer { display: none; } }
+.notice { max-width: 1100px; margin: 0.8rem auto 0; padding: 0 1rem; }
+.notice .banner { margin: 0; }

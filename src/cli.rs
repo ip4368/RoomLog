@@ -171,6 +171,9 @@ the commands above, and:
   church suspend <address>       Stop serving it (its data is kept)
   church resume <address>
   church delete <address> --yes  Remove it (a copy goes to DATA_DIR/trash)
+  church contacts                Each church's data-protection contact email and the
+                                 version of the terms it accepted (e.g. to tell churches
+                                 about a breach)
   migrate-all [--sample <n>] [--jobs <n>]
                                  Upgrade every church's database now, rather than on first use
 
@@ -186,6 +189,7 @@ need CONTROL_URL, CLUSTER_SECRET, and REPLICA_URL for create and import):
   cluster move <address> [--to <node>]
   cluster drain <node>           Move every church off a server (e.g. before maintenance)
   cluster undrain <node>
+  cluster contacts               As `church contacts`, from the newest copies in REPLICA_URL
 ";
 
 fn fail(msg: impl std::fmt::Display) -> ! {
@@ -569,8 +573,37 @@ fn church_admin(m: &Multi, mut args: Vec<String>) {
             let copy = m.delete(slug).unwrap_or_else(|e| fail(e));
             println!("Deleted {slug}; a copy is in {}", copy.display());
         }
-        _ => usage_error("Usage: roomlog church list|create|import|suspend|resume|delete ..."),
+        "contacts" => {
+            let rows = m.list().unwrap_or_else(|e| fail(e));
+            for r in &rows {
+                let line = m.church(r.id).map_err(|e| e.to_string()).and_then(|db| contact_line(&db.conn()));
+                println!("{:<24} {}", r.slug, line.unwrap_or_else(|e| format!("(can't read: {e})")));
+            }
+        }
+        _ => usage_error("Usage: roomlog church list|create|import|suspend|resume|delete|contacts ..."),
     }
+}
+
+/// "<contact email>  terms <version>  <name>" for `church contacts`.
+fn contact_line(conn: &rusqlite::Connection) -> Result<String, String> {
+    let p = crate::privacy::policy(conn).map_err(|e| e.to_string())?;
+    let terms = db::get_setting(conn, "terms_version").map_err(|e| e.to_string())?.unwrap_or_else(|| "-".into());
+    let name = db::get_settings(conn).map_err(|e| e.to_string())?.church_name;
+    let email = if p.contact_email.is_empty() { "(no contact email)".to_string() } else { p.contact_email };
+    Ok(format!("{email:<36} terms {terms:<8} {name}"))
+}
+
+/// Hosting for others, data must stay where the terms say: S3 copies need an
+/// explicit region (docs/gdpr-plan.md, A5). `S3_ENDPOINT` services name theirs too.
+pub fn require_region_when_hosted() -> Result<(), String> {
+    let s3 = std::env::var("REPLICA_URL").is_ok_and(|u| u.starts_with("s3://"));
+    let region = std::env::var("S3_REGION").is_ok_and(|r| !r.trim().is_empty());
+    if s3 && !region {
+        return Err("Set S3_REGION when hosting many churches, to a UK or EU region (e.g. eu-west-2), so you know \
+                    where church data is kept. For S3-compatible services, use the region they give (e.g. auto)."
+            .into());
+    }
+    Ok(())
 }
 
 fn cluster_admin(mut args: Vec<String>, rep: Option<Arc<Replicator>>) {
@@ -595,6 +628,22 @@ fn cluster_admin(mut args: Vec<String>, rep: Option<Arc<Replicator>>) {
                     (true, false) => "up",
                 };
                 println!("{:<20} {:<9} {:>6} churches  {}", n.id, state, n.churches, n.addr);
+            }
+        }
+        "contacts" => {
+            let rep = need_rep();
+            let mut map = client.map(0).unwrap_or_else(|e| fail(e));
+            map.churches.sort_by(|a, b| a.slug.cmp(&b.slug));
+            std::fs::create_dir_all(&tmp).unwrap_or_else(|e| fail(e));
+            for c in map.churches.iter().filter(|c| c.status == "active") {
+                let path = tmp.join(format!("contacts-{}.db", c.id));
+                let line = rep
+                    .restore(&crate::tenancy::replica_name(c.id), None, None, &path)
+                    .and_then(|s| s.ok_or_else(|| "no copy yet".to_string()))
+                    .and_then(|_| rusqlite::Connection::open(&path).map_err(|e| e.to_string()))
+                    .and_then(|conn| contact_line(&conn));
+                let _ = std::fs::remove_file(&path);
+                println!("{:<24} {}", c.slug.as_deref().unwrap_or("?"), line.unwrap_or_else(|e| format!("(can't read: {e})")));
             }
         }
         "list" => {

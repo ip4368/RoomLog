@@ -631,11 +631,14 @@ pub struct GroupDto {
     contact_email: String,
     #[serde(default)]
     notes: String,
+    /// The contact knows the church keeps their details (Art. 14).
+    #[serde(default)]
+    contact_informed: bool,
 }
 
 fn list_group_rows(conn: &Connection) -> rusqlite::Result<Vec<GroupDto>> {
     let mut stmt =
-        conn.prepare("SELECT id, name, contact_name, contact_phone, contact_email, notes FROM groups ORDER BY name")?;
+        conn.prepare("SELECT id, name, contact_name, contact_phone, contact_email, notes, contact_informed_at IS NOT NULL FROM groups ORDER BY name")?;
     let rows = stmt.query_map([], |r| {
         Ok(GroupDto {
             id: r.get(0)?,
@@ -644,6 +647,7 @@ fn list_group_rows(conn: &Connection) -> rusqlite::Result<Vec<GroupDto>> {
             contact_phone: r.get(3)?,
             contact_email: r.get(4)?,
             notes: r.get(5)?,
+            contact_informed: r.get(6)?,
         })
     })?;
     rows.collect()
@@ -661,6 +665,7 @@ fn clean_group(b: &GroupDto) -> Result<GroupDto, ApiError> {
         contact_phone: clean(&b.contact_phone, "Phone")?,
         contact_email: clean(&b.contact_email, "Email")?,
         notes: clean(&b.notes, "Notes")?,
+        contact_informed: b.contact_informed,
     })
 }
 
@@ -668,8 +673,9 @@ async fn create_group(_: Staff, church: Church, Json(b): Json<GroupDto>) -> ApiR
     let conn = church.conn();
     let mut g = clean_group(&b)?;
     conn.execute(
-        "INSERT INTO groups(name, contact_name, contact_phone, contact_email, notes) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![g.name, g.contact_name, g.contact_phone, g.contact_email, g.notes],
+        "INSERT INTO groups(name, contact_name, contact_phone, contact_email, notes, contact_informed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, CASE WHEN ?6 THEN ?7 END)",
+        params![g.name, g.contact_name, g.contact_phone, g.contact_email, g.notes, g.contact_informed, fmt_dt(now(&conn))],
     )?;
     g.id = conn.last_insert_rowid();
     Ok(Json(g))
@@ -680,8 +686,10 @@ async fn update_group(_: Staff, church: Church, Path(id): Path<Id>, Json(b): Jso
     let mut g = clean_group(&b)?;
     g.id = id;
     if conn.execute(
-        "UPDATE groups SET name = ?1, contact_name = ?2, contact_phone = ?3, contact_email = ?4, notes = ?5 WHERE id = ?6",
-        params![g.name, g.contact_name, g.contact_phone, g.contact_email, g.notes, id],
+        "UPDATE groups SET name = ?1, contact_name = ?2, contact_phone = ?3, contact_email = ?4, notes = ?5,
+             contact_informed_at = CASE WHEN ?7 THEN COALESCE(contact_informed_at, ?8) END
+         WHERE id = ?6",
+        params![g.name, g.contact_name, g.contact_phone, g.contact_email, g.notes, id, g.contact_informed, fmt_dt(now(&conn))],
     )? == 0
     {
         return Err(ApiError::not_found());
@@ -721,6 +729,10 @@ struct EventDto {
     /// Set (output only) when the event came from an approved room booking.
     #[serde(default)]
     booking_id: Option<Id>,
+    /// Show the name on the public calendar (otherwise "Booked"). Not sent:
+    /// shown unless the event belongs to a regular group (docs/gdpr-plan.md, E1).
+    #[serde(default)]
+    public_title: Option<bool>,
 }
 
 fn one() -> i64 {
@@ -749,6 +761,7 @@ fn event_to_dto(e: &db::EventRow) -> EventDto {
         needs: engine::to_lines(&e.needs),
         description: e.rule.describe(),
         booking_id: None,
+        public_title: Some(e.public_title),
     }
 }
 
@@ -793,6 +806,7 @@ fn save_event(conn: &mut Connection, id: Option<Id>, b: &EventDto) -> Result<Id,
     let title = b.title.trim().to_string();
     let notes = clean(&b.notes, "Notes")?;
     let (interval, nth) = (b.interval_weeks, b.nth);
+    let public_title = b.public_title.unwrap_or(b.group_id.is_none());
     let args = params![
         title,
         b.room_id,
@@ -804,7 +818,8 @@ fn save_event(conn: &mut Connection, id: Option<Id>, b: &EventDto) -> Result<Id,
         interval,
         nth,
         until,
-        notes
+        notes,
+        public_title
     ];
     let id = match id {
         Some(id) => {
@@ -812,8 +827,8 @@ fn save_event(conn: &mut Connection, id: Option<Id>, b: &EventDto) -> Result<Id,
             with_id.push(&id);
             let n = tx.execute(
                 "UPDATE events SET title=?1, room_id=?2, group_id=?3, start_date=?4, start_time=?5,
-                 duration_minutes=?6, recurrence=?7, interval_weeks=?8, nth=?9, until=?10, notes=?11
-                 WHERE id = ?12",
+                 duration_minutes=?6, recurrence=?7, interval_weeks=?8, nth=?9, until=?10, notes=?11, public_title=?12
+                 WHERE id = ?13",
                 with_id.as_slice(),
             )?;
             if n == 0 {
@@ -824,7 +839,7 @@ fn save_event(conn: &mut Connection, id: Option<Id>, b: &EventDto) -> Result<Id,
         None => {
             tx.execute(
                 "INSERT INTO events(title, room_id, group_id, start_date, start_time, duration_minutes,
-                 recurrence, interval_weeks, nth, until, notes) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                 recurrence, interval_weeks, nth, until, notes, public_title) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
                 args,
             )?;
             tx.last_insert_rowid()
@@ -1817,8 +1832,14 @@ async fn admin_check(_: Staff, church: Church, Json(b): Json<CheckIn>) -> ApiRes
 async fn public_info(church: Church) -> ApiResult<Value> {
     let conn = church.conn();
     let s = db::get_settings(&conn)?;
-    // Whether to offer organisers updates on WhatsApp.
-    Ok(Json(json!({ "church_name": s.church_name, "whatsapp": crate::whatsapp::organiser_updates_on(&conn)? })))
+    let p = crate::privacy::policy(&conn)?;
+    Ok(Json(json!({
+        "church_name": s.church_name,
+        // Whether to offer organisers updates on WhatsApp.
+        "whatsapp": crate::whatsapp::organiser_updates_on(&conn)?,
+        // For the line under contact fields on the public forms.
+        "privacy": { "retention_months": p.retention_months, "notice_url": if p.notice_url.is_empty() { "/privacy".into() } else { p.notice_url } },
+    })))
 }
 
 /// What organisers can ask for: lendable models with stock, and the kinds
@@ -2051,6 +2072,7 @@ pub fn router(state: AppState) -> Router {
         .merge(bookings::routes())
         .merge(crate::whatsapp::routes())
         .merge(crate::mydata::routes())
+        .merge(crate::privacy::routes())
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/export", get(export))
         .route("/api/rooms", get(list_rooms).post(create_room))

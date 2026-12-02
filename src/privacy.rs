@@ -26,13 +26,18 @@
 //! The church needs the organiser's details while it's holding a room or
 //! equipment for them, so those can't be paused or deleted without cancelling.
 
+use axum::extract::State;
+use axum::routing::get;
+use axum::{Json, Router};
 use rusqlite::{Connection, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::api::{ApiError, clean, now, random_token, required};
+use crate::api::{ApiError, ApiResult, AppState, clean, now, random_token, required};
+use crate::auth::{Role, Staff};
 use crate::db::fmt_dt;
 use crate::engine::Id;
+use crate::tenancy::Church;
 
 /// Shown to staff instead of a deleted organiser's name.
 pub const REMOVED: &str = "Removed";
@@ -221,4 +226,242 @@ pub fn depersonalise_loan(conn: &Connection, id: Id) -> rusqlite::Result<()> {
 /// A token nobody has, so the old status link stops working.
 fn gone_token() -> String {
     format!("gone-{}", random_token(32))
+}
+
+// ------------------------------------------------- data-protection settings
+
+/// A church's data-protection settings (Settings → Data protection), kept in
+/// `settings`. See docs/gdpr-plan.md, A1.
+#[derive(Clone, Debug, serde::Serialize, Deserialize)]
+pub struct Policy {
+    /// Who the controller is: the church's legal name. Empty: the church name.
+    #[serde(default)]
+    pub controller: String,
+    /// Where people (and the operator, about a breach) reach the church about
+    /// their data. Required when hosting many churches.
+    #[serde(default)]
+    pub contact_email: String,
+    /// A data protection officer, if the church has one.
+    #[serde(default)]
+    pub officer: String,
+    /// The church's own privacy notice, instead of the one RoomLog writes.
+    #[serde(default)]
+    pub notice_url: String,
+    /// Extra text added to RoomLog's notice (e.g. the church's charity number).
+    #[serde(default)]
+    pub notice_text: String,
+    /// Months after a request ends before the organiser's details are removed.
+    #[serde(default = "default_retention")]
+    pub retention_months: i64,
+    /// Months the activity log is kept.
+    #[serde(default = "default_retention")]
+    pub audit_months: i64,
+}
+
+fn default_retention() -> i64 {
+    12
+}
+
+pub const RETENTION_RANGE: std::ops::RangeInclusive<i64> = 1..=72;
+pub const AUDIT_RANGE: std::ops::RangeInclusive<i64> = 6..=36;
+
+const POLICY_KEYS: [&str; 7] =
+    ["dp_controller", "dp_contact_email", "dp_officer", "dp_notice_url", "dp_notice_text", "retention_months", "audit_months"];
+
+pub fn policy(conn: &Connection) -> rusqlite::Result<Policy> {
+    let get = |k: &str| crate::db::get_setting(conn, k).map(Option::unwrap_or_default);
+    let months = |k: &str, range: std::ops::RangeInclusive<i64>| -> rusqlite::Result<i64> {
+        Ok(get(k)?.parse().ok().filter(|m| range.contains(m)).unwrap_or(12))
+    };
+    Ok(Policy {
+        controller: get(POLICY_KEYS[0])?,
+        contact_email: get(POLICY_KEYS[1])?,
+        officer: get(POLICY_KEYS[2])?,
+        notice_url: get(POLICY_KEYS[3])?,
+        notice_text: get(POLICY_KEYS[4])?,
+        retention_months: months(POLICY_KEYS[5], RETENTION_RANGE)?,
+        audit_months: months(POLICY_KEYS[6], AUDIT_RANGE)?,
+    })
+}
+
+/// Checks and saves the settings. `hosted`: a contact email is required.
+pub fn save_policy(conn: &Connection, p: &Policy, hosted: bool) -> Result<Policy, ApiError> {
+    let email = clean(&p.contact_email, "Contact email")?;
+    if hosted && email.is_empty() {
+        return Err(ApiError::bad("Give an email address people can write to about their data"));
+    }
+    if !email.is_empty() && !email.contains('@') {
+        return Err(ApiError::bad("The contact email doesn't look right"));
+    }
+    let url = clean(&p.notice_url, "Privacy notice address")?;
+    if !url.is_empty() && !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err(ApiError::bad("The privacy notice address must start with https://"));
+    }
+    if !RETENTION_RANGE.contains(&p.retention_months) {
+        return Err(ApiError::bad("Keep organisers' details for 1 to 72 months"));
+    }
+    if !AUDIT_RANGE.contains(&p.audit_months) {
+        return Err(ApiError::bad("Keep the activity log for 6 to 36 months"));
+    }
+    let values = [
+        clean(&p.controller, "Organisation name")?,
+        email,
+        clean(&p.officer, "Data protection officer")?,
+        url,
+        clean(&p.notice_text, "Extra text")?,
+        p.retention_months.to_string(),
+        p.audit_months.to_string(),
+    ];
+    for (k, v) in POLICY_KEYS.iter().zip(values) {
+        crate::db::set_setting(conn, k, &v)?;
+    }
+    Ok(policy(conn)?)
+}
+
+/// The privacy notice RoomLog writes for a church (`/privacy`), as sections of
+/// paragraphs. Keep it true to what RoomLog does (docs/gdpr-plan.md, A2).
+pub fn notice(conn: &Connection, hosted: bool) -> rusqlite::Result<Value> {
+    let p = policy(conn)?;
+    let church = crate::db::get_settings(conn)?.church_name;
+    let who = if p.controller.is_empty() { church.clone() } else { p.controller.clone() };
+    let months = p.retention_months;
+    let contact = if p.contact_email.is_empty() {
+        format!("Ask {church}'s office.")
+    } else {
+        format!("Email {}.", p.contact_email)
+    };
+    let mut sections = vec![
+        json!({ "heading": "Who we are", "paragraphs": [
+            format!("{who} decides how the details on this site are used (we are the \"controller\"). {contact}"),
+            if p.officer.is_empty() { String::new() } else { format!("Our data protection officer: {}.", p.officer) },
+        ]}),
+        json!({ "heading": "What we collect, and why", "paragraphs": [
+            "When you ask to book a room or borrow equipment: your name, organisation, email or phone number, the \
+             event, the dates, what you need and any notes. We use them to decide your request, keep the room or \
+             equipment for you, and get in touch about it. That's a step towards an agreement with you, which is our \
+             lawful basis.",
+            "For the church's regular groups: the name, phone and email of each group's contact, so we can arrange \
+             rooms and equipment with them. That rests on our legitimate interest in running the church's rooms.",
+            "For staff: name, username, email, phone, role and login sessions, so they can use this site, and a log \
+             of what accounts do (logins, changes to settings and accounts, downloads), to keep the site secure.",
+            "Please don't put health or other sensitive details in notes. We don't need them.",
+        ]}),
+        json!({ "heading": "Who sees it", "paragraphs": [
+            "Staff who handle room bookings see the details of room requests; staff who handle equipment see the \
+             details of loan requests and the regular groups' contacts; our administrators see everything. We don't \
+             sell your details or share them for marketing.",
+            "The public calendar shows a booked room as \"Booked\" unless you chose to show your event's name. If we \
+             need to ask a regular group to manage with less equipment for your event, we tell them your \
+             organisation's name and the dates, not your contact details.",
+        ]}),
+        json!({ "heading": "How long we keep it", "paragraphs": [
+            format!("Your name, contact details and notes are removed {months} months after your request ends \
+                     (whether it went ahead, was declined or was cancelled). We keep a record that the room or \
+                     equipment was used, without anything about you."),
+            "Backup copies are kept for up to 30 days, and anything deleted is deleted again if a backup is ever \
+             restored.".to_string(),
+        ]}),
+        json!({ "heading": "Your rights, and how to use them", "paragraphs": [
+            "Every request has a private link (shown when you send it). There you can see the details we hold, \
+             correct them, download them, pause the request so we can't see your details for now, or delete them.",
+            format!("If you've lost the link, or you're a group contact or member of staff, {}", if p.contact_email.is_empty() {
+                format!("ask {church}'s office.")
+            } else {
+                format!("email {}. We reply within a month.", p.contact_email)
+            }),
+            "You can complain to your data protection authority: in the UK the Information Commissioner's Office \
+             (ico.org.uk), in the EU the authority in your country.".to_string(),
+        ]}),
+        json!({ "heading": "Cookies and storage", "paragraphs": [
+            "Staff get one cookie that keeps them logged in. Your browser remembers the links to requests you sent \
+             from it, and calendar preferences, on your device only; the home page has a button to forget them. \
+             There are no analytics, adverts or trackers.",
+        ]}),
+    ];
+    let operator = std::env::var("OPERATOR_NAME").ok().filter(|v| !v.trim().is_empty());
+    if hosted {
+        let text = match (&operator, std::env::var("OPERATOR_PRIVACY_URL").ok().filter(|v| !v.trim().is_empty())) {
+            (Some(o), Some(u)) => format!("This site is run for us by {o}, who stores the details on our behalf and only as we instruct ({u})."),
+            (Some(o), None) => format!("This site is run for us by {o}, who stores the details on our behalf and only as we instruct."),
+            _ => "This site is run for us by a hosting provider, who stores the details on our behalf and only as we instruct.".into(),
+        };
+        sections.push(json!({ "heading": "Where it's kept", "paragraphs": [text,
+            "The details are kept in the UK or the European Union."] }));
+    }
+    if !p.notice_text.is_empty() {
+        sections.push(json!({ "heading": "More from us", "paragraphs": [p.notice_text] }));
+    }
+    for s in &mut sections {
+        if let Some(ps) = s["paragraphs"].as_array_mut() {
+            ps.retain(|v| v.as_str().is_some_and(|t| !t.is_empty()));
+        }
+    }
+    Ok(json!({ "church_name": church, "controller": who, "url": p.notice_url, "sections": sections }))
+}
+
+// ---------------------------------------------------------------- handlers
+
+/// Hosting many churches (multi or cluster): the operator is a processor.
+pub fn hosted(st: &AppState) -> bool {
+    st.store.platform().is_some()
+}
+
+async fn get_policy(_: Staff, church: Church) -> ApiResult<Policy> {
+    Ok(Json(policy(&church.conn())?))
+}
+
+async fn put_policy(State(st): State<AppState>, staff: Staff, church: Church, Json(b): Json<Policy>) -> ApiResult<Policy> {
+    staff.require(Role::Admin)?;
+    Ok(Json(save_policy(&church.conn(), &b, hosted(&st))?))
+}
+
+async fn public_notice(State(st): State<AppState>, church: Church) -> ApiResult<Value> {
+    Ok(Json(notice(&church.conn(), hosted(&st))?))
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/settings/data-protection", get(get_policy).put(put_policy))
+        .route("/api/public/privacy", get(public_notice))
+        .route("/api/terms/accept", axum::routing::post(post_accept_terms))
+}
+
+// -------------------------------------------------------- terms and the DPA
+
+/// The version of the operator's terms of service and data processing
+/// agreement (docs/legal/terms.md, dpa.md). Raise it when they change: every
+/// hosted church's admins are then asked to accept the new version.
+pub const TERMS_VERSION: &str = "2026-12";
+
+/// Where the operator publishes its documents, for links (`OPERATOR_*_URL`).
+pub fn operator_links() -> Value {
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    json!({
+        "name": env("OPERATOR_NAME"),
+        "terms_url": env("OPERATOR_TERMS_URL"),
+        "dpa_url": env("OPERATOR_DPA_URL"),
+        "privacy_url": env("OPERATOR_PRIVACY_URL"),
+    })
+}
+
+/// Records that `by` accepted the current terms and DPA for the church.
+pub fn accept_terms(conn: &Connection, by: &str) -> rusqlite::Result<()> {
+    crate::db::set_setting(conn, "terms_version", TERMS_VERSION)?;
+    crate::db::set_setting(conn, "terms_accepted_by", by)?;
+    crate::db::set_setting(conn, "terms_accepted_at", &fmt_dt(chrono::Utc::now().naive_utc()))
+}
+
+/// The terms an admin of a hosted church still has to accept, if any.
+pub fn terms_to_accept(conn: &Connection) -> rusqlite::Result<Option<Value>> {
+    let accepted = crate::db::get_setting(conn, "terms_version")?.unwrap_or_default();
+    Ok((accepted != TERMS_VERSION).then(|| json!({ "version": TERMS_VERSION, "links": operator_links() })))
+}
+
+async fn post_accept_terms(State(st): State<AppState>, staff: Staff, church: Church) -> ApiResult<Value> {
+    staff.require(Role::Admin)?;
+    if !hosted(&st) {
+        return Err(ApiError::not_found());
+    }
+    accept_terms(&church.conn(), &format!("{} ({})", staff.display_name, staff.username))?;
+    Ok(Json(json!({ "ok": true })))
 }

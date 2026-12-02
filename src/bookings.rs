@@ -6,7 +6,7 @@
 //! on the schedule like any other event. Approval re-checks for clashes while
 //! holding the database lock, so two approvals can't both take the same slot.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use axum::extract::{Path, Query};
 use axum::routing::{get, post, put};
@@ -446,15 +446,20 @@ fn check_clashes(conn: &Connection, room_id: Id, rule: &Rule, exclude_event: Opt
 
 /// Title the public may see for an occupied slot: church events by name;
 /// external bookings only if the organiser chose to show it.
-fn public_title(event_id: Id, title: &str, booked: &HashMap<Id, (Id, bool)>) -> String {
+/// What the public sees of an event's name: an approved booking's follows
+/// the organiser's choice, a church event its own setting.
+fn public_title(event_id: Id, title: &str, booked: &HashMap<Id, (Id, bool)>, private: &HashSet<Id>) -> String {
     match booked.get(&event_id) {
         Some((_, false)) => "Booked".into(),
-        _ => title.to_string(),
+        Some((_, true)) => title.to_string(),
+        None if private.contains(&event_id) => "Booked".into(),
+        None => title.to_string(),
     }
 }
 
 fn public_check_json(conn: &Connection, check: &ClashCheck) -> Result<Value, ApiError> {
     let booked = db::booked_events(conn)?;
+    let private = db::private_events(conn)?;
     let clashes: Vec<Value> = check
         .clashes
         .iter()
@@ -463,7 +468,7 @@ fn public_check_json(conn: &Connection, check: &ClashCheck) -> Result<Value, Api
                 "start": c.start,
                 "end": c.end,
                 "with": c.with.iter().map(|b| json!({
-                    "title": public_title(b.event_id, &b.title, &booked),
+                    "title": public_title(b.event_id, &b.title, &booked, &private),
                     "start": b.start,
                     "end": b.end,
                 })).collect::<Vec<_>>(),
@@ -602,6 +607,10 @@ pub(crate) struct ApproveIn {
     /// …or create one from the organiser's details (reused if the name exists).
     #[serde(default)]
     create_group: bool,
+    /// The organiser agreed to be the new group's contact: their details are
+    /// then used for something new (Art. 5(1)(b), 14). Required with `create_group`.
+    #[serde(default)]
+    contact_agreed: bool,
     /// Approve even though some dates overlap something already in the room.
     #[serde(default)]
     force: bool,
@@ -635,6 +644,11 @@ pub(crate) fn approve_booking(conn: &mut Connection, id: Id, b: &ApproveIn, by: 
         return Err(ApiError::conflict("Every date clashes, so there is nothing left to approve", None));
     }
 
+    if b.create_group && !b.contact_agreed {
+        return Err(ApiError::bad(
+            "Check with the organiser that they're happy to be the group's contact first: their details will be kept for that",
+        ));
+    }
     let tx = conn.transaction()?;
     let group_id = if b.create_group {
         let name = if bk.organisation.is_empty() { bk.organiser_name.clone() } else { bk.organisation.clone() };
@@ -642,8 +656,9 @@ pub(crate) fn approve_booking(conn: &mut Connection, id: Id, b: &ApproveIn, by: 
             Some(g) => Some(g),
             None => {
                 tx.execute(
-                    "INSERT INTO groups(name, contact_name, contact_phone, contact_email, notes) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![name, bk.organiser_name, bk.phone, bk.email, format!("Created from room booking #{id}")],
+                    "INSERT INTO groups(name, contact_name, contact_phone, contact_email, notes, contact_informed_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![name, bk.organiser_name, bk.phone, bk.email, format!("Created from room booking #{id}"), fmt_dt(now(&tx))],
                 )?;
                 Some(tx.last_insert_rowid())
             }
@@ -911,11 +926,12 @@ async fn public_availability(church: Church, Query(q): Query<AvailabilityQuery>)
         .map(|r| r.map(|id| (id, ())))
         .collect::<Result<_, _>>()?;
     let booked = db::booked_events(&conn)?;
+    let private = db::private_events(&conn)?;
     let busy: Vec<Value> = db::expand_occurrences(&conn, &window)?
         .into_iter()
         .filter(|o| !o.cancelled && bookable.contains_key(&o.room_id))
         .map(|o| json!({ "room_id": o.room_id, "start": o.start, "end": o.end,
-                         "title": public_title(o.event_id, &o.title, &booked) }))
+                         "title": public_title(o.event_id, &o.title, &booked, &private) }))
         .collect();
     Ok(Json(json!({ "from": from, "days": days, "now": now(&conn), "busy": busy })))
 }

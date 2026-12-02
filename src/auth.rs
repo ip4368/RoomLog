@@ -315,12 +315,19 @@ async fn logout(State(st): State<AppState>, church: Church, headers: HeaderMap) 
     Ok(resp)
 }
 
-async fn me(staff: Staff, church: Church) -> ApiResult<Value> {
+async fn me(State(st): State<AppState>, staff: Staff, church: Church) -> ApiResult<Value> {
     let conn = church.conn();
+    let hosted = crate::privacy::hosted(&st);
+    let dp = crate::privacy::policy(&conn)?;
     let count = |sql: &str| -> rusqlite::Result<i64> { conn.query_row(sql, [], |r| r.get(0)) };
     let (phone, whatsapp, email): (String, bool, String) = conn
         .query_row("SELECT phone, whatsapp, email FROM users WHERE id = ?1", [staff.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
     Ok(Json(json!({
+        "hosted": hosted,
+        // Hosted churches must say where people write about their data (docs/gdpr-plan.md, A1).
+        "needs_dp_contact": hosted && staff.has(Role::Admin) && dp.contact_email.is_empty(),
+        // New terms of service / DPA for the church to accept (docs/gdpr-plan.md, A3).
+        "terms_to_accept": if hosted && staff.has(Role::Admin) { crate::privacy::terms_to_accept(&conn)? } else { None },
         "email": email,
         "phone": phone,
         "whatsapp": whatsapp,

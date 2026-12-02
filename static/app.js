@@ -203,7 +203,18 @@ function showNav(path) {
   const nav = document.getElementById('nav');
   const isAdmin = path.startsWith('/admin') && path !== '/admin/login' && !!me;
   nav.hidden = !isAdmin;
+  const notice = document.getElementById('notice');
+  notice.replaceChildren();
+  notice.hidden = true;
   if (!isAdmin) return;
+  // Things an admin must do (docs/gdpr-plan.md, A1, A3).
+  const todo = [];
+  if (me.needs_dp_contact) todo.push(h('span', {}, 'Add a contact email for data protection questions. ', h('a', { href: '/admin/settings#data-protection', 'data-link': true }, 'Settings')));
+  if (me.terms_to_accept) todo.push(termsBanner(me.terms_to_accept));
+  if (todo.length) {
+    notice.hidden = false;
+    notice.replaceChildren(h('div', { class: 'banner warn' }, todo.map((t) => h('p', {}, t))));
+  }
   nav.replaceChildren(...ADMIN_NAV.filter(([, , role]) => !role || hasRole(role)).map(([href, label, , countKey]) => {
     const count = countKey ? me[countKey] : 0;
     return h('a', { href, 'data-link': true, class: path.startsWith(href) ? 'active' : '' },
@@ -218,6 +229,7 @@ async function route() {
   const path = location.pathname.replace(/\/+$/, '') || '/';
   const m = (re) => path.match(re);
   let r;
+  document.getElementById('footer').hidden = site !== 'church';
   if (site !== 'church') return pagePlatform();
   try {
     // Refresh who is logged in (and pending counts) on every console page.
@@ -227,6 +239,7 @@ async function route() {
     if (path === '/request') return await pageRequestForm();
     if (path === '/rooms') return await pageCalendar(false);
     if (path === '/book') return await pageBookRoom();
+    if (path === '/privacy') return await pagePrivacy();
     if ((r = m(/^\/booking\/([A-Za-z0-9]+)$/))) return await pageBookingStatus(r[1]);
     if ((r = m(/^\/status\/([A-Za-z0-9]+)$/))) return await pageStatus(r[1]);
     if (path === '/admin/login') return pageLogin();
@@ -266,11 +279,14 @@ let site = 'church';
 let platform = null;
 /** Whether the forms offer organisers updates on WhatsApp. */
 let publicWhatsApp = false;
+/** How long organisers' details are kept, and where the privacy notice is. */
+let publicPrivacy = { retention_months: 12, notice_url: '/privacy' };
 async function loadInfo() {
   try {
     const info = await GET('/api/public/info');
     churchName = info.church_name;
     publicWhatsApp = !!info.whatsapp;
+    if (info.privacy) publicPrivacy = info.privacy;
     document.getElementById('brand-name').textContent = churchName;
   } catch (e) {
     if (e.status !== 404) return; // offline
@@ -323,6 +339,9 @@ function pagePlatform() {
   const zones = typeof Intl.supportedValuesOf === 'function' ? Intl.supportedValuesOf('timeZone') : [];
   const zone = h('input', { value: Intl.DateTimeFormat().resolvedOptions().timeZone || '', list: 'signup-zones', autocomplete: 'off' });
   const demo = h('input', { type: 'checkbox' });
+  const accept = h('input', { type: 'checkbox', required: true });
+  const op = platform.operator || {};
+  const doc = (url, label) => (url ? h('a', { href: url, target: '_blank' }, label) : label);
   const btn = h('button', { class: 'primary', type: 'submit' }, 'Create our RoomLog');
   const form = h('form', { class: 'card', style: 'max-width:520px;margin:0 auto' },
     h('h2', {}, 'Set up your church'),
@@ -333,15 +352,19 @@ function pagePlatform() {
     h('datalist', { id: 'signup-zones' }, zones.map((z) => h('option', { value: z }))),
     h('h2', {}, 'Your admin account'),
     field('Your name', yourName, { required: true }),
-    field('Email', email),
+    field('Email', email, { required: true, hint: 'Also where people (and we) can reach your church about data protection. You can change it later.' }),
     field('Username', username, { required: true }),
     field('Password', password, { required: true, hint: 'At least 8 characters.' }),
     h('label', { class: 'check' }, demo, ' Start with sample rooms, equipment and events to try it out'),
+    h('label', { class: 'check' }, accept, ' On behalf of the church, I accept the ', doc(op.terms_url, 'terms of service'),
+      ' and the ', doc(op.dpa_url, 'data processing agreement'), ` (version ${platform.terms_version}).`),
+    op.privacy_url ? h('p', { class: 'muted small' }, 'How we use your details: ', doc(op.privacy_url, 'privacy notice'), '.') : null,
     btn);
   form.addEventListener('submit', busy(btn, async () => {
     const r = await POST('/api/platform/signup', {
       church_name: churchNameInput.value, address: address.value, your_name: yourName.value, email: email.value,
       username: username.value, password: password.value, time_zone: zone.value.trim(), demo: demo.checked,
+      accept_terms: accept.checked,
     });
     const login = `${location.protocol}//${r.host}/admin/login`;
     render(intro, h('div', { class: 'card', style: 'max-width:520px;margin:0 auto' },
@@ -697,6 +720,7 @@ async function pageRequestForm() {
       field('Organisation / group', f.organisation),
       field('Email', f.email, { hint: 'Email or phone required' }),
       field('Phone', f.phone)),
+    privacyLine(),
     wa.el,
     h('h2', {}, 'Your event'),
     h('div', { class: 'grid' },
@@ -707,7 +731,7 @@ async function pageRequestForm() {
       field('Return to church', f.return_at, { required: true })),
     h('h2', {}, 'Equipment'),
     catalog.models.length ? [h('p', { class: 'muted small' }, ANY_HINT), items.el] : h('p', { class: 'muted' }, 'No equipment is currently listed for loan.'),
-    h('div', { class: 'field', style: 'margin-top:1rem' }, h('label', {}, 'Notes'), f.notes),
+    field('Notes', f.notes, { hint: "Please don't include health or other sensitive details." }),
     result,
     h('div', { class: 'row' }, checkBtn, submitBtn));
   form.addEventListener('submit', busy(submitBtn, async () => {
@@ -771,6 +795,29 @@ async function pageStatus(token) {
   );
 }
 
+
+/** Under the contact fields of the public forms: what happens to them (Art. 13). */
+function privacyLine() {
+  const m = publicPrivacy.retention_months;
+  return h('p', { class: 'muted small' },
+    `${churchName} uses these details to handle your request, and removes them ${m} month${m === 1 ? '' : 's'} after it ends. You can see, correct, download, pause or delete them from your request's page. `,
+    h('a', { href: publicPrivacy.notice_url, target: publicPrivacy.notice_url.startsWith('/') ? null : '_blank', 'data-link': publicPrivacy.notice_url.startsWith('/') ? true : null }, 'Privacy notice'));
+}
+
+/** The church's privacy notice: its own page, or the one RoomLog writes. */
+async function pagePrivacy() {
+  const n = await GET('/api/public/privacy');
+  if (n.url) {
+    render(h('h1', {}, 'Privacy notice'), h('div', { class: 'card' },
+      h('p', {}, `${n.church_name}'s privacy notice is on its own website.`),
+      h('a', { class: 'btn primary', href: n.url }, 'Read the privacy notice')));
+    return;
+  }
+  render(
+    h('h1', {}, `Privacy notice: ${n.church_name}`),
+    n.sections.map((s) => h('div', { class: 'card' }, h('h2', {}, s.heading), s.paragraphs.map((p) => h('p', {}, p)))),
+  );
+}
 
 // ------------------------------------------------------------ room booking
 
@@ -900,7 +947,7 @@ function bookingForm(rooms, initial = {}, { staff = false } = {}) {
       h('p', { class: 'muted small' }, 'Say what you would like to use, so the AV team keeps it in the room for you.'),
       equipment,
       h('label', { class: 'check', style: 'margin-top:0.6rem' }, f.av_support, 'We would like someone from the AV team to help'),
-      field('Notes', f.notes)),
+      field('Notes', f.notes, { hint: "Please don't include health or other sensitive details." })),
     h('div', { class: 'card' },
       h('h2', {}, staff ? 'Organiser' : 'About you'),
       h('div', { class: 'grid' },
@@ -908,6 +955,7 @@ function bookingForm(rooms, initial = {}, { staff = false } = {}) {
         field('Organisation / group', f.organisation),
         field('Email', f.email, { hint: staff ? null : 'Email or phone required' }),
         field('Phone', f.phone)),
+      staff ? null : privacyLine(),
       wa.el,
       h('label', { class: 'check' }, f.public_title, 'Show the event name on the public calendar (otherwise it shows as "Booked")')));
   return { el, payload, result };
@@ -1145,7 +1193,7 @@ async function pageBooking(id) {
 
   const message = h('textarea', { placeholder: 'Shown to the organiser on their status page' });
   message.value = b.message_to_organiser;
-  const notes = h('textarea', { placeholder: 'Private notes' });
+  const notes = h('textarea', { placeholder: "Private notes. Don't record health or other sensitive details." });
   notes.value = b.admin_notes;
   const saveNotes = h('button', { class: 'small' }, 'Save notes');
   saveNotes.addEventListener('click', busy(saveNotes, async () => {
@@ -1172,9 +1220,17 @@ async function pageBooking(id) {
     groups.map((g) => h('option', { value: g.id }, g.name)));
   const existing = groups.find((g) => g.name === (b.organisation || b.organiser_name));
   groupSel.value = existing ? existing.id : b.recurrence === 'none' ? '' : 'new';
+  // Their details would be kept for something new, so they must agree (docs/gdpr-plan.md, E3).
+  const agreed = h('input', { type: 'checkbox' });
+  const agreedRow = h('label', { class: 'check' }, agreed,
+    `${b.organiser_name} has agreed to be this group's contact (their name, phone and email are kept for that)`);
+  const showAgreed = () => { agreedRow.hidden = groupSel.value !== 'new'; };
+  groupSel.addEventListener('change', showAgreed);
+  showAgreed();
   const approveBody = (extra) => ({
     ...extra, message: message.value,
-    create_group: groupSel.value === 'new', group_id: groupSel.value && groupSel.value !== 'new' ? +groupSel.value : null,
+    create_group: groupSel.value === 'new', contact_agreed: agreed.checked,
+    group_id: groupSel.value && groupSel.value !== 'new' ? +groupSel.value : null,
   });
 
   const clashCount = d.clashes.length;
@@ -1266,7 +1322,7 @@ async function pageBooking(id) {
       h('p', {}, 'Talk to the AV team before approving, or approve with less equipment.')) : null,
 
     canEdit ? h('div', { class: 'card' },
-      b.status === 'pending' ? field('Regular group for this booking', groupSel, { hint: 'Used to contact them if the AV team needs to borrow equipment they use. Repeat hirers usually get their own group.' }) : null,
+      b.status === 'pending' ? [field('Regular group for this booking', groupSel, { hint: 'Used to contact them if the AV team needs to borrow equipment they use. Repeat hirers usually get their own group.' }), agreedRow] : null,
       field('Message to organiser', message),
       field('Private notes', notes),
       saveNotes) : needsRoleNote('bookings'),
@@ -1293,7 +1349,8 @@ function collectAsks(ev) {
 
 function contactMessage(group, asks, refs, ctx) {
   const hi = group && group.contact_name ? `Hi ${group.contact_name.split(' ')[0]},` : 'Hi,';
-  const who = ctx.loan ? `${ctx.loan.organisation || ctx.loan.organiser_name}${ctx.loan.event_name ? ` (${ctx.loan.event_name})` : ''}` : 'An external event';
+  // Only the organisation, never the organiser's own name (docs/gdpr-plan.md, G19).
+  const who = ctx.loan && ctx.loan.organisation ? ctx.loan.organisation : 'An outside event';
   const lines = asks.map((a) => `• ${fmtDT(a.start)} ${refs.events[a.event_id] || ''} in ${roomName(refs, a.room_id)}: ${a.reduce_to} × ${nodeName(refs, a)} instead of the usual ${a.normally}`);
   const period = ctx.loan ? ` from ${fmtDT(ctx.loan.pickup_at)} to ${fmtDT(ctx.loan.return_at)}` : '';
   return `${hi}\n\n${who} has asked to borrow some of the church's AV equipment${period}. To make it work, could ${group ? group.name : 'your group'} manage with a bit less on:\n\n${lines.join('\n')}\n\nIf that's not possible, no problem, just let me know. Thanks!\n\n${churchName} AV team`;
@@ -1540,7 +1597,7 @@ async function pageLoan(id) {
 
   const message = h('textarea', { placeholder: 'Shown to the organiser on their status page' });
   message.value = loan.message_to_organiser;
-  const notes = h('textarea', { placeholder: 'Private notes' });
+  const notes = h('textarea', { placeholder: "Private notes. Don't record health or other sensitive details." });
   notes.value = loan.admin_notes;
   const saveBtn = h('button', { class: 'small' }, 'Save notes');
   saveBtn.addEventListener('click', busy(saveBtn, async () => {
@@ -2004,17 +2061,29 @@ async function pageGroups() {
   simpleCrud({
     title: 'Regular groups', rowLabel: 'group', endpoint: '/api/groups', items: await GET('/api/groups'),
     intro: 'Groups that use the church regularly, and who to contact if they need to make do with less.',
-    blank: { name: '', contact_name: '', contact_phone: '', contact_email: '', notes: '' },
+    blank: { name: '', contact_name: '', contact_phone: '', contact_email: '', notes: '', contact_informed: false },
     columns: [
       { label: 'Group', key: 'name' }, { label: 'Point of contact', key: 'contact_name' },
-      { label: 'Phone', key: 'contact_phone' }, { label: 'Email', key: 'contact_email' }],
+      { label: 'Phone', key: 'contact_phone' }, { label: 'Email', key: 'contact_email' },
+      { label: 'Told', key: 'contact_informed', render: (g) => (g.contact_name ? (g.contact_informed ? 'Yes' : 'Not yet') : '') }],
     fields: [
       { key: 'name', label: 'Group name', required: true },
       { key: 'contact_name', label: 'Point of contact' },
       { key: 'contact_phone', label: 'Phone', type: 'tel' },
       { key: 'contact_email', label: 'Email', type: 'email' },
-      { key: 'notes', label: 'Notes', type: 'textarea' }],
+      { key: 'notes', label: 'Notes', type: 'textarea', hint: "Don't record health or other sensitive details here." },
+      { key: 'contact_informed', label: 'The contact knows we keep these details to arrange rooms and equipment with them', type: 'checkbox' }],
   });
+  const tell = h('button', { class: 'small' }, 'Copy a message telling a contact');
+  tell.addEventListener('click', () => copyText(groupContactNotice()));
+  $app().insertBefore(h('div', { class: 'banner info' },
+    "Let each group's contact know we keep their details (it's the law).",
+    h('p', {}, 'Send them this message, then tick "The contact knows" on their group. ', tell)), $app().children[2] || null);
+}
+
+/** What a group's contact is told about their details being kept (Art. 14). */
+function groupContactNotice() {
+  return `Hi,\n\nYou're the contact for your group at ${churchName}. So that we can arrange rooms and equipment with you, we keep your name, phone number and email address in RoomLog, our room booking system. Staff who look after rooms and equipment can see them. We keep them while you're the group's contact, and you can ask us to correct or remove them at any time. More: ${location.origin}/privacy\n\nThanks!\n${churchName}`;
 }
 
 async function pageEvents() {
@@ -2051,8 +2120,13 @@ async function pageEvents() {
     const nth = h('select', {}, [[1, '1st'], [2, '2nd'], [3, '3rd'], [4, '4th'], [5, '5th'], [-1, 'last']].map(([v, l]) => h('option', { value: v }, `${l} of the month`)));
     nth.value = ev.nth;
     const until = h('input', { type: 'date', value: ev.until || '' });
-    const notes = h('textarea');
+    const notes = h('textarea', { placeholder: "Don't record health or other sensitive details here" });
     notes.value = ev.notes || '';
+    // A group's name can say a lot about people (e.g. a support group), so
+    // new events of a regular group show as "Booked" unless staff choose otherwise.
+    const isNewEvent = !ev.id;
+    const publicTitle = h('input', { type: 'checkbox', checked: isNewEvent ? !ev.group_id : ev.public_title !== false });
+    if (isNewEvent) group.addEventListener('change', () => { publicTitle.checked = !group.value; });
     const needs = itemsEditor({ kinds, models: equipment }, ev.needs.length ? ev.needs : []);
     const recFields = h('div', { class: 'grid' });
     const updateRec = () => {
@@ -2084,6 +2158,8 @@ async function pageEvents() {
       h('p', { class: 'muted small' }, 'Only equipment from this room counts for this event. Choose a kind marked "(any)" when any model will do, so the AV team can lend whichever is spare.'),
       needs.el,
       h('div', { class: 'field', style: 'margin-top:1rem' }, h('label', {}, 'Notes'), notes),
+      ev.booking_id ? null : h('label', { class: 'check' }, publicTitle,
+        'Show the name on the public calendar (otherwise it shows "Booked"). Leave it off for anything sensitive, e.g. a support group.'),
       h('div', { class: 'row' }, save, h('button', { type: 'button', onclick: () => editor.replaceChildren() }, 'Cancel'),
         isNew || ev.booking_id ? null : h('span', { class: 'spacer' }),
         isNew || ev.booking_id ? null : h('button', { type: 'button', class: 'danger', onclick: busy(null, async () => {
@@ -2102,6 +2178,7 @@ async function pageEvents() {
         start_date: date.value, start_time: time.value, duration_minutes: duration,
         recurrence: rec.value, interval_weeks: +interval.value, nth: +nth.value,
         until: rec.value === 'none' ? null : until.value || null, notes: notes.value, needs: needs.get(),
+        public_title: publicTitle.checked,
       };
       const res = isNew ? await POST('/api/events', body) : await PUT(`/api/events/${ev.id}`, body);
       toast('Saved');
@@ -2174,6 +2251,7 @@ async function pageSettings() {
     h('h1', {}, 'Settings'),
     accountCard(),
     form,
+    await dataProtectionCard(isAdmin),
     isAdmin ? whatsappCard() : null,
     dataCard,
     h('div', { class: 'card' }, h('h2', {}, 'Links for organisers'),
@@ -2183,6 +2261,60 @@ async function pageSettings() {
           h('button', { class: 'small', onclick: () => copyText(link) }, 'Copy'));
       })),
   );
+}
+
+/** New terms of service / DPA for a hosted church's admin to accept (docs/gdpr-plan.md, A3). */
+function termsBanner(t) {
+  const links = t.links || {};
+  const doc = (url, label) => (url ? h('a', { href: url, target: '_blank' }, label) : label);
+  const btn = h('button', { class: 'small' }, 'Accept for the church');
+  btn.addEventListener('click', busy(btn, async () => {
+    await POST('/api/terms/accept');
+    me.terms_to_accept = null;
+    toast('Thank you');
+    route();
+  }));
+  return h('span', {}, 'Please accept the ', doc(links.terms_url, 'terms of service'), ' and ',
+    doc(links.dpa_url, 'data processing agreement'), ` (version ${t.version}) on behalf of the church. `, btn);
+}
+
+/** Settings → Data protection (docs/gdpr-plan.md, A1). */
+async function dataProtectionCard(isAdmin) {
+  const p = await GET('/api/settings/data-protection');
+  const input = (v, attrs = {}) => h('input', { value: v ?? '', disabled: !isAdmin, ...attrs });
+  const f = {
+    controller: input(p.controller, { placeholder: churchName }),
+    contact_email: input(p.contact_email, { type: 'email', placeholder: 'e.g. office@church.org' }),
+    officer: input(p.officer, { placeholder: 'If you have one' }),
+    notice_url: input(p.notice_url, { type: 'url', placeholder: 'https://… (leave empty to use the one RoomLog writes)' }),
+    notice_text: h('textarea', { disabled: !isAdmin, placeholder: 'e.g. Registered charity number 1234567' }),
+    retention_months: input(p.retention_months, { type: 'number', min: 1, max: 72 }),
+    audit_months: input(p.audit_months, { type: 'number', min: 6, max: 36 }),
+  };
+  f.notice_text.value = p.notice_text;
+  const save = h('button', { class: 'primary', type: 'submit' }, 'Save');
+  const form = h('form', { class: 'card', id: 'data-protection' },
+    h('h2', {}, 'Data protection'),
+    h('p', { class: 'muted' }, 'The church decides how people\'s details are used, and RoomLog does the rest: a privacy notice, removing details when they\'re no longer needed, and letting people see, correct, download, pause and delete their own.'),
+    h('div', { class: 'grid' },
+      field('Organisation name', f.controller, { hint: 'Your legal name, if it differs from the church name' }),
+      field('Contact email for data questions', f.contact_email, { required: me.hosted, hint: 'Shown in the privacy notice. Whoever hosts RoomLog also uses it to reach you.' }),
+      field('Data protection officer', f.officer),
+      field('Your own privacy notice', f.notice_url)),
+    field('Extra text for the privacy notice', f.notice_text),
+    h('div', { class: 'grid' },
+      field("Remove organisers' details after (months)", f.retention_months, { hint: 'After the request ends. The record that a room or equipment was used is kept, without anyone\'s details.' }),
+      field('Keep the activity log for (months)', f.audit_months)),
+    h('p', {}, h('a', { href: '/privacy', target: '_blank' }, 'See the privacy notice')),
+    isAdmin ? save : needsRoleNote('admin'));
+  form.addEventListener('submit', busy(save, async () => {
+    const body = Object.fromEntries(Object.entries(f).map(([k, el]) => [k, el.type === 'number' ? +el.value : el.value]));
+    await PUT('/api/settings/data-protection', body);
+    await loadInfo();
+    me.needs_dp_contact = false;
+    toast('Saved');
+  }));
+  return form;
 }
 
 /** Settings → WhatsApp: link the number, choose what's sent, see what went out. */
