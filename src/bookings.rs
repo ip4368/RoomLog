@@ -1039,7 +1039,7 @@ async fn public_data(church: Church, Path(token): Path<String>) -> Result<Respon
     let request = json!({
         "reference": format!("Room booking #{}", bk.id),
         "status": bk.status,
-        "paused_by_you": bk.paused,
+        "paused": bk.paused,
         "sent_at": bk.created_at,
         "last_changed_at": bk.updated_at,
         "decided_at": bk.decided_at,
@@ -1103,33 +1103,6 @@ async fn public_contact(
     let bk = get_booking_by_token(&conn, &token)?;
     privacy::correct(&conn, privacy::Table::Bookings, bk.id, &privacy::clean_contact(&b)?)?;
     audit::record(&conn, &audit::Actor::organiser(&client.0), "contact details corrected", &format!("booking {}", bk.id), "");
-    Ok(Json(json!({ "ok": true })))
-}
-
-#[derive(Deserialize)]
-pub(crate) struct PauseIn {
-    paused: bool,
-}
-
-/// "Pause my request" / "Resume".
-async fn public_pause(
-    church: Church,
-    Extension(client): Extension<limits::Client>,
-    Path(token): Path<String>,
-    Json(b): Json<PauseIn>,
-) -> ApiResult<Value> {
-    let mut conn = church.conn();
-    let bk = get_booking_by_token(&conn, &token)?;
-    if b.paused && !bk.paused && !privacy::can_pause(&bk.status, finished(&conn, &bk)?) {
-        return Err(ApiError::conflict(
-            "The church needs your details while it's holding the room for you. Cancel the booking if you'd rather they didn't use them.",
-            None,
-        ));
-    }
-    let tx = conn.transaction()?;
-    privacy::set_paused(&tx, privacy::Table::Bookings, bk.id, b.paused)?;
-    audit::record(&tx, &audit::Actor::organiser(&client.0), if b.paused { "request paused" } else { "request resumed" }, &format!("booking {}", bk.id), "");
-    tx.commit()?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1282,7 +1255,6 @@ pub fn routes() -> Router<AppState> {
         .route("/api/public/bookings/{token}", get(public_status))
         .route("/api/public/bookings/{token}/data", get(public_data))
         .route("/api/public/bookings/{token}/contact", put(public_contact))
-        .route("/api/public/bookings/{token}/pause", post(public_pause))
         .route("/api/public/bookings/{token}/delete", post(public_delete))
         .route("/api/public/bookings/{token}/cancel", post(public_cancel))
 }

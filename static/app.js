@@ -431,7 +431,8 @@ function forgetRequest(token) {
 
 /**
  * On a request's status page: the organiser's details as held, and what they
- * can do with them: correct, download, pause and delete (docs/gdpr-plan.md, B2).
+ * can do with them: correct, download and delete (docs/gdpr-plan.md, B2).
+ * Pausing is done by an admin, on request.
  * r: { kind: 'booking' | 'loan', token }; s: the status response.
  */
 function yourDetailsCard(r, s) {
@@ -449,20 +450,6 @@ function yourDetailsCard(r, s) {
     };
     btn('Correct my details', '', async () => edit());
     buttons.push(h('a', { class: 'btn', href: `${base}/data`, download: '' }, 'Download my details'));
-    if (rights.paused) {
-      btn('Resume', 'primary', async () => {
-        await POST(`${base}/pause`, { paused: false });
-        toast('Resumed');
-        route();
-      });
-    } else if (rights.can_pause) {
-      btn('Pause', '', async () => {
-        if (!confirm(`Pause this ${noun}? ${churchName} won't see your details, and it won't be decided, until you resume it.`)) return;
-        await POST(`${base}/pause`, { paused: true });
-        toast('Paused');
-        route();
-      });
-    }
     if (rights.delete !== 'no') {
       btn('Delete my details', 'danger', async () => {
         const text = rights.delete === 'cancel'
@@ -487,8 +474,8 @@ function yourDetailsCard(r, s) {
     }
     card.replaceChildren(...[
       h('h2', {}, 'Your details'),
-      rights.paused ? h('div', { class: 'banner warn' }, `You've paused this ${noun}.`,
-        h('p', {}, `${churchName} can't see your details, and won't decide it or change it, until you resume it.`)) : null,
+      rights.paused ? h('div', { class: 'banner warn' }, `This ${noun} is paused, as you asked.`,
+        h('p', {}, `${churchName} can't see your details, and won't decide it or change it, until it's resumed. Ask ${churchName} to resume it.`)) : null,
       h('dl', { class: 'kv' },
         h('dt', {}, 'Name'), h('dd', {}, s.organiser_name),
         s.organisation ? [h('dt', {}, 'Organisation'), h('dd', {}, s.organisation)] : null,
@@ -803,7 +790,7 @@ async function pageStatus(token) {
 function privacyLine() {
   const m = publicPrivacy.retention_months;
   return h('p', { class: 'muted small' },
-    `${churchName} uses these details to handle your request, and removes them ${m} month${m === 1 ? '' : 's'} after it ends. You can see, correct, download, pause or delete them from your request's page. `,
+    `${churchName} uses these details to handle your request, and removes them ${m} month${m === 1 ? '' : 's'} after it ends. You can see, correct, download or delete them from your request's page. `,
     h('a', { href: publicPrivacy.notice_url, target: publicPrivacy.notice_url.startsWith('/') ? null : '_blank', 'data-link': publicPrivacy.notice_url.startsWith('/') ? true : null }, 'Privacy notice'));
 }
 
@@ -1189,11 +1176,11 @@ async function pageBookingEdit(id) {
   );
 }
 
-/** On a staff page: the organiser paused the request, or deleted their details. */
+/** On a staff page: the request is paused, or the organiser deleted their details. */
 function privacyBanner(x) {
   if (x.paused) {
-    return h('div', { class: 'banner warn' }, 'The organiser has paused this request.',
-      h('p', {}, "Their details are hidden, and it can't be decided or changed until they resume it."));
+    return h('div', { class: 'banner warn' }, "This request is paused at the organiser's request.",
+      h('p', {}, "Their details are hidden, and it can't be decided or changed until an admin resumes it (Settings → Data requests)."));
   }
   if (x.anonymised) {
     return h('div', { class: 'banner info' }, "The organiser's details have been deleted.",
@@ -1212,7 +1199,7 @@ async function pageBooking(id) {
 
   const message = h('textarea', { placeholder: 'Shown to the organiser on their status page' });
   message.value = b.message_to_organiser;
-  const notes = h('textarea', { placeholder: "Private notes. Don't record health or other sensitive details." });
+  const notes = h('textarea', { placeholder: "Private notes about the booking (not about the person). Don't record health or other sensitive details." });
   notes.value = b.admin_notes;
   const saveNotes = h('button', { class: 'small' }, 'Save notes');
   saveNotes.addEventListener('click', busy(saveNotes, async () => {
@@ -1616,7 +1603,7 @@ async function pageLoan(id) {
 
   const message = h('textarea', { placeholder: 'Shown to the organiser on their status page' });
   message.value = loan.message_to_organiser;
-  const notes = h('textarea', { placeholder: "Private notes. Don't record health or other sensitive details." });
+  const notes = h('textarea', { placeholder: "Private notes about the loan (not about the person). Don't record health or other sensitive details." });
   notes.value = loan.admin_notes;
   const saveBtn = h('button', { class: 'small' }, 'Save notes');
   saveBtn.addEventListener('click', busy(saveBtn, async () => {
@@ -2344,7 +2331,7 @@ async function dataProtectionCard(isAdmin) {
   const save = h('button', { class: 'primary', type: 'submit' }, 'Save');
   const form = h('form', { class: 'card', id: 'data-protection' },
     h('h2', {}, 'Data protection'),
-    h('p', { class: 'muted' }, 'The church decides how people\'s details are used, and RoomLog does the rest: a privacy notice, removing details when they\'re no longer needed, and letting people see, correct, download, pause and delete their own.'),
+    h('p', { class: 'muted' }, 'The church decides how people\'s details are used, and RoomLog does the rest: a privacy notice, removing details when they\'re no longer needed, and letting people see, correct, download and delete their own.'),
     h('div', { class: 'grid' },
       field('Organisation name', f.controller, { hint: 'Your legal name, if it differs from the church name' }),
       field('Contact email for data questions', f.contact_email, { required: me.hosted, hint: 'Shown in the privacy notice. Whoever hosts RoomLog also uses it to reach you.' }),
@@ -2599,7 +2586,7 @@ function myDetails() {
   return form;
 }
 
-/** Download, pause or delete your own account (docs/gdpr-plan.md, B3). */
+/** Download your data, or delete your own account (docs/gdpr-plan.md, B3). */
 function myInformation() {
   const password = h('input', { type: 'password', autocomplete: 'current-password' });
   const leave = (label, path, text, done) => {
@@ -2619,11 +2606,10 @@ function myInformation() {
     h('p', { class: 'muted' }, "Download a copy of everything RoomLog holds about you: your account, the devices you're logged in on, and the requests you approved or declined."),
     h('a', { class: 'btn', href: '/api/me/data', download: '' }, 'Download my data'),
     h('details', { style: 'margin-top:1rem' },
-      h('summary', {}, 'Pause or delete your account'),
-      h('p', { class: 'muted' }, 'Pausing logs you out everywhere and turns your login off until an admin turns it back on. Deleting removes your account; requests you decided then show "Former staff member".'),
+      h('summary', {}, 'Delete your account'),
+      h('p', { class: 'muted' }, 'Deleting removes your account; requests you decided then show "Former staff member". If you only want a break, ask an admin to turn your login off instead.'),
       h('div', { class: 'grid' }, field('Your password', password)),
       h('div', { class: 'row' },
-        leave('Pause my account', '/api/me/pause', 'Pause your account? You will be logged out, and an admin will have to turn it back on.', 'Your account is paused.'),
         leave('Delete my account', '/api/me/delete', 'Delete your account for good? This can\'t be undone.', 'Your account has been deleted.'))));
 }
 
@@ -2794,6 +2780,7 @@ async function pageDataRequests() {
     h('h1', {}, 'Data requests'),
     h('div', { class: 'card' },
       h('p', {}, 'When someone asks what you hold about them, to correct it or to delete it, you must answer within a month. Organisers can do most of this themselves from their request\'s page; use this for everyone else (group contacts, people who lost their link, requests by letter or email).'),
+      h('p', {}, 'Pause when someone asks you to stop using their details for a while without deleting them: while you check a correction, while you consider an objection, or when they need the details kept for a claim. Staff then can\'t see them or decide the request until you resume it. "Keep past the usual time" stops the automatic clean-up removing them, e.g. during a dispute.'),
       h('p', { class: 'muted small' }, 'Check it\'s really them first, e.g. by replying to the email address you hold. Everything done here is recorded in the activity log, without the search.')),
     form, results);
   q.focus();

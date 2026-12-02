@@ -1,12 +1,15 @@
 //! People's control over their own details (docs/gdpr-plan.md, B2 and B3):
-//! organisers correct, pause and delete theirs from a request's status link.
-//! Staff do the same for their account in `auth`.
+//! organisers see, correct, download and delete theirs from a request's status
+//! link. Staff do the same for their account in `auth`.
 //!
-//! **Pausing** a request (the right to restriction) hides the organiser's
-//! details from staff everywhere: `bookings::get_booking`/`load_bookings` and
-//! `api::get_loan`/`loan_summaries` mask them, and only the status-link paths
-//! read the real values. A paused request can't be decided or edited by staff,
-//! and nothing is sent to the organiser, until they resume it.
+//! **Pausing** a request (the right to restriction, Art. 18) is done by an
+//! admin, on Settings → Data requests, when someone asks: it isn't
+//! self-service, as it's rarely needed and easily confused with deleting. It
+//! hides the organiser's details from staff everywhere:
+//! `bookings::get_booking`/`load_bookings` and `api::get_loan`/`loan_summaries`
+//! mask them, and only the status-link paths read the real values. A paused
+//! request can't be decided or edited, and nothing is sent to the organiser,
+//! until an admin resumes it.
 //!
 //! **Deleting** depersonalises a request: the contact details, notes, messages,
 //! title and who decided are removed, and the status link stops working. The
@@ -16,15 +19,15 @@
 //!
 //! What an organiser can do depends on where the request is:
 //!
-//! | Request | Pause | Delete |
-//! |---|---|---|
-//! | Pending | yes (on hold) | yes: it's cancelled too |
-//! | Approved, still to happen (or equipment not yet collected) | no | "cancel and delete" |
-//! | Equipment collected, not back | no | no: return it first |
-//! | Declined, cancelled, returned, or over | yes | yes |
+//! | Request | Delete |
+//! |---|---|
+//! | Pending | yes: it's cancelled too |
+//! | Approved, still to happen (or equipment not yet collected) | "cancel and delete" |
+//! | Equipment collected, not back | no: return it first |
+//! | Declined, cancelled, returned, or over | yes |
 //!
 //! The church needs the organiser's details while it's holding a room or
-//! equipment for them, so those can't be paused or deleted without cancelling.
+//! equipment for them, so those can't be deleted without cancelling.
 
 use axum::extract::State;
 use axum::routing::get;
@@ -41,8 +44,8 @@ use crate::tenancy::Church;
 
 /// Shown to staff instead of a deleted organiser's name.
 pub const REMOVED: &str = "Removed";
-/// Shown to staff instead of the details of a request its organiser paused.
-pub const PAUSED: &str = "Paused by the organiser";
+/// Shown to staff instead of the details of a paused request.
+pub const PAUSED: &str = "Paused at the organiser's request";
 /// Shown to staff instead of a paused booking's title.
 pub const PAUSED_TITLE: &str = "Paused request";
 
@@ -56,10 +59,6 @@ pub enum Delete {
     Cancel,
     /// Not online (equipment is out).
     No,
-}
-
-pub fn can_pause(status: &str, finished: bool) -> bool {
-    status == "pending" || finished
 }
 
 pub fn can_delete(status: &str, finished: bool) -> Delete {
@@ -76,7 +75,6 @@ pub fn can_delete(status: &str, finished: bool) -> Delete {
 pub fn rights_json(status: &str, finished: bool, paused: bool) -> Value {
     json!({
         "paused": paused,
-        "can_pause": paused || can_pause(status, finished),
         "delete": match can_delete(status, finished) {
             Delete::Now => "now",
             Delete::Cancel => "cancel",
@@ -88,7 +86,10 @@ pub fn rights_json(status: &str, finished: bool, paused: bool) -> Value {
 /// Refuses a staff action on a paused request.
 pub fn refuse_if_paused(paused: bool) -> Result<(), ApiError> {
     if paused {
-        return Err(ApiError::conflict("The organiser has paused this request. It can't be changed until they resume it.", None));
+        return Err(ApiError::conflict(
+            "This request is paused at the organiser's request. It can't be changed until an admin resumes it (Settings → Data requests).",
+            None,
+        ));
     }
     Ok(())
 }
@@ -367,8 +368,10 @@ pub fn notice(conn: &Connection, hosted: bool) -> rusqlite::Result<Value> {
         ]}),
         json!({ "heading": "Your rights, and how to use them", "paragraphs": [
             "Every request has a private link (shown when you send it). There you can see the details we hold, \
-             correct them, download them, pause the request so we can't see your details for now, or delete them.",
-            format!("If you've lost the link, or you're a group contact or member of staff, {}", if p.contact_email.is_empty() {
+             correct them, download them, or delete them.",
+            format!("You can also ask us to stop using your details for a while without deleting them (for example \
+                     while we correct them). If you want that, if you've lost the link, or if you're a group contact or \
+                     member of staff, {}", if p.contact_email.is_empty() {
                 format!("ask {church}'s office.")
             } else {
                 format!("email {}. We reply within a month.", p.contact_email)

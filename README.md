@@ -254,15 +254,17 @@ The name of whoever approves or declines a request is recorded on it.
 **People control their own information** (see `docs/gdpr-plan.md`):
 
 * **Organisers**, on each request's status page: see the details held, **correct** them,
-  **download** them, **pause** the request (staff then see "Paused by the organiser" instead of
-  their details, and can't decide or change it until it's resumed), or **delete** their details
-  (the request becomes "Booking #12" from "Removed", and the link stops working; the room and
-  equipment record stays). A booking that's still to happen, or equipment not yet collected,
-  can't be paused, and deleting cancels it; equipment that's out can be deleted once it's back.
-  The home page downloads or forgets every request saved on that device.
+  **download** them, or **delete** them (the request becomes "Booking #12" from "Removed", and
+  the link stops working; the room and equipment record stays). For a booking that's still to
+  happen, or equipment not yet collected, deleting cancels it; equipment that's out can be
+  deleted once it's back. The home page downloads or forgets every request saved on that device.
 * **Staff**, under Settings → *Your account*: correct their name and email, **download** their
-  data, **pause** their account (an admin turns it back on) or **delete** it (requests they
-  decided then show "Former staff member"). The last admin can do neither.
+  data, or **delete** their account (requests they decided then show "Former staff member").
+  The last admin can't.
+* **Pausing** (keeping someone's details but not using them, e.g. while a correction is checked
+  or for a legal claim) is done by an admin on request, under Settings → Data requests: staff then
+  see "Paused at the organiser's request" instead of the details, and can't decide or change the
+  request until it's resumed. An admin can turn off a staff member's login under Users.
 
 Each download says who holds the data, why, who sees it, how long it's kept and what the person
 can do about it. Locked out? Run

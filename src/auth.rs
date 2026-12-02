@@ -726,26 +726,6 @@ fn logged_out(st: &AppState) -> Response {
     resp
 }
 
-/// "Pause my account": logs out everywhere and disables the login until an
-/// admin turns it back on.
-async fn pause_me(
-    State(st): State<AppState>,
-    staff: Staff,
-    church: Church,
-    Extension(client): Extension<limits::Client>,
-    Json(b): Json<ConfirmIn>,
-) -> Result<Response, ApiError> {
-    confirm_password(&church, &staff, b.password).await?;
-    let mut conn = church.conn();
-    let tx = conn.transaction()?;
-    tx.execute("UPDATE users SET active = 0 WHERE id = ?1", [staff.id])?;
-    tx.execute("DELETE FROM sessions WHERE user_id = ?1", [staff.id])?;
-    ensure_an_admin_remains(&tx).map_err(|_| ApiError::conflict("You're the only admin. Make someone else an admin first.", None))?;
-    audit::record(&tx, &audit::Actor::staff(&staff, &client.0), "own account paused", &format!("user {}", staff.id), "");
-    tx.commit()?;
-    Ok(logged_out(&st))
-}
-
 /// "Delete my account".
 async fn delete_me(
     State(st): State<AppState>,
@@ -883,7 +863,6 @@ pub fn routes() -> Router<AppState> {
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
         .route("/api/me", get(me).put(put_me))
-        .route("/api/me/pause", post(pause_me))
         .route("/api/me/delete", post(delete_me))
         .route("/api/me/password", post(change_own_password))
         .route("/api/users", get(list_users).post(create_user_handler))

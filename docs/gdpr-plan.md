@@ -39,9 +39,9 @@ the legal documents (terms, DPA, privacy notices) and the DPIA reviewed by someo
   declined or cancelled alike). After that the room and equipment record is kept,
   **depersonalised**, so it isn't tied to anyone.
 * **WhatsApp is out of scope for now.** It stays self-hosted only, as it is today. See "Deferred".
-* **Self-service is the rule.** Everyone can see, correct, download, pause and delete their own
-  data in RoomLog. Admins only handle what the system can't: people with no link or account, and
-  disputes.
+* **Self-service is the rule.** Everyone can see, correct, download and delete their own data in
+  RoomLog. Admins only handle what the system can't: people with no link or account, pausing
+  (rarely needed, and easily confused with deleting), and disputes.
 
 ## Who is who
 
@@ -181,9 +181,9 @@ right then has a button for the people it concerns:
 | **See** | The status page shows everything held: contact details, what was asked for, status, messages (built) | Their account details, devices and the requests they decided |
 | **Download** | **Download my details** (built). The home page's **Your requests on this device** downloads every saved request at once (built) | **Download my data** (built) |
 | **Correct** | **Correct my details**: name, organisation, email, phone (built) | Edit their own name and email (built; phone was already there) |
-| **Pause** | **Pause** (built): staff see "Paused by the organiser" and no contact details or status link, nothing is sent, and it can't be decided or changed until they resume it | **Pause my account** (built): logs them out everywhere and turns the login off until an admin turns it back on |
+| **Pause** | Asked of the church; an admin pauses it on Settings → Data requests (built). Staff see "Paused at the organiser's request" and no contact details or status link, nothing is sent, and it can't be decided or changed until an admin resumes it. The status page says it's paused | Asked of an admin, who turns the login off under Users |
 | **Delete** | **Delete my details** (built): depersonalised at once (see B2 for bookings still to happen) | **Delete my account** (built; not the last admin): the account goes, and their name on decisions becomes "Former staff member" |
-| **Object** | Delete covers it: there's no other use to stop | Delete or pause covers it |
+| **Object** | Delete covers it: there's no other use to stop | Delete covers it |
 
 The link (organisers) or the login (staff) is the proof it's them, so none of this waits for
 anyone.
@@ -193,8 +193,8 @@ anyone.
 * **Group contacts**, who have no link or account. There are a handful per church.
 * **Organisers who lost their link,** and requests sent by letter, email or phone. The church
   checks who's asking, e.g. by a reply from the email address on record.
-* **Disputes:** keeping data past 12 months for a legal claim, or a pause the person can't lift
-  themselves.
+* **Pausing** (restriction), when someone asks.
+* **Disputes:** keeping data past 12 months for a legal claim.
 
 *Option for later:* "email me a link to everything you hold for this address" would let people
 who lost their links serve themselves too. RoomLog would then send email, which adds an email
@@ -280,12 +280,11 @@ item comes with tests in `src/tests.rs`, in the style already used.
   * **Your details:** the page shows the contact details held, not only the event.
   * **Correct my details:** name, organisation, email and phone (`PUT …/<token>/contact`),
     recorded in the audit log and shown to staff on the request.
-  * **Pause** (`POST …/<token>/pause` with `{"paused": true|false}`, `paused_at`, migration 6):
-    staff see "Paused by the organiser" instead of the name, contact details, notes, title and
-    status link, nothing is sent, and approving, declining, editing and asking groups are refused
-    until it's resumed. Only pending or finished requests can be paused: while the church is
-    holding a room or equipment it needs the contact, so the page offers cancelling instead. The
-    12-month clock keeps running; an admin can hold it (B4).
+  * **Pause** (`paused_at`, migration 6): first built as self-service, then moved to admins only
+    (B4) on 2026-12-02. Staff see "Paused at the organiser's request" instead of the name, contact
+    details, notes, title and status link, nothing is sent, and approving, declining, editing and
+    asking groups are refused until it's resumed. The 12-month clock keeps running; an admin can
+    hold it (B4).
   * **Delete my details** (`POST …/<token>/delete`, `anonymised_at`, migration 6): pending
     requests are cancelled and depersonalised at once. Requests that are declined, cancelled or
     finished are depersonalised at once. Approved requests still to happen offer **Cancel and
@@ -297,8 +296,7 @@ item comes with tests in `src/tests.rs`, in the style already used.
   (**built**: account, signed-in devices, requests they decided as references only, WhatsApp
   messages sent to them; never the password hash, session tokens or organisers' details). Staff
   can also edit their own name and email (today only an admin can; they can already edit their
-  phone), **Pause my account** (logs out everywhere and deactivates it; an admin re-enables it),
-  and **Delete my account** (with the existing last-admin check). When an account is deleted, its
+  phone), and **Delete my account** (with the existing last-admin check). When an account is deleted, its
   name in `decided_by` becomes "Former staff member".
 * **B4. Data requests page for admins** (M). **Settings → Data requests**: search by email,
   phone or name across `users`, `groups`, `loans`, `bookings`, `events` (from bookings) and
@@ -306,7 +304,7 @@ item comes with tests in `src/tests.rs`, in the style already used.
   as B2 across every match; **Erase** depersonalises every match in one transaction, the same
   way as B1. Approved future bookings are listed first: cancel them, or remove only the contact
   details. Groups have their contact removed, or are deleted. Staff accounts are deleted (with
-  the existing last-admin check). **Pause** works as in B2, for records with no link, and an
+  the existing last-admin check). **Pause** (restriction) is here only, for anyone who asks, and an
   admin can also **hold** a record past its 12 months (a legal claim), with a reason. Objection is
   handled by Erase. The page reminds admins to check identity and of the one-month deadline.
   Each request is written to the audit log with counts only (never the details searched for).
@@ -435,6 +433,9 @@ fleet.
    without an admin. Admins are needed only when the link is lost, for group contacts, and for
    holds.
 3. **No email for now.**
-4. **Pause and delete stay separate.** Pausing (restriction, Art. 18) keeps the details but
-   stops them being used, and can be undone; deleting (erasure, Art. 17) can't. A staff member
-   who wants their account gone uses Delete.
+4. **Pause and delete stay separate rights, but only delete is self-service.** Pausing
+   (restriction, Art. 18) keeps the details but stops them being used, and can be undone;
+   deleting (erasure, Art. 17) can't. The law needs the church to be able to restrict when asked,
+   not a button for it, and people confuse the two, so admins pause on request (Settings → Data
+   requests) and the privacy notice says how to ask. Staff who want a break ask an admin to turn
+   their login off.

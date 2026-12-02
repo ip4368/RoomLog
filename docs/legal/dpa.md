@@ -121,12 +121,12 @@ then give notice as soon as we can, and the church keeps its right to object.
 8.1.1 The app does most of this itself, so the church can meet its duties under Chapter III
 without us:
 
-* **organisers** can see, correct, download, pause and delete their own details from their
-  request's private status page;
+* **organisers** can see, correct, download and delete their own details from their request's
+  private status page;
 * **staff** can do the same for their own account under Settings → Your account;
 * **admins** can find everything held about anyone else (group contacts, organisers who lost
   their link, people named in notes) under Settings → Data requests, and download, erase,
-  pause, or hold it past the retention period;
+  pause (restriction, for anyone who asks), or hold it past the retention period;
 * personal details on requests are depersonalised automatically after the retention period.
 
 8.1.2 If we receive a request from a data subject about the church's data, we will pass it to
@@ -276,8 +276,8 @@ own clauses, that applies to those clauses.]*
 
 | Who | What |
 |---|---|
-| Staff | Name, username, email, phone, password (stored as an Argon2 hash), roles, two-factor sign-in secrets if turned on, signed-in devices and sessions, whether the account is paused, the requests they decided (their name is recorded on each) |
-| Organisers | Name, organisation, email, phone, the event (title, dates and times, room, attendee count, equipment, location for loans), notes, messages from staff, staff's private notes, request status, a private status-link token, whether they paused it |
+| Staff | Name, username, email, phone, password (stored as an Argon2 hash), roles, two-factor sign-in secrets if turned on, signed-in devices and sessions, whether the account is turned off, the requests they decided (their name is recorded on each) |
+| Organisers | Name, organisation, email, phone, the event (title, dates and times, room, attendee count, equipment, location for loans), notes, messages from staff, staff's private notes, request status, a private status-link token, whether it's paused |
 | Group contacts | Name, phone, email, notes about the group, whether they were told the church keeps their details |
 | Anyone | What staff type about them in notes, titles and messages |
 | Activity | The audit log: logins (successful and failed), logouts, exports, account and settings changes, rights requests and retention runs, with the username, time and IP address with the last part removed. It never holds the personal data that was changed or searched for |

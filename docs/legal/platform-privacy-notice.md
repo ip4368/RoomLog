@@ -101,7 +101,7 @@ You can ask us to:
 * give it to you, or another organisation, in a machine-readable file (portability);
 * stop using it where we rely on our legitimate interests (objection).
 
-Most of this you can do yourself: staff can see, correct, download, pause or delete their own
+Most of this you can do yourself: staff can see, correct, download or delete their own
 account under Settings → Your account in their church's RoomLog.
 
 Write to [Contact email]. We'll reply within one month. We may need to check who you are first.
@@ -127,7 +127,7 @@ how long. RoomLog generates a privacy notice for each church at `/privacy`, whic
 can replace with its own. It explains what the church collects, why, who sees it, how long it's
 kept (personal details on requests are removed 12 months after the request ends, unless the
 church sets a different period) and how to use your rights. Your request's status page lets you
-see, correct, download, pause and delete your details yourself.
+see, correct, download and delete your details yourself.
 
 We store and process that data only on the church's instructions. If you write to us about it,
 we'll pass your message to the church.

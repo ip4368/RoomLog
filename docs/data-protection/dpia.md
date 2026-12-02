@@ -99,7 +99,7 @@ Nobody else: no analytics, email, advertising or script providers.
 | **Accuracy** | Organisers and staff correct their own details. Staff can edit the rest |
 | **Retention** | Automatic depersonalisation after 12 months (1–72, set by the church). Audit log 12 months. Replica copies age out within 30 days. Closed churches, and all their copies, deleted 30 days after closing |
 | **Transparency** | Each church gets a generated privacy notice at `/privacy`, linked from every form, status page, the calendar and the login page, with a short line under every contact field. Group contacts are told by the church (a tick on the group form and a ready-made message). Platform privacy notice for sign-up |
-| **Rights** | Self-service for organisers and staff (see, correct, download, pause, delete). Admin page for everyone else. Erasures re-applied after restores |
+| **Rights** | Self-service for organisers and staff (see, correct, download, delete). Admin page for everyone else, and for pausing (restriction) on request. Erasures re-applied after restores |
 | **Processors** | Sub-processors under Art. 28 contracts, listed publicly, with notice of changes and a right to object |
 | **Transfers** | None outside the UK and the EU/EEA. The region is set explicitly: a hosted server copying to S3 refuses to start without `S3_REGION` |
 | **Alternatives considered** | Self-hosting remains available for churches that want everything on their own premises, and a church's database moves between hosted and self-hosted unchanged |
@@ -141,7 +141,7 @@ Likelihood: **remote**, **possible**, **probable**. Severity: **minimal**, **sig
 | R7 | Restoring an older copy (`roomlog restore`) re-applies the erasure journal and runs the retention clean-up; automatic recovery uses the newest copy, which already holds the journal; the daily clean-up catches anything else | Reduced | Low |
 | R8 | Self-service for organisers and staff; Settings → Data requests for admins; CLI as a fallback; operator forwards requests within 5 working days; guidance in `rights-requests.md` | Reduced | Low |
 | R9 | Generated privacy notice per church, linked from every form and page; short notice under contact fields; group form tick and ready-made message for contacts; terms make it the church's duty | Reduced | Low |
-| R10 | Unguessable tokens; `Referrer-Policy: no-referrer`; "Forget on this device"; links stop working after depersonalisation; organisers can pause or delete | Reduced | Low |
+| R10 | Unguessable tokens; `Referrer-Policy: no-referrer`; "Forget on this device"; links stop working after depersonalisation; organisers can delete their details | Reduced | Low |
 | R11 | Hints by every free-text field; DPA and terms guidance; data requests search covers notes; depersonalisation clears request notes | Reduced, but depends on staff | Medium |
 | R12 | Hosted servers refuse to start without an explicit storage region; operator chooses UK or EU; DPA Chapter V clauses | Removed | Low |
 | R13 | Continuous replication; restore drill; [cluster failover]; churches can export at any time | Reduced | Low |

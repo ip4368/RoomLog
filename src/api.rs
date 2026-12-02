@@ -2027,7 +2027,7 @@ async fn public_loan_data(church: Church, Path(token): Path<String>) -> Result<R
     let request = json!({
         "reference": format!("Equipment loan #{}", loan.id),
         "status": loan.status,
-        "paused_by_you": loan.paused,
+        "paused": loan.paused,
         "sent_at": loan.created_at,
         "last_changed_at": loan.updated_at,
         "your_name": loan.organiser_name,
@@ -2090,32 +2090,6 @@ async fn public_loan_contact(
     let loan = get_loan_by_token(&conn, &token)?;
     crate::privacy::correct(&conn, crate::privacy::Table::Loans, loan.id, &crate::privacy::clean_contact(&b)?)?;
     crate::audit::record(&conn, &crate::audit::Actor::organiser(&client.0), "contact details corrected", &format!("loan {}", loan.id), "");
-    Ok(Json(json!({ "ok": true })))
-}
-
-#[derive(Deserialize)]
-struct PauseIn {
-    paused: bool,
-}
-
-/// "Pause my request" / "Resume".
-async fn public_loan_pause(
-    church: Church,
-    Extension(client): Extension<crate::limits::Client>,
-    Path(token): Path<String>,
-    Json(b): Json<PauseIn>,
-) -> ApiResult<Value> {
-    let conn = church.conn();
-    let loan = get_loan_by_token(&conn, &token)?;
-    if b.paused && !loan.paused && !crate::privacy::can_pause(&loan.status, loan_finished(&loan.status)) {
-        return Err(ApiError::conflict(
-            "The church needs your details while it's holding equipment for you. Cancel the request if you'd rather they didn't use them.",
-            None,
-        ));
-    }
-    crate::privacy::set_paused(&conn, crate::privacy::Table::Loans, loan.id, b.paused)?;
-    let what = if b.paused { "request paused" } else { "request resumed" };
-    crate::audit::record(&conn, &crate::audit::Actor::organiser(&client.0), what, &format!("loan {}", loan.id), "");
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -2204,7 +2178,6 @@ pub fn router(state: AppState) -> Router {
         .route("/api/public/requests/{token}", get(public_status))
         .route("/api/public/requests/{token}/data", get(public_loan_data))
         .route("/api/public/requests/{token}/contact", put(public_loan_contact))
-        .route("/api/public/requests/{token}/pause", post(public_loan_pause))
         .route("/api/public/requests/{token}/delete", post(public_loan_delete))
         .route("/api/public/requests/{token}/cancel", post(public_cancel))
         .with_state(state)

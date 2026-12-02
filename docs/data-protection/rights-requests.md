@@ -42,7 +42,7 @@ Template reply:
 > Thank you for your message. [Church name] decides how your details in its RoomLog are used,
 > and it will answer your request. We passed your message to it on [date]. Its privacy notice
 > is at [link]. If you made a request through its booking or loan form, you can also see,
-> correct, download, pause or delete your details yourself from the request's status page.
+> correct, download or delete your details yourself from the request's status page.
 
 ### Requests about platform data
 
@@ -74,8 +74,8 @@ RoomLog is built so that people rarely need to ask:
 
 | Who | Where | What they can do |
 |---|---|---|
-| **Organisers** | Their request's status page (the private link they got when they asked). The home page lists every request saved on their device | See everything held, **download** it, **correct** name, organisation, email and phone, **pause** the request, **delete** their details |
-| **Staff** | Settings → Your account | See, **download**, correct name and email, **pause** the account, **delete** it (not the last admin) |
+| **Organisers** | Their request's status page (the private link they got when they asked). The home page lists every request saved on their device | See everything held, **download** it, **correct** name, organisation, email and phone, **delete** their details |
+| **Staff** | Settings → Your account | See, **download**, correct name and email, **delete** the account (not the last admin) |
 | **Everyone** | Automatic | Personal details on requests are depersonalised [12] months after the request ends. Nothing to ask for |
 
 So when an organiser with their link asks you to delete their details, the quickest answer is
@@ -86,8 +86,8 @@ What's **left for you**:
 * **group contacts**, who have no link or account;
 * **organisers who lost their link**, and requests by letter, email or phone;
 * **people named in notes** or event titles;
-* **disputes**: someone wants their data kept past the retention period (for a legal claim),
-  or a pause they can't lift themselves.
+* **pausing** (restriction): someone wants their details kept but not used for a while;
+* **disputes**: someone wants their data kept past the retention period (for a legal claim).
 
 ### Check who's asking
 
@@ -114,7 +114,7 @@ checks. For everything else:
 | **Portability** ("in a file I can take elsewhere") | **Download** (the file is JSON). Applies to organisers and staff, not to group contacts |
 | **Correction** | Edit the record |
 | **Erasure** | **Erase**: depersonalises every match at once, the same way as the automatic retention, and every restore re-applies it. **Approved bookings still to happen** are listed first: cancel them, or remove only the contact details. Equipment still out can't be erased until it's back. Groups have their contact removed, or are deleted. Staff accounts are deleted (not the last admin) |
-| **Restriction** ("don't use it while we sort this out") | **Pause**: staff then see "Paused" instead of their details, and the request can't be decided or changed until it's resumed |
+| **Restriction** ("don't use it while we sort this out") | **Pause**: staff then see "Paused at the organiser's request" instead of their details, and the request can't be decided or changed until an admin resumes it. The person's status page says it's paused. Applies while you check a correction or consider an objection, when processing was unlawful but they don't want it deleted, or when they need the details kept for a legal claim (then also **Keep past the usual time**). For a staff account, turn the login off under Users |
 | **Objection** (mostly group contacts) | **Erase**, unless you have a compelling reason to carry on. Usually you won't |
 | **Keep it longer** (legal claim) | **Hold** past the retention period, with a reason. Remove the hold when it's no longer needed |
 

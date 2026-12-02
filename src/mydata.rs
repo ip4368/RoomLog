@@ -58,13 +58,13 @@ fn about(conn: &Connection, a: About) -> rusqlite::Result<Value> {
     }))
 }
 
-/// How long an organiser's details are kept. They aren't removed
-/// automatically yet (see docs/gdpr-plan.md, B1).
+/// How long an organiser's details are kept.
 pub fn organiser_retention(conn: &Connection) -> rusqlite::Result<String> {
     let church = db::get_settings(conn)?.church_name;
+    let months = crate::privacy::policy(conn)?.retention_months;
     Ok(format!(
-        "Until you delete them (Delete my details, on the page this came from) or {church} does. \
-         You can also pause the request there, so {church} can't see them for now."
+        "{months} months after the request ends, or sooner if you delete them (Delete my details, on the page \
+         this came from). To have {church} stop using them for a while instead, ask {church}."
     ))
 }
 

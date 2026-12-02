@@ -54,7 +54,7 @@ Pick what fits:
 
 | Situation | Do |
 |---|---|
-| Staff account taken over | Ask the church's admin to pause the account (or `roomlog reset-password <user> --church <address>`, which also resets two-factor sign-in). Ask them to check its signed-in devices and log it out everywhere |
+| Staff account taken over | Ask the church's admin to turn the account off under Users (or `roomlog reset-password <user> --church <address>`, which also resets two-factor sign-in). Ask them to check its signed-in devices and log it out everywhere |
 | Many accounts, or a church under attack | `roomlog church suspend <address>` (`roomlog cluster suspend <address>` in a cluster) |
 | Storage key leaked | Revoke the key at [Storage provider], issue a new one, restart with it. Check the bucket's access logs if the provider keeps them |
 | `REPLICA_KEY` leaked | Treat every copy made with it as readable. Start using a new key [following your key-change procedure], and delete the old copies or let them age out (30 days) |
