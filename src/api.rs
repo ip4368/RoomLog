@@ -32,8 +32,13 @@ pub struct AppState {
     pub cookie_secure: bool,
     pub limiter: Arc<RateLimiter>,
     pub trust_proxy: TrustProxy,
-    /// The WhatsApp helper, when this server has one (single mode only).
+    /// The WhatsApp helper, when this server has one (single mode only):
+    /// the unofficial provider, configured by the operator.
     pub whatsapp: Option<Arc<crate::whatsapp::Helper>>,
+    /// Everything a church's chosen WhatsApp provider needs from the server:
+    /// the unofficial helper above plus the Business API base. Business
+    /// credentials themselves are per church, in their databases.
+    pub whatsapp_providers: Arc<crate::whatsapp::Providers>,
     /// Admins must use two-factor sign-in (`REQUIRE_ADMIN_2FA`).
     pub require_admin_2fa: bool,
 }
@@ -50,6 +55,7 @@ impl AppState {
             limiter: Arc::default(),
             trust_proxy: TrustProxy::Auto,
             whatsapp: None,
+            whatsapp_providers: Arc::new(crate::whatsapp::Providers::new(None, crate::whatsapp::Providers::business_base_from_env())),
             require_admin_2fa: false,
         }
     }
@@ -60,7 +66,11 @@ impl AppState {
         AppState { trust_proxy, ..self }
     }
     pub fn with_whatsapp(self, helper: Arc<crate::whatsapp::Helper>) -> Self {
-        AppState { whatsapp: Some(helper), ..self }
+        let providers = Arc::new(crate::whatsapp::Providers::new(Some(helper.clone()), self.whatsapp_providers.business_base.clone()));
+        AppState { whatsapp: Some(helper), whatsapp_providers: providers, ..self }
+    }
+    pub fn with_whatsapp_providers(self, providers: Arc<crate::whatsapp::Providers>) -> Self {
+        AppState { whatsapp: providers.unofficial.clone(), whatsapp_providers: providers, ..self }
     }
 }
 

@@ -350,18 +350,26 @@ async fn serve(mode: cli::Mode) {
     if state.store.multi().is_some() {
         maintenance::start_store(state.store.clone());
     }
-    match (whatsapp, whatsapp_db) {
-        (Some(helper), Some(db)) => {
-            let helper = Arc::new(helper);
-            whatsapp::start(db, helper.clone());
-            state = state.with_whatsapp(helper);
-            tracing::info!("WhatsApp messages go through the helper; turn them on under Settings → WhatsApp");
+    // WhatsApp: each church chooses its provider under Settings → WhatsApp.
+    // The unofficial helper is this server's one linked number, so it is only
+    // offered for a single church (one banned number would silence every
+    // church, and messages would come from the same number for all of them).
+    // The Business Platform takes per-church credentials, so it is offered in
+    // every mode and needs no server setup beyond this sender.
+    let unofficial = match (whatsapp, whatsapp_db) {
+        (Some(helper), Some(_)) => {
+            tracing::info!("WhatsApp: the unofficial helper is available; each church chooses its connection under Settings → WhatsApp");
+            Some(Arc::new(helper))
         }
-        // One banned number would silence every church, and messages would
-        // come from the same number for all of them.
-        (Some(_), None) => tracing::warn!("WHATSAPP_HELPER_URL is ignored when hosting many churches"),
-        (None, _) => {}
-    }
+        (Some(_), None) => {
+            tracing::warn!("WHATSAPP_HELPER_URL is ignored when hosting many churches; churches can use the WhatsApp Business Platform instead");
+            None
+        }
+        (None, _) => None,
+    };
+    let providers = Arc::new(whatsapp::Providers::new(unofficial, whatsapp::Providers::business_base_from_env()));
+    whatsapp::start(state.store.clone(), providers.clone());
+    state = state.with_whatsapp_providers(providers);
     run_app(state, &bind, &serving, replicator).await;
 }
 
@@ -431,9 +439,18 @@ async fn run_node() {
     replicator.start(std::env::var("REPLICA_JOBS").ok().and_then(|v| v.parse().ok()).unwrap_or(4));
     let trust_proxy = or_exit(limits::TrustProxy::from_env(std::env::var("TRUST_PROXY").ok().as_deref()));
     let bind = std::env::var("BIND").unwrap_or_else(|_| "0.0.0.0:8080".into());
-    let state = api::AppState::with_store(tenancy::Store::Cluster(node), cookie_secure(true))
+    let mut state = api::AppState::with_store(tenancy::Store::Cluster(node), cookie_secure(true))
         .with_trust_proxy(trust_proxy)
         .with_require_admin_2fa(require_admin_2fa());
+    // WhatsApp Business works per church on the node serving it (the sender
+    // only touches churches this node holds a lease for). The unofficial
+    // helper is a single-church affair and is never used in a cluster.
+    if std::env::var("WHATSAPP_HELPER_URL").ok().is_some_and(|v| !v.trim().is_empty()) {
+        tracing::warn!("WHATSAPP_HELPER_URL is ignored on a cluster node; churches can use the WhatsApp Business Platform instead");
+    }
+    let providers = Arc::new(whatsapp::Providers::new(None, whatsapp::Providers::business_base_from_env()));
+    whatsapp::start(state.store.clone(), providers.clone());
+    state = state.with_whatsapp_providers(providers);
     maintenance::start_store(state.store.clone());
     run_app(state, &bind, &serving, Some(replicator)).await;
 }

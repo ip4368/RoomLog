@@ -348,6 +348,18 @@ const MIGRATIONS: &[&str] = &[
     r#"
     DELETE FROM sessions;
     "#,
+    // 8: WhatsApp providers (src/whatsapp.rs). A church chooses the unofficial
+    // helper or the official WhatsApp Business Platform. `provider` records
+    // which one handled each outbox row. The Business Platform only allows
+    // free-form messages within 24 hours of the recipient's last message, so
+    // `whatsapp_windows` remembers when each number last wrote to us.
+    r#"
+    ALTER TABLE whatsapp_outbox ADD COLUMN provider TEXT NOT NULL DEFAULT '';
+    CREATE TABLE whatsapp_windows (
+        phone          TEXT PRIMARY KEY,
+        last_inbound_at TEXT NOT NULL
+    );
+    "#,
 ];
 
 /// Turns a `(kind_id, type_id)` pair read from a line table into a [`Want`].

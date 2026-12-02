@@ -1,12 +1,26 @@
 //! WhatsApp notifications and approvals.
 //!
-//! RoomLog talks to the WhatsApp helper (`whatsapp-helper/`), a small service
-//! that links one WhatsApp number the way WhatsApp Web does. That is not an
-//! official integration: WhatsApp can ban the number (see its README). So
-//! nothing here is essential: every decision can still be made in the app, and
-//! the feature is only offered when RoomLog hosts a single church (one banned
-//! number must not take out many churches, and church admins must not be able
-//! to point the server at arbitrary addresses).
+//! A church chooses how RoomLog talks to WhatsApp (Settings → WhatsApp):
+//!
+//! * **Unofficial helper** (`whatsapp/unofficial.rs`): the local helper in
+//!   `whatsapp-helper/`, which links one number the way WhatsApp Web does.
+//!   Free, and can send native polls at any time, but not an official
+//!   integration: WhatsApp can ban the number (see its README). The server
+//!   operator configures the one helper, so it is only offered when RoomLog
+//!   hosts a single church (one banned number must not take out many
+//!   churches, and church admins must not be able to point the server at
+//!   arbitrary addresses).
+//! * **WhatsApp Business Platform** (`whatsapp/business.rs`): Meta's official
+//!   Cloud API. Each church brings its own Meta credentials, so it works in
+//!   every hosting mode. Meta charges per template message, has no polls,
+//!   and only allows free-form messages within 24 hours of the recipient's
+//!   last message; the provider maps polls to reply buttons and approved
+//!   templates so approvals work the same. See docs/whatsapp-business.md.
+//!
+//! Either way nothing here is essential: every decision can still be made in
+//! the app. The choice lives behind the adapter in `whatsapp/provider.rs`:
+//! this file (queueing, retries, vote handling, Settings) never knows which
+//! provider a church picked, beyond resolving that choice per church.
 //!
 //! What it does:
 //! * New requests from the public forms go to staff who opted in: those with
@@ -18,26 +32,26 @@
 //!   with less; "Yes" records the reductions.
 //!
 //! Messages are written to `whatsapp_outbox` in the same transaction as the
-//! change that caused them, and a background task hands them to the helper,
-//! retrying while it's down. Votes come back to `POST /api/whatsapp/events`,
-//! signed with the shared webhook secret.
+//! change that caused them, and a background task hands them to the church's
+//! provider, retrying while it's unreachable. Answers come back to
+//! `POST /api/whatsapp/events` (unofficial helper, signed with the shared
+//! webhook secret) or `/api/whatsapp/business/events` (Meta webhooks, signed
+//! with the church's Meta app secret).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration as StdDuration;
 
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::{Duration, NaiveDateTime, Utc};
-use hmac::{Hmac, KeyInit, Mac};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::Sha256;
 
 use crate::api::{self, ApiError, ApiResult, AppState, clean};
 use crate::auth::{self, Role, Staff};
@@ -45,11 +59,22 @@ use crate::bookings;
 use crate::db::{self, fmt_dt, parse_dt};
 use crate::engine::Id;
 use crate::recurrence::{Recurrence, Rule};
-use crate::tenancy::{Church, ChurchDb};
+use crate::tenancy::{Church, ChurchDb, Store};
 
-/// Set at startup when this server has a WhatsApp helper. Without one, nothing
-/// is queued, even if a church's settings say WhatsApp is on (e.g. a database
-/// moved from a self-hosted server to a shared one).
+pub mod business;
+pub mod provider;
+pub mod unofficial;
+
+pub use provider::{ProviderKind, Providers};
+pub use unofficial::Helper;
+
+use provider::{Outgoing as ProviderOutgoing, SendContext, SendError, WhatsAppProvider};
+
+/// Set at startup when this server has a WhatsApp helper, i.e. the unofficial
+/// provider is usable. Without one, a church that chose (or defaults to) the
+/// unofficial provider queues nothing, even if its settings say WhatsApp is
+/// on (e.g. a database moved from a self-hosted server to a shared one). The
+/// Business provider needs no such flag: its credentials are per church.
 pub static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Wakes the sender when there's something new to send.
@@ -65,168 +90,24 @@ pub const NO: &str = "No, sorry";
 /// for a few hours shouldn't lose anything).
 const MAX_ATTEMPTS: i64 = 30;
 const GIVE_UP_AFTER_HOURS: i64 = 24;
-/// How far apart the helper's clock and ours may be for a signed event.
-const MAX_CLOCK_SKEW_SECS: i64 = 300;
 /// Sent and failed messages are kept this long (for the list in Settings, and
 /// so late votes on old polls are still recognised).
 const KEEP_DAYS: i64 = 90;
 
-// ------------------------------------------------------------------ helper
-
-/// How to reach the WhatsApp helper. From the environment:
-/// `WHATSAPP_HELPER_URL`, `WHATSAPP_HELPER_TOKEN`, `WHATSAPP_WEBHOOK_SECRET`.
-pub struct Helper {
-    url: String,
-    token: String,
-    webhook_secret: String,
-    /// For sending: generous, as the helper spaces messages a few seconds apart.
-    agent: ureq::Agent,
-    /// For status checks from the Settings page, which shouldn't hang.
-    quick: ureq::Agent,
-}
-
-/// Why a message didn't go.
-#[derive(Debug, PartialEq)]
-pub enum SendError {
-    /// Worth trying again (the helper is down, or not connected right now).
-    Later(String),
-    /// Will never work (e.g. the number isn't on WhatsApp).
-    Never(String),
-}
-
-impl Helper {
-    pub fn new(url: &str, token: &str, webhook_secret: &str) -> Helper {
-        // The helper runs next to RoomLog: never go through an HTTP proxy from
-        // the environment (Docker often sets one), which couldn't reach it.
-        let agent = |secs| {
-            ureq::Agent::new_with_config(
-                ureq::Agent::config_builder()
-                    .timeout_global(Some(StdDuration::from_secs(secs)))
-                    .http_status_as_error(false)
-                    .proxy(None)
-                    .build(),
-            )
-        };
-        Helper {
-            url: url.trim().trim_end_matches('/').to_string(),
-            token: token.to_string(),
-            webhook_secret: webhook_secret.to_string(),
-            // Longer than the helper can take (a number lookup plus whatsmeow's own ~75s
-            // timeout), so RoomLog doesn't give up on a message that is about to go out.
-            agent: agent(180),
-            quick: agent(5),
-        }
-    }
-
-    /// `None` if `WHATSAPP_HELPER_URL` isn't set.
-    pub fn from_env() -> Result<Option<Helper>, String> {
-        let var = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-        let Some(url) = var("WHATSAPP_HELPER_URL") else { return Ok(None) };
-        let token = var("WHATSAPP_HELPER_TOKEN").ok_or("Set WHATSAPP_HELPER_TOKEN to the helper's WA_TOKEN")?;
-        let secret = var("WHATSAPP_WEBHOOK_SECRET").ok_or("Set WHATSAPP_WEBHOOK_SECRET to the helper's WA_WEBHOOK_SECRET")?;
-        if secret.len() < 16 {
-            return Err("WHATSAPP_WEBHOOK_SECRET must be at least 16 characters".into());
-        }
-        Ok(Some(Helper::new(&url, &token, &secret)))
-    }
-
-    fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<(u16, Vec<u8>), String> {
-        let url = format!("{}{path}", self.url);
-        let auth = format!("Bearer {}", self.token);
-        let agent = if path.starts_with("/send/") { &self.agent } else { &self.quick };
-        let resp = match body {
-            None if method == "GET" => agent.get(&url).header(header::AUTHORIZATION.as_str(), &auth).call(),
-            body => agent
-                .post(&url)
-                .header(header::AUTHORIZATION.as_str(), &auth)
-                .header(header::CONTENT_TYPE.as_str(), "application/json")
-                .send(body.cloned().unwrap_or(json!({})).to_string()),
-        }
-        .map_err(|e| format!("Can't reach the WhatsApp helper at {}: {e}", self.url))?;
-        let status = resp.status().as_u16();
-        let bytes = resp.into_body().read_to_vec().map_err(|e| e.to_string())?;
-        Ok((status, bytes))
-    }
-
-    fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, SendError> {
-        let (status, bytes) = self.request(method, path, body).map_err(SendError::Later)?;
-        let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        let msg = || v["error"].as_str().map_or_else(|| format!("the helper answered {status}"), String::from);
-        match status {
-            200..=299 => Ok(v),
-            400 => Err(SendError::Never(msg())),
-            401 => Err(SendError::Later("the helper refused RoomLog's token: check WHATSAPP_HELPER_TOKEN".into())),
-            _ => Err(SendError::Later(msg())),
-        }
-    }
-
-    /// Sends one message. Returns WhatsApp's message id and the chat it went to.
-    pub fn send(&self, to_phone: &str, body: &str, options: Option<&[String]>, reference: &str) -> Result<(String, String), SendError> {
-        let reply = match options {
-            Some(options) => self.call(
-                "POST",
-                "/send/poll",
-                Some(&json!({ "to": to_phone, "question": body, "options": options, "ref": reference })),
-            )?,
-            None => self.call("POST", "/send/text", Some(&json!({ "to": to_phone, "text": body })))?,
-        };
-        let id = reply["id"].as_str().unwrap_or_default().to_string();
-        if id.is_empty() {
-            return Err(SendError::Later("the helper didn't say what it sent".into()));
-        }
-        Ok((id, reply["to"].as_str().unwrap_or_default().to_string()))
-    }
-
-    pub fn status(&self) -> Result<Value, String> {
-        self.call("GET", "/status", None).map_err(|e| match e {
-            SendError::Later(m) | SendError::Never(m) => m,
-        })
-    }
-
-    fn qr_png(&self) -> Result<Vec<u8>, String> {
-        match self.request("GET", "/qr.png", None)? {
-            (200, bytes) => Ok(bytes),
-            (404, _) => Err("There's no code to scan: the number is already linked, or the helper is still starting".into()),
-            (status, _) => Err(format!("the helper answered {status}")),
-        }
-    }
-
-    fn unlink(&self) -> Result<(), String> {
-        self.call("POST", "/logout", None).map(|_| ()).map_err(|e| match e {
-            SendError::Later(m) | SendError::Never(m) => m,
-        })
-    }
-
-    /// Checks a webhook call really came from the helper: `X-RoomLog-Signature`
-    /// is `sha256=` + hex HMAC-SHA256 of `<X-RoomLog-Timestamp>.<body>`.
-    pub fn verify(&self, headers: &HeaderMap, body: &[u8], now_unix: i64) -> bool {
-        let get = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).unwrap_or("");
-        let Ok(ts) = get("x-roomlog-timestamp").parse::<i64>() else { return false };
-        if (now_unix - ts).abs() > MAX_CLOCK_SKEW_SECS {
-            return false;
-        }
-        let Some(sig) = get("x-roomlog-signature").strip_prefix("sha256=").and_then(from_hex) else { return false };
-        let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(self.webhook_secret.as_bytes()) else { return false };
-        mac.update(ts.to_string().as_bytes());
-        mac.update(b".");
-        mac.update(body);
-        mac.verify_slice(&sig).is_ok()
-    }
-}
-
-fn from_hex(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
-        return None;
-    }
-    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
-}
-
 // ---------------------------------------------------------------- settings
 
-/// A church's WhatsApp settings.
+/// A church's WhatsApp settings, as the Settings page sees them. Business
+/// secrets are never in here: only whether each is set (see
+/// [`BusinessSecrets`]). Newer fields default when absent, so older clients
+/// (and older test payloads) keep working.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Settings {
     pub enabled: bool,
+    /// Which connection to use: "unofficial" or "business". "" means the
+    /// church hasn't chosen (databases from before the choice existed);
+    /// [`effective_provider`] resolves it.
+    #[serde(default)]
+    pub provider: String,
     /// Tell staff with the bookings role about new room booking requests.
     pub notify_bookings: bool,
     /// Tell staff with the AV role about new loan requests.
@@ -237,26 +118,211 @@ pub struct Settings {
     pub country_code: String,
     /// Where RoomLog is, for links in messages, e.g. "https://rooms.example.org".
     pub public_url: String,
+    /// Business: the Meta phone number id (not the number itself).
+    #[serde(default)]
+    pub business_phone_number_id: String,
+    /// Business: Graph API version, e.g. "v21.0".
+    #[serde(default = "default_api_version")]
+    pub business_api_version: String,
+    /// Business: template language code, e.g. "en_GB".
+    #[serde(default = "default_language")]
+    pub business_language: String,
+    #[serde(default = "default_template_notification")]
+    pub business_template_notification: String,
+    #[serde(default = "default_template_approval")]
+    pub business_template_approval: String,
+    #[serde(default = "default_template_ask")]
+    pub business_template_ask: String,
+    /// Whether each secret is stored (their values are never sent back).
+    #[serde(default)]
+    pub business_access_token_set: bool,
+    #[serde(default)]
+    pub business_app_secret_set: bool,
+    #[serde(default)]
+    pub business_verify_token_set: bool,
+}
+
+fn default_api_version() -> String {
+    business::DEFAULT_API_VERSION.to_string()
+}
+fn default_language() -> String {
+    business::DEFAULT_LANGUAGE.to_string()
+}
+fn default_template_notification() -> String {
+    business::DEFAULT_TEMPLATE_NOTIFICATION.to_string()
+}
+fn default_template_approval() -> String {
+    business::DEFAULT_TEMPLATE_APPROVAL.to_string()
+}
+fn default_template_ask() -> String {
+    business::DEFAULT_TEMPLATE_ASK.to_string()
+}
+
+/// The Business secrets, read only to send or to check a webhook. Kept apart
+/// from [`Settings`] so they can't be serialised to a client by accident.
+struct BusinessSecrets {
+    access_token: String,
+    app_secret: String,
+    verify_token: String,
 }
 
 fn flag(conn: &Connection, key: &str, default: bool) -> rusqlite::Result<bool> {
     Ok(db::get_setting(conn, key)?.map_or(default, |v| v == "1"))
 }
 
+fn setting_or(conn: &Connection, key: &str, default: &str) -> rusqlite::Result<String> {
+    Ok(db::get_setting(conn, key)?
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| default.to_string()))
+}
+
+fn business_secrets(conn: &Connection) -> rusqlite::Result<BusinessSecrets> {
+    Ok(BusinessSecrets {
+        access_token: db::get_setting(conn, "whatsapp_business_access_token")?.unwrap_or_default(),
+        app_secret: db::get_setting(conn, "whatsapp_business_app_secret")?.unwrap_or_default(),
+        verify_token: db::get_setting(conn, "whatsapp_business_verify_token")?.unwrap_or_default(),
+    })
+}
+
 pub fn settings(conn: &Connection) -> rusqlite::Result<Settings> {
+    let secrets = business_secrets(conn)?;
     Ok(Settings {
         enabled: flag(conn, "whatsapp_enabled", false)?,
+        provider: db::get_setting(conn, "whatsapp_provider")?.unwrap_or_default(),
         notify_bookings: flag(conn, "whatsapp_notify_bookings", true)?,
         notify_loans: flag(conn, "whatsapp_notify_loans", true)?,
         organiser_updates: flag(conn, "whatsapp_organiser_updates", true)?,
         country_code: db::get_setting(conn, "whatsapp_country_code")?.unwrap_or_default(),
         public_url: db::get_setting(conn, "public_url")?.unwrap_or_default(),
+        business_phone_number_id: db::get_setting(conn, "whatsapp_business_phone_number_id")?
+            .unwrap_or_default(),
+        business_api_version: setting_or(
+            conn,
+            "whatsapp_business_api_version",
+            business::DEFAULT_API_VERSION,
+        )?,
+        business_language: setting_or(
+            conn,
+            "whatsapp_business_language",
+            business::DEFAULT_LANGUAGE,
+        )?,
+        business_template_notification: setting_or(
+            conn,
+            "whatsapp_business_template_notification",
+            business::DEFAULT_TEMPLATE_NOTIFICATION,
+        )?,
+        business_template_approval: setting_or(
+            conn,
+            "whatsapp_business_template_approval",
+            business::DEFAULT_TEMPLATE_APPROVAL,
+        )?,
+        business_template_ask: setting_or(
+            conn,
+            "whatsapp_business_template_ask",
+            business::DEFAULT_TEMPLATE_ASK,
+        )?,
+        business_access_token_set: !secrets.access_token.is_empty(),
+        business_app_secret_set: !secrets.app_secret.is_empty(),
+        business_verify_token_set: !secrets.verify_token.is_empty(),
     })
 }
 
-/// Is WhatsApp on for this church (and possible on this server)?
+/// The provider a church effectively uses. An explicit choice wins. Churches
+/// from before the choice existed keep working: on a server with a helper
+/// they mean "unofficial" (exactly what they always sent through); elsewhere
+/// they mean "business" if credentials are stored, else none yet.
+pub fn effective_provider(
+    conn: &Connection,
+    unofficial_available: bool,
+) -> rusqlite::Result<Option<ProviderKind>> {
+    let s = settings(conn)?;
+    if let Some(kind) = ProviderKind::parse(s.provider.trim()) {
+        return Ok(Some(kind));
+    }
+    if unofficial_available {
+        return Ok(Some(ProviderKind::Unofficial));
+    }
+    if business_configured(&s) {
+        return Ok(Some(ProviderKind::Business));
+    }
+    Ok(None)
+}
+
+/// Are the credentials needed to send through the Business Platform stored?
+fn business_configured(s: &Settings) -> bool {
+    !s.business_phone_number_id.trim().is_empty() && s.business_access_token_set
+}
+
+/// Builds the provider for one church, or says why it can't send right now.
+/// Used by the sender and the Settings page, so both agree.
+fn provider_for(
+    conn: &Connection,
+    providers: &Providers,
+) -> Result<Box<dyn WhatsAppProvider>, String> {
+    let s = settings(conn).map_err(|e| e.to_string())?;
+    match effective_provider(conn, providers.unofficial.is_some()).map_err(|e| e.to_string())? {
+        Some(ProviderKind::Unofficial) => match &providers.unofficial {
+            Some(h) => Ok(Box::new(HelperRef(h.clone()))),
+            None => Err("WhatsApp is set to the unofficial helper, but this server has none. \
+                         It is only available when hosting a single church with WHATSAPP_HELPER_URL set; \
+                         choose the WhatsApp Business Platform instead."
+                .into()),
+        },
+        Some(ProviderKind::Business) => {
+            let secrets = business_secrets(conn).map_err(|e| e.to_string())?;
+            if s.business_phone_number_id.trim().is_empty() || secrets.access_token.is_empty() {
+                return Err("WhatsApp is set to the Business Platform, but the phone number ID and access token \
+                            aren't filled in under Settings → WhatsApp."
+                    .into());
+            }
+            Ok(Box::new(business::BusinessProvider::new(
+                &providers.business_base,
+                business::BusinessConfig {
+                    phone_number_id: s.business_phone_number_id.trim().to_string(),
+                    access_token: secrets.access_token,
+                    api_version: s.business_api_version,
+                    language: s.business_language,
+                    template_notification: s.business_template_notification,
+                    template_approval: s.business_template_approval,
+                    template_ask: s.business_template_ask,
+                },
+            )))
+        }
+        None => Err("No WhatsApp connection is chosen yet. Choose one under Settings → WhatsApp.".into()),
+    }
+}
+
+/// Lets the shared `Arc<Helper>` be used through the provider trait.
+struct HelperRef(Arc<Helper>);
+
+impl WhatsAppProvider for HelperRef {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Unofficial
+    }
+
+    fn send(
+        &self,
+        msg: &ProviderOutgoing,
+        reference: &str,
+        ctx: SendContext,
+    ) -> Result<provider::Sent, SendError> {
+        self.0.send(msg, reference, ctx)
+    }
+}
+
+/// Is WhatsApp on for this church (and usable on this server)?
 pub fn is_on(conn: &Connection) -> rusqlite::Result<bool> {
-    Ok(ACTIVE.load(Ordering::Relaxed) && flag(conn, "whatsapp_enabled", false)?)
+    if !flag(conn, "whatsapp_enabled", false)? {
+        return Ok(false);
+    }
+    let s = settings(conn)?;
+    Ok(
+        match effective_provider(conn, ACTIVE.load(Ordering::Relaxed))? {
+            Some(ProviderKind::Unofficial) => ACTIVE.load(Ordering::Relaxed),
+            Some(ProviderKind::Business) => business_configured(&s),
+            None => false,
+        },
+    )
 }
 
 /// Should the public forms offer updates on WhatsApp?
@@ -567,13 +633,38 @@ pub fn loan_update(conn: &Connection, id: Id) -> Result<(), ApiError> {
 
 // ------------------------------------------------------------------ sender
 
-/// Starts the background task that hands queued messages to the helper.
-pub fn start(db: Arc<ChurchDb>, helper: Arc<Helper>) {
-    ACTIVE.store(true, Ordering::Relaxed);
+/// Starts the background task that hands queued messages to each church's
+/// provider. It serves every church this process hosts: quickly for churches
+/// whose databases are already open (anything queued was queued by a
+/// request, which opened its church), and with a slow full pass for retries
+/// belonging to quiet churches. In a cluster, only churches this node
+/// currently serves are included (`Store::open_churches` / `all_churches`),
+/// and none while it holds no lease.
+pub fn start(store: Arc<Store>, providers: Arc<Providers>) {
+    if providers.unofficial.is_some() {
+        ACTIVE.store(true, Ordering::Relaxed);
+    }
     tokio::spawn(async move {
+        // The full pass opens every church, so it runs at most this often.
+        let mut last_full = std::time::Instant::now() - StdDuration::from_secs(300);
         loop {
-            let (db2, helper2) = (db.clone(), helper.clone());
-            if let Err(e) = tokio::task::spawn_blocking(move || send_due(&db2, &helper2)).await {
+            let full = last_full.elapsed() >= StdDuration::from_secs(300);
+            if full {
+                last_full = std::time::Instant::now();
+            }
+            let (store2, providers2) = (store.clone(), providers.clone());
+            if let Err(e) = tokio::task::spawn_blocking(move || {
+                let churches = if full {
+                    store2.all_churches()
+                } else {
+                    store2.open_churches()
+                };
+                for db in churches {
+                    send_due(&db, &providers2);
+                }
+            })
+            .await
+            {
                 tracing::error!("WhatsApp sender failed: {e}");
             }
             // New messages wake us; failed ones are retried on a timer.
@@ -582,18 +673,26 @@ pub fn start(db: Arc<ChurchDb>, helper: Arc<Helper>) {
     });
 }
 
-struct Outgoing {
-    id: Id,
-    to: String,
-    body: String,
-    options: Option<Vec<String>>,
-    attempts: i64,
-    created_at: NaiveDateTime,
-}
-
-/// Sends everything that's due. Blocking: the database lock is only held
-/// between sends, never while waiting for the helper.
-pub fn send_due(db: &ChurchDb, helper: &Helper) {
+/// Sends everything that's due for one church, through its chosen provider.
+/// Blocking: the database lock is only held between sends, never while
+/// waiting for a provider.
+pub fn send_due(db: &ChurchDb, providers: &Providers) {
+    // Resolve the provider once per pass: if the church's choice can't send
+    // (no helper on this server, credentials missing), say so in Settings
+    // via the problem banner instead of hammering every message.
+    let provider = {
+        let conn = db.conn();
+        if !matches!(flag(&conn, "whatsapp_enabled", false), Ok(true)) {
+            return;
+        }
+        match provider_for(&conn, providers) {
+            Ok(p) => p,
+            Err(why) => {
+                set_problem(&conn, &why);
+                return;
+            }
+        }
+    };
     loop {
         let batch = {
             let conn = db.conn();
@@ -610,9 +709,35 @@ pub fn send_due(db: &ChurchDb, helper: &Helper) {
         }
         for m in batch {
             let reference = format!("outbox:{}", m.id);
-            let result = helper.send(&m.to, &m.body, m.options.as_deref(), &reference);
+            let in_window = {
+                let conn = db.conn();
+                window_open(&conn, &m.to)
+            };
+            let outgoing = ProviderOutgoing {
+                id: m.id,
+                to: m.to.clone(),
+                body: m.body.clone(),
+                options: m.options.clone(),
+                purpose: m.purpose.clone(),
+            };
+            let result = provider
+                .send(&outgoing, &reference, SendContext { in_window })
+                .map(|s| (s.message_id, s.chat));
+            // Meta told us the window we believed in is closed: forget it so
+            // the retry (a moment from now) sends a template instead.
+            let result = match result {
+                Err(SendError::WindowClosed(e)) => {
+                    let conn = db.conn();
+                    let _ = conn.execute(
+                        "DELETE FROM whatsapp_windows WHERE phone = ?1",
+                        [business::to_wa_id(&m.to)],
+                    );
+                    Err(SendError::Later(e))
+                }
+                other => other,
+            };
             let conn = db.conn();
-            if let Err(e) = record(&conn, &m, result) {
+            if let Err(e) = record(&conn, &m, provider.kind(), result) {
                 tracing::error!("recording a WhatsApp message: {e}");
                 return;
             }
@@ -620,9 +745,93 @@ pub fn send_due(db: &ChurchDb, helper: &Helper) {
     }
     let conn = db.conn();
     let cutoff = fmt_dt(utc_now() - Duration::days(KEEP_DAYS));
-    if let Err(e) = conn.execute("DELETE FROM whatsapp_outbox WHERE status <> 'pending' AND created_at < ?1", [cutoff]) {
+    if let Err(e) = conn.execute(
+        "DELETE FROM whatsapp_outbox WHERE status <> 'pending' AND created_at < ?1",
+        [cutoff],
+    ) {
         tracing::warn!("tidying the WhatsApp outbox: {e}");
     }
+    // Windows older than a day are closed by definition; keep a little slack.
+    let stale = fmt_dt(utc_now() - Duration::days(2));
+    if let Err(e) = conn.execute(
+        "DELETE FROM whatsapp_windows WHERE last_inbound_at < ?1",
+        [stale],
+    ) {
+        tracing::warn!("tidying WhatsApp windows: {e}");
+    }
+}
+
+/// Shows `text` in Settings → WhatsApp until sending works again. The stored
+/// form is "<when>|<text>" (see `overview`). Writing the same problem again
+/// is skipped, so a church that can't send isn't rewritten (and replicated)
+/// on every pass.
+fn set_problem(conn: &Connection, text: &str) {
+    let current = db::get_setting(conn, "whatsapp_problem")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    if current.split_once('|').map_or(current.as_str(), |(_, t)| t) == text {
+        return;
+    }
+    if let Err(e) = db::set_setting(
+        conn,
+        "whatsapp_problem",
+        &format!("{}|{text}", fmt_dt(utc_now())),
+    ) {
+        tracing::warn!("recording a WhatsApp problem: {e}");
+    }
+}
+
+/// Business: did this number message us within the last 24 hours? Windows
+/// are keyed by digits only, as Meta reports senders.
+fn window_open(conn: &Connection, phone: &str) -> bool {
+    let since = fmt_dt(utc_now() - Duration::hours(24));
+    conn.query_row(
+        "SELECT last_inbound_at FROM whatsapp_windows WHERE phone = ?1",
+        [business::to_wa_id(phone)],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some_and(|at| at >= since)
+}
+
+/// Forgets a person's 24-hour window (their phone number is personal data):
+/// called when their details are erased (`privacy`, staff account deletion).
+/// `raw` is the number as stored, which may be in local form.
+pub(crate) fn forget_window(conn: &Connection, raw: &str) {
+    let mut keys = vec![business::to_wa_id(raw)];
+    if let Ok(s) = settings(conn)
+        && let Ok(p) = normalize_phone(raw, &s.country_code)
+    {
+        keys.push(business::to_wa_id(&p));
+    }
+    for key in keys {
+        if !key.is_empty() {
+            let _ = conn.execute("DELETE FROM whatsapp_windows WHERE phone = ?1", [key]);
+        }
+    }
+}
+
+/// Business: remember an inbound message (opens the 24-hour window).
+fn note_inbound(conn: &Connection, wa_id: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO whatsapp_windows(phone, last_inbound_at) VALUES (?1, ?2)
+         ON CONFLICT(phone) DO UPDATE SET last_inbound_at = excluded.last_inbound_at",
+        params![business::to_wa_id(wa_id), fmt_dt(utc_now())],
+    )?;
+    Ok(())
+}
+
+struct Outgoing {
+    id: Id,
+    to: String,
+    body: String,
+    options: Option<Vec<String>>,
+    purpose: String,
+    attempts: i64,
+    created_at: NaiveDateTime,
 }
 
 fn due(conn: &Connection) -> rusqlite::Result<Vec<Outgoing>> {
@@ -630,7 +839,7 @@ fn due(conn: &Connection) -> rusqlite::Result<Vec<Outgoing>> {
         return Ok(vec![]);
     }
     let mut stmt = conn.prepare(
-        "SELECT id, to_phone, body, options, attempts, created_at FROM whatsapp_outbox
+        "SELECT id, to_phone, body, options, purpose, attempts, created_at FROM whatsapp_outbox
          WHERE status = 'pending' AND next_attempt_at <= ?1 ORDER BY id LIMIT 20",
     )?;
     let rows = stmt.query_map([fmt_dt(utc_now())], |r| {
@@ -638,44 +847,63 @@ fn due(conn: &Connection) -> rusqlite::Result<Vec<Outgoing>> {
             id: r.get(0)?,
             to: r.get(1)?,
             body: r.get(2)?,
-            options: r.get::<_, Option<String>>(3)?.and_then(|o| serde_json::from_str(&o).ok()),
-            attempts: r.get(4)?,
-            created_at: parse_dt(&r.get::<_, String>(5)?).unwrap_or_default(),
+            options: r
+                .get::<_, Option<String>>(3)?
+                .and_then(|o| serde_json::from_str(&o).ok()),
+            purpose: r.get(4)?,
+            attempts: r.get(5)?,
+            created_at: parse_dt(&r.get::<_, String>(6)?).unwrap_or_default(),
         })
     })?;
     rows.collect()
 }
 
-fn record(conn: &Connection, m: &Outgoing, result: Result<(String, String), SendError>) -> rusqlite::Result<()> {
+fn record(
+    conn: &Connection,
+    m: &Outgoing,
+    kind: ProviderKind,
+    result: Result<(String, String), SendError>,
+) -> rusqlite::Result<()> {
     let now = utc_now();
     let attempts = m.attempts + 1;
     match result {
         Ok((message_id, chat)) => {
             conn.execute(
                 "UPDATE whatsapp_outbox SET status = 'sent', attempts = ?1, message_id = ?2, chat = ?3, sent_at = ?4,
-                 last_error = '' WHERE id = ?5",
-                params![attempts, message_id, chat, fmt_dt(now), m.id],
+                 provider = ?5, last_error = '' WHERE id = ?6",
+                params![attempts, message_id, chat, fmt_dt(now), kind.as_str(), m.id],
             )?;
+            conn.execute("DELETE FROM settings WHERE key = 'whatsapp_problem'", [])?;
         }
         Err(e) => {
             let (error, retry) = match e {
                 SendError::Later(e) => (e, true),
                 SendError::Never(e) => (e, false),
+                // Resolved before recording; treat as retryable if it slips through.
+                SendError::WindowClosed(e) => (e, true),
             };
             let too_old = now - m.created_at > Duration::hours(GIVE_UP_AFTER_HOURS);
             if retry && attempts < MAX_ATTEMPTS && !too_old {
-                // 1, 2, 4, … minutes, at most an hour.
-                let wait = Duration::minutes((1_i64 << (attempts - 1).min(6)).min(60));
-                tracing::warn!("WhatsApp message {} not sent, trying again in {wait}: {error}", m.id);
+                // 1, 2, 4, … minutes, at most an hour. A just-closed window
+                // should not wait that long to fall back to a template.
+                let wait = if error.contains("131047") {
+                    Duration::seconds(5)
+                } else {
+                    Duration::minutes((1_i64 << (attempts - 1).min(6)).min(60))
+                };
+                tracing::warn!(
+                    "WhatsApp message {} not sent, trying again in {wait}: {error}",
+                    m.id
+                );
                 conn.execute(
-                    "UPDATE whatsapp_outbox SET attempts = ?1, next_attempt_at = ?2, last_error = ?3 WHERE id = ?4",
-                    params![attempts, fmt_dt(now + wait), error, m.id],
+                    "UPDATE whatsapp_outbox SET attempts = ?1, next_attempt_at = ?2, last_error = ?3, provider = ?4 WHERE id = ?5",
+                    params![attempts, fmt_dt(now + wait), error, kind.as_str(), m.id],
                 )?;
             } else {
                 tracing::warn!("WhatsApp message {} not sent, giving up: {error}", m.id);
                 conn.execute(
-                    "UPDATE whatsapp_outbox SET status = 'failed', attempts = ?1, last_error = ?2 WHERE id = ?3",
-                    params![attempts, error, m.id],
+                    "UPDATE whatsapp_outbox SET status = 'failed', attempts = ?1, last_error = ?2, provider = ?3 WHERE id = ?4",
+                    params![attempts, error, kind.as_str(), m.id],
                 )?;
             }
         }
@@ -805,11 +1033,199 @@ fn handle_vote(conn: &mut Connection, ev: &Value) -> Result<(), ApiError> {
         )
         .optional()?;
     let Some(poll) = poll else { return Ok(()) };
+    dispatch_choice(
+        conn,
+        &poll,
+        choice,
+        ev["sender_name"].as_str().unwrap_or(""),
+    )
+}
+
+/// Acts on an answer, however it arrived (unofficial poll vote, Business
+/// reply button or template quick reply). All checks are shared.
+fn dispatch_choice(
+    conn: &mut Connection,
+    poll: &Poll,
+    choice: &str,
+    sender_name: &str,
+) -> Result<(), ApiError> {
     match poll.purpose.as_str() {
-        "booking" | "loan" => staff_vote(conn, &poll, choice),
-        "ask" => group_answer(conn, &poll, choice, ev["sender_name"].as_str().unwrap_or("")),
+        "booking" | "loan" => staff_vote(conn, poll, choice),
+        "ask" => group_answer(conn, poll, choice, sender_name),
         _ => Ok(()),
     }
+}
+
+// ------------------------------------------------------- Business webhooks
+
+/// A church's Business webhook details, when it uses that provider.
+fn business_webhook(conn: &Connection) -> rusqlite::Result<Option<(Settings, BusinessSecrets)>> {
+    let s = settings(conn)?;
+    if s.business_phone_number_id.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((s, business_secrets(conn)?)))
+}
+
+/// `GET /api/whatsapp/business/events`: Meta's webhook verification. Echoes
+/// the challenge when the verify token matches the church's.
+async fn business_verify(
+    church: Church,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let conn = church.conn();
+    let ok = business_webhook(&conn)
+        .ok()
+        .flatten()
+        .is_some_and(|(_, secrets)| {
+            !secrets.verify_token.is_empty()
+                && q.get("hub.mode").map(String::as_str) == Some("subscribe")
+                && q.get("hub.verify_token")
+                    .is_some_and(|t| constant_time_eq(t, &secrets.verify_token))
+        });
+    match (ok, q.get("hub.challenge")) {
+        (true, Some(challenge)) => (StatusCode::OK, challenge.clone()).into_response(),
+        _ => ApiError::unauthorized_msg("Bad verify token").into_response(),
+    }
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// `POST /api/whatsapp/business/events`: what Meta heard back (button taps,
+/// messages that open the 24-hour window, delivery failures).
+async fn business_events(church: Church, headers: HeaderMap, body: Bytes) -> Response {
+    let mut conn = church.conn();
+    let Some((s, secrets)) = (match business_webhook(&conn) {
+        Ok(w) => w,
+        Err(e) => {
+            tracing::error!("reading Business webhook settings: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    }) else {
+        return ApiError::not_found().into_response();
+    };
+    if !business::verify_signature(&secrets.app_secret, &headers, &body) {
+        tracing::warn!("ignored a Business webhook event with a missing or wrong signature");
+        return ApiError::unauthorized_msg("Bad signature").into_response();
+    }
+    let Ok(ev) = serde_json::from_slice::<Value>(&body) else {
+        return ApiError::bad("Not JSON").into_response();
+    };
+    match handle_business_event(&mut conn, &s, &ev) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        // Only our own failures: Meta will try again.
+        Err(e) => {
+            tracing::error!("handling a Business webhook event: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    }
+}
+
+pub fn handle_business_event(
+    conn: &mut Connection,
+    s: &Settings,
+    ev: &Value,
+) -> Result<(), ApiError> {
+    for inbound in business::parse_events(ev) {
+        match inbound {
+            business::Inbound::InboundMessage {
+                from,
+                phone_number_id,
+                ..
+            } => {
+                if phone_number_id == s.business_phone_number_id.trim() {
+                    note_inbound(conn, &from)?;
+                }
+            }
+            business::Inbound::Choice {
+                payload,
+                from,
+                sender_name,
+                phone_number_id,
+            } => {
+                if phone_number_id != s.business_phone_number_id.trim() {
+                    tracing::warn!("ignored a Business choice for another number");
+                    continue;
+                }
+                handle_business_choice(conn, &payload, &from, &sender_name)?;
+            }
+            business::Inbound::DeliveryFailed { message_id, error } => {
+                if !message_id.is_empty() {
+                    conn.execute(
+                        "UPDATE whatsapp_outbox SET last_error = ?1 WHERE message_id = ?2",
+                        params![error, message_id],
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A Business button tap. The payload names the outbox row and the option
+/// index; unlike the unofficial helper, Meta reliably reports the sender,
+/// so the tap is only honoured from the number the buttons were sent to.
+fn handle_business_choice(
+    conn: &mut Connection,
+    payload: &str,
+    from: &str,
+    sender_name: &str,
+) -> Result<(), ApiError> {
+    let Some((row, index)) = business::parse_button_id(payload) else {
+        return Ok(());
+    };
+    let found = conn
+        .query_row(
+            "SELECT id, to_phone, purpose, target_id, user_id, group_id, payload, answer, target_version, options \
+             FROM whatsapp_outbox WHERE id = ?1 AND options IS NOT NULL",
+            [row],
+            |r| {
+                Ok((
+                    Poll {
+                        id: r.get(0)?,
+                        to: r.get(1)?,
+                        purpose: r.get(2)?,
+                        target_id: r.get::<_, Option<Id>>(3)?.unwrap_or(0),
+                        user_id: r.get(4)?,
+                        group_id: r.get(5)?,
+                        payload: r.get(6)?,
+                        answer: r.get(7)?,
+                        target_version: r.get(8)?,
+                    },
+                    r.get::<_, Option<String>>(9)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((poll, options)) = found else {
+        return Ok(());
+    };
+    if business::to_wa_id(&poll.to) != business::to_wa_id(from) {
+        tracing::warn!("ignored a Business choice from a number the buttons weren't sent to");
+        return Ok(());
+    }
+    let options: Vec<String> = options
+        .and_then(|o| serde_json::from_str(&o).ok())
+        .unwrap_or_default();
+    let Some(choice) = options.get(index) else {
+        return Ok(());
+    };
+    let choice = choice.clone();
+    dispatch_choice(conn, &poll, &choice, sender_name)
 }
 
 /// A poll goes to one person in a private chat, so only they can vote on it.
@@ -978,7 +1394,9 @@ fn group_answer(conn: &mut Connection, poll: &Poll, choice: &str, sender_name: &
 // ----------------------------------------------------------- admin and staff
 
 fn helper_or_404(st: &AppState) -> Result<&Arc<Helper>, ApiError> {
-    st.whatsapp.as_ref().ok_or_else(|| ApiError::not_found_msg("WhatsApp isn't set up on this server"))
+    st.whatsapp.as_ref().ok_or_else(|| {
+        ApiError::not_found_msg("The unofficial WhatsApp helper isn't set up on this server")
+    })
 }
 
 #[derive(Serialize)]
@@ -988,6 +1406,7 @@ struct OutboxRow {
     body: String,
     poll: bool,
     status: String,
+    provider: String,
     attempts: i64,
     last_error: String,
     answer: String,
@@ -996,10 +1415,13 @@ struct OutboxRow {
 }
 
 /// `GET /api/whatsapp`: whether WhatsApp is available and on; for admins also
-/// the settings, the helper's state and recent messages.
+/// the settings, each provider's state and recent messages.
 async fn overview(State(st): State<AppState>, staff: Staff, church: Church) -> ApiResult<Value> {
-    let available = st.whatsapp.is_some();
-    let (s, problem, counts, recent) = {
+    let unofficial_available = st.whatsapp.is_some();
+    // The Business Platform needs no server-side setup (credentials are the
+    // church's), so WhatsApp can always be set up somehow.
+    let available = true;
+    let (s, problem, counts, recent, effective, on, business_check) = {
         let conn = church.conn();
         let s = settings(&conn)?;
         let problem = db::get_setting(&conn, "whatsapp_problem")?.unwrap_or_default();
@@ -1009,7 +1431,7 @@ async fn overview(State(st): State<AppState>, staff: Staff, church: Church) -> A
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let mut stmt = conn.prepare(
-            "SELECT id, to_phone, body, options IS NOT NULL, status, attempts, last_error, answer, created_at, sent_at
+            "SELECT id, to_phone, body, options IS NOT NULL, status, provider, attempts, last_error, answer, created_at, sent_at
              FROM whatsapp_outbox ORDER BY id DESC LIMIT 30",
         )?;
         let recent: Vec<OutboxRow> = stmt
@@ -1020,39 +1442,84 @@ async fn overview(State(st): State<AppState>, staff: Staff, church: Church) -> A
                     body: r.get(2)?,
                     poll: r.get(3)?,
                     status: r.get(4)?,
-                    attempts: r.get(5)?,
-                    last_error: r.get(6)?,
-                    answer: r.get(7)?,
-                    created_at: r.get(8)?,
-                    sent_at: r.get(9)?,
+                    provider: r.get(5)?,
+                    attempts: r.get(6)?,
+                    last_error: r.get(7)?,
+                    answer: r.get(8)?,
+                    created_at: r.get(9)?,
+                    sent_at: r.get(10)?,
                 })
             })?
             .collect::<Result<_, _>>()?;
-        (s, problem, counts, recent)
+        let effective = effective_provider(&conn, unofficial_available)?;
+        let on = is_on(&conn)?;
+        // Credentials for a live check, read before letting go of the lock.
+        let business_check = if business_configured(&s) {
+            let secrets = business_secrets(&conn)?;
+            Some(business::BusinessConfig {
+                phone_number_id: s.business_phone_number_id.trim().to_string(),
+                access_token: secrets.access_token,
+                api_version: s.business_api_version.clone(),
+                language: s.business_language.clone(),
+                template_notification: s.business_template_notification.clone(),
+                template_approval: s.business_template_approval.clone(),
+                template_ask: s.business_template_ask.clone(),
+            })
+        } else {
+            None
+        };
+        (s, problem, counts, recent, effective, on, business_check)
     };
-    let on = available && s.enabled;
     if !staff.has(Role::Admin) {
-        return Ok(Json(json!({ "available": available, "enabled": on })));
+        return Ok(Json(
+            json!({ "available": available, "enabled": on, "provider": effective.map(|k| k.as_str()) }),
+        ));
     }
-    // Asking the helper may take a moment; the database isn't locked meanwhile.
+    // Asking a provider may take a moment; the database isn't locked meanwhile.
     let helper = match &st.whatsapp {
         Some(h) => {
             let h = h.clone();
             match tokio::task::spawn_blocking(move || h.status()).await {
-                Ok(Ok(v)) => json!({ "ok": true, "linked": v["linked"], "connected": v["connected"], "logged_in": v["logged_in"],
-                                     "phone": v["phone"], "waiting_for_scan": v["qr"].is_string() }),
+                Ok(Ok(v)) => {
+                    json!({ "ok": true, "linked": v["linked"], "connected": v["connected"], "logged_in": v["logged_in"],
+                                     "phone": v["phone"], "waiting_for_scan": v["qr"].is_string() })
+                }
                 Ok(Err(e)) => json!({ "ok": false, "error": e }),
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
             }
         }
         None => Value::Null,
     };
-    let (problem_at, problem) = problem.split_once('|').map_or((String::new(), problem.clone()), |(a, b)| (a.into(), b.into()));
+    let business = match business_check {
+        Some(cfg) => {
+            let base = st.whatsapp_providers.business_base.clone();
+            match tokio::task::spawn_blocking(move || {
+                business::BusinessProvider::new(&base, cfg).status()
+            })
+            .await
+            {
+                Ok(Ok(v)) => json!({ "ok": true, "display_phone_number": v["display_phone_number"],
+                                     "verified_name": v["verified_name"], "quality_rating": v["quality_rating"],
+                                     "name_status": v["name_status"] }),
+                Ok(Err(e)) => json!({ "ok": false, "error": e }),
+                Err(e) => json!({ "ok": false, "error": e.to_string() }),
+            }
+        }
+        None => Value::Null,
+    };
+    let (problem_at, problem) = problem
+        .split_once('|')
+        .map_or((String::new(), problem.clone()), |(a, b)| {
+            (a.into(), b.into())
+        });
     Ok(Json(json!({
         "available": available,
+        "unofficial_available": unofficial_available,
         "enabled": on,
+        "provider": effective.map(|k| k.as_str()),
         "settings": s,
         "helper": helper,
+        "business": business,
         "problem": problem,
         "problem_at": problem_at,
         "pending": counts.0,
@@ -1061,27 +1528,215 @@ async fn overview(State(st): State<AppState>, staff: Staff, church: Church) -> A
     })))
 }
 
-async fn put_settings(State(st): State<AppState>, staff: Staff, church: Church, Json(b): Json<Settings>) -> ApiResult<Settings> {
+/// What `PUT /api/whatsapp/settings` accepts: the settings, plus any secrets
+/// being (re)entered. An absent or empty secret keeps the stored one, so the
+/// Settings page never has to hold them; `business_clear_secrets` removes
+/// them (e.g. before handing the database to someone else).
+#[derive(Deserialize)]
+struct PutSettingsIn {
+    #[serde(flatten)]
+    settings: Settings,
+    #[serde(default)]
+    business_access_token: Option<String>,
+    #[serde(default)]
+    business_app_secret: Option<String>,
+    #[serde(default)]
+    business_verify_token: Option<String>,
+    #[serde(default)]
+    business_clear_secrets: bool,
+}
+
+fn valid_template_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 512
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+}
+
+async fn put_settings(
+    State(st): State<AppState>,
+    staff: Staff,
+    church: Church,
+    Json(input): Json<PutSettingsIn>,
+) -> ApiResult<Settings> {
     staff.require(Role::Admin)?;
-    if b.enabled {
-        helper_or_404(&st)?;
-    }
+    let b = input.settings;
+    let conn = church.conn();
+    let current = settings(&conn)?;
+    let secrets = business_secrets(&conn)?;
+
+    // Keep the stored choice when the client didn't send one (older clients).
+    let provider_text = if b.provider.trim().is_empty() {
+        current.provider.clone()
+    } else {
+        b.provider.trim().to_string()
+    };
+    let provider = if provider_text.is_empty() {
+        None
+    } else {
+        Some(ProviderKind::parse(&provider_text).ok_or_else(|| {
+            ApiError::bad("Choose the unofficial helper or the WhatsApp Business Platform")
+        })?)
+    };
+
     let country_code = b.country_code.trim().trim_start_matches('+').to_string();
-    if !country_code.is_empty() && (country_code.len() > 4 || !country_code.bytes().all(|c| c.is_ascii_digit()) || country_code.starts_with('0')) {
-        return Err(ApiError::bad("The country code is digits only, e.g. 44 for the UK or 1 for the US"));
+    if !country_code.is_empty()
+        && (country_code.len() > 4
+            || !country_code.bytes().all(|c| c.is_ascii_digit())
+            || country_code.starts_with('0'))
+    {
+        return Err(ApiError::bad(
+            "The country code is digits only, e.g. 44 for the UK or 1 for the US",
+        ));
     }
     let public_url = b.public_url.trim().trim_end_matches('/').to_string();
-    if !public_url.is_empty() && !(public_url.starts_with("https://") || public_url.starts_with("http://")) {
-        return Err(ApiError::bad("RoomLog's address should start with https://"));
+    if !public_url.is_empty()
+        && !(public_url.starts_with("https://") || public_url.starts_with("http://"))
+    {
+        return Err(ApiError::bad(
+            "RoomLog's address should start with https://",
+        ));
     }
-    let conn = church.conn();
+
+    let secret_after = |new: &Option<String>, old: &str| -> String {
+        if input.business_clear_secrets {
+            String::new()
+        } else {
+            new.as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .unwrap_or(old)
+                .to_string()
+        }
+    };
+    let access_token = secret_after(&input.business_access_token, &secrets.access_token);
+    let app_secret = secret_after(&input.business_app_secret, &secrets.app_secret);
+    let verify_token = secret_after(&input.business_verify_token, &secrets.verify_token);
+
+    let phone_number_id = b.business_phone_number_id.trim().to_string();
+    if !phone_number_id.is_empty()
+        && (!(5..=20).contains(&phone_number_id.len())
+            || !phone_number_id.bytes().all(|c| c.is_ascii_digit()))
+    {
+        return Err(ApiError::bad(
+            "The phone number ID is the long number Meta gives the sender number (digits only), not the phone number itself",
+        ));
+    }
+    let api_version = b.business_api_version.trim().to_string();
+    let version_ok = api_version
+        .strip_prefix('v')
+        .and_then(|rest| rest.split_once('.'))
+        .is_some_and(|(a, rest)| {
+            !a.is_empty()
+                && a.bytes().all(|c| c.is_ascii_digit())
+                && !rest.is_empty()
+                && rest.bytes().all(|c| c.is_ascii_digit())
+        });
+    if !version_ok {
+        return Err(ApiError::bad("The API version looks like v21.0"));
+    }
+    let language = b.business_language.trim().to_string();
+    if language.is_empty()
+        || language.len() > 20
+        || !language
+            .bytes()
+            .all(|c| c.is_ascii_alphabetic() || c == b'_')
+    {
+        return Err(ApiError::bad(
+            "The template language is a code like en_GB, exactly as the templates were created",
+        ));
+    }
+    for (what, name) in [
+        ("notification", &b.business_template_notification),
+        ("approval", &b.business_template_approval),
+        ("manage-with-less", &b.business_template_ask),
+    ] {
+        if !valid_template_name(name.trim()) {
+            return Err(ApiError::bad(format!(
+                "The {what} template name is lowercase letters, digits and underscores, as in Meta's WhatsApp Manager"
+            )));
+        }
+    }
+
+    if b.enabled {
+        // What would this church send through after saving?
+        let chosen = provider.or(
+            match (
+                st.whatsapp.is_some(),
+                !phone_number_id.is_empty() && !access_token.is_empty(),
+            ) {
+                (true, _) => Some(ProviderKind::Unofficial),
+                (false, true) => Some(ProviderKind::Business),
+                (false, false) => None,
+            },
+        );
+        match chosen {
+            Some(ProviderKind::Unofficial) => {
+                helper_or_404(&st)?;
+            }
+            Some(ProviderKind::Business) => {
+                if phone_number_id.is_empty() || access_token.is_empty() {
+                    return Err(ApiError::bad(
+                        "Add the Meta phone number ID and access token to use the WhatsApp Business Platform",
+                    ));
+                }
+                if app_secret.is_empty() || verify_token.is_empty() {
+                    return Err(ApiError::bad(
+                        "Add the Meta app secret and a webhook verify token too: without them RoomLog can't trust the button taps Meta sends back",
+                    ));
+                }
+                if verify_token.len() < 8 {
+                    return Err(ApiError::bad(
+                        "The webhook verify token should be at least 8 characters (any secret you make up, entered in Meta too)",
+                    ));
+                }
+            }
+            None => {
+                // Nothing usable: until now this meant "no helper".
+                helper_or_404(&st)?;
+                return Err(ApiError::bad("Choose a WhatsApp connection first"));
+            }
+        }
+    }
+
     let bit = |v: bool| if v { "1" } else { "0" };
     db::set_setting(&conn, "whatsapp_enabled", bit(b.enabled))?;
+    db::set_setting(&conn, "whatsapp_provider", &provider_text)?;
     db::set_setting(&conn, "whatsapp_notify_bookings", bit(b.notify_bookings))?;
     db::set_setting(&conn, "whatsapp_notify_loans", bit(b.notify_loans))?;
-    db::set_setting(&conn, "whatsapp_organiser_updates", bit(b.organiser_updates))?;
+    db::set_setting(
+        &conn,
+        "whatsapp_organiser_updates",
+        bit(b.organiser_updates),
+    )?;
     db::set_setting(&conn, "whatsapp_country_code", &country_code)?;
     db::set_setting(&conn, "public_url", &clean(&public_url, "Address")?)?;
+    db::set_setting(
+        &conn,
+        "whatsapp_business_phone_number_id",
+        &clean(&phone_number_id, "Phone number ID")?,
+    )?;
+    db::set_setting(&conn, "whatsapp_business_api_version", &api_version)?;
+    db::set_setting(&conn, "whatsapp_business_language", &language)?;
+    db::set_setting(
+        &conn,
+        "whatsapp_business_template_notification",
+        b.business_template_notification.trim(),
+    )?;
+    db::set_setting(
+        &conn,
+        "whatsapp_business_template_approval",
+        b.business_template_approval.trim(),
+    )?;
+    db::set_setting(
+        &conn,
+        "whatsapp_business_template_ask",
+        b.business_template_ask.trim(),
+    )?;
+    db::set_setting(&conn, "whatsapp_business_access_token", &access_token)?;
+    db::set_setting(&conn, "whatsapp_business_app_secret", &app_secret)?;
+    db::set_setting(&conn, "whatsapp_business_verify_token", &verify_token)?;
     if b.enabled {
         WAKE.notify_one();
     }
@@ -1110,9 +1765,8 @@ async fn unlink(State(st): State<AppState>, staff: Staff) -> ApiResult<Value> {
 }
 
 /// Sends a test message to the admin's own number.
-async fn test_message(State(st): State<AppState>, staff: Staff, church: Church) -> ApiResult<Value> {
+async fn test_message(State(_st): State<AppState>, staff: Staff, church: Church) -> ApiResult<Value> {
     staff.require(Role::Admin)?;
-    helper_or_404(&st)?;
     let conn = church.conn();
     if !is_on(&conn)? {
         return Err(ApiError::conflict("Turn WhatsApp on first", None));
@@ -1246,6 +1900,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/whatsapp/test", post(test_message))
         .route("/api/whatsapp/retry", post(retry))
         .route("/api/whatsapp/events", post(events))
+        .route("/api/whatsapp/business/events", get(business_verify).post(business_events))
         .route("/api/me/whatsapp", put(put_mine))
         .route("/api/loans/{id}/whatsapp-ask", get(asks_for_loan).post(ask_group))
 }
@@ -1253,6 +1908,8 @@ pub fn routes() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
 
     #[test]
     fn phone_numbers() {
@@ -1288,6 +1945,24 @@ mod tests {
         assert!(!h.verify(&sign(now - 3600, "a-long-enough-secret"), body, now), "replayed later");
         assert!(!h.verify(&sign(now, "a-long-enough-secret"), b"{}", now), "body changed");
         assert!(!h.verify(&HeaderMap::new(), body, now), "unsigned");
+    }
+
+    #[test]
+    fn provider_choice_defaults_keep_existing_churches_working() {
+        let conn = crate::db::open(":memory:").unwrap();
+        // No choice stored: a server with a helper means unofficial, as before.
+        assert_eq!(effective_provider(&conn, true).unwrap(), Some(ProviderKind::Unofficial));
+        assert_eq!(effective_provider(&conn, false).unwrap(), None);
+        // An explicit choice wins either way.
+        db::set_setting(&conn, "whatsapp_provider", "business").unwrap();
+        assert_eq!(effective_provider(&conn, true).unwrap(), Some(ProviderKind::Business));
+        db::set_setting(&conn, "whatsapp_provider", "unofficial").unwrap();
+        assert_eq!(effective_provider(&conn, false).unwrap(), Some(ProviderKind::Unofficial));
+        // No choice, but Business credentials stored and no helper: business.
+        db::set_setting(&conn, "whatsapp_provider", "").unwrap();
+        db::set_setting(&conn, "whatsapp_business_phone_number_id", "123456789").unwrap();
+        db::set_setting(&conn, "whatsapp_business_access_token", "token").unwrap();
+        assert_eq!(effective_provider(&conn, false).unwrap(), Some(ProviderKind::Business));
     }
 
     #[test]
