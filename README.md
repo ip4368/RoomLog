@@ -47,7 +47,7 @@ browser's). Until you do, RoomLog uses the server's, which on most servers and i
 | `ADMIN_PASSWORD`     | *(first run)*  | Creates the first staff account, `admin`, with this password (min 8 chars). Ignored once accounts exist. |
 | `DATABASE_PATH`      | `roomlog.db`   | SQLite file. Back this file up (it's the whole system). Before a new version upgrades it, a copy of the old file is saved next to it as `<file>.v<N>-backup-<time>`. |
 | `BIND`               | `0.0.0.0:8080` | Listen address                                                |
-| `COOKIE_SECURE`      | off            | Set to `1` when served over HTTPS (recommended)               |
+| `COOKIE_SECURE`      | auto           | Session cookies are `Secure` when the request arrives over HTTPS (or on localhost). Set to `1` to always require it, or `0` only for plain-HTTP testing |
 | `TRUST_PROXY`        | `auto`         | Whose `X-Forwarded-For` to believe when working out a visitor's address (for rate limits). `auto`: only from the same machine or a private network, i.e. your own reverse proxy. `always` or `never` to override. |
 | `LOG_FORMAT`         | text           | `json` for one JSON object per line                           |
 | `RUST_LOG`           | `info`         | Log detail, e.g. `debug` or `roomlog=debug,info`              |
@@ -446,6 +446,8 @@ DATABASE_PATH=demo.db cargo run -- seed-demo && DATABASE_PATH=demo.db ADMIN_PASS
 * `src/bookings.rs`: room booking API (staff + public)
 * `src/api.rs`: the rest of the JSON API (admin + public)
 * `docs/room-booking.md`: why bookings work the way they do
+* `docs/privacy/`: GDPR pack (RoPA, notices, retention, DPA template, DPIA, breach runbook). Start at `docs/privacy/README.md` before hosting for other organisations. In the app: Settings → Privacy for person search/export/erasure, retention and the audit log
+* `src/privacy.rs`: audit log, per-person rights tooling and the retention job
 * `docs/equipment-kinds.md`: equipment kinds (the tree) and how availability works over it
 * `static/`: the PWA (vanilla JS, no build step), embedded into the binary at compile time
 * `deploy/`, `Dockerfile`: Docker Compose with Caddy (one church, or many in `deploy/multi/`), and a systemd unit

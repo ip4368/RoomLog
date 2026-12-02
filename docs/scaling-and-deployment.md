@@ -346,7 +346,8 @@ the failure can be lost.
 * Billing, if any (whether it's needed is open question 4).
 * Per-church metrics (requests, DB size, last active) for capacity planning and spotting
   abuse.
-* Data retention and deletion policy, and a status page.
+* Data retention and deletion policy — **done** (see `docs/privacy/`:
+  retention job, per-person rights tooling, audit log), and a status page.
 
 ## Risks
 
