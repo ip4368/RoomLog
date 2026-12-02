@@ -24,7 +24,8 @@ pub struct Rule {
     pub every: Duration,
 }
 
-/// Logging in, and changing your own password (which checks the current one).
+/// Logging in, and anything else that checks your password: changing it, and
+/// confirming it again before something sensitive (see `rule_for`).
 pub const LOGIN: Rule = Rule { burst: 10, every: Duration::from_secs(30) };
 /// Failed logins for one username, from anywhere. Slows down guessing spread
 /// over many addresses; the cost is that someone attacking an account can make
@@ -44,7 +45,16 @@ pub const CHECK: Rule = Rule { burst: 60, every: Duration::from_secs(2) };
 /// routes sharing a name share a budget.
 fn rule_for(method: &Method, path: &str) -> Option<(&'static str, Rule)> {
     match (method.as_str(), path) {
-        ("POST", "/api/login" | "/api/me/password") => Some(("login", LOGIN)),
+        (
+            "POST",
+            "/api/login"
+            | "/api/me/password"
+            | "/api/me/delete"
+            | "/api/me/2fa/off"
+            | "/api/me/2fa/recovery"
+            | "/api/export"
+            | "/api/church/close",
+        ) => Some(("login", LOGIN)),
         ("POST", "/api/public/requests" | "/api/public/bookings") => Some(("submit", SUBMIT)),
         ("POST", "/api/platform/signup") => Some(("signup-attempts", SIGNUP_ATTEMPTS)),
         ("POST", "/api/public/check" | "/api/public/bookings/check") | ("GET", "/api/public/availability") => {
@@ -196,14 +206,16 @@ pub fn client_key(req: &Request, trust: TrustProxy) -> String {
     }
 }
 
-pub fn too_many(wait: Duration) -> Response {
+/// "Too many attempts. Please wait 30 seconds and try again."
+pub fn wait_message(wait: Duration) -> String {
     let secs = wait.as_secs().max(1);
     let when = if secs < 90 { format!("{secs} seconds") } else { format!("{} minutes", secs.div_ceil(60)) };
-    let mut resp = (
-        StatusCode::TOO_MANY_REQUESTS,
-        Json(json!({ "error": format!("Too many attempts. Please wait {when} and try again.") })),
-    )
-        .into_response();
+    format!("Too many attempts. Please wait {when} and try again.")
+}
+
+pub fn too_many(wait: Duration) -> Response {
+    let secs = wait.as_secs().max(1);
+    let mut resp = (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": wait_message(wait) }))).into_response();
     resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(secs));
     resp
 }

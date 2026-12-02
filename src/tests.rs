@@ -1689,6 +1689,58 @@ async fn admins_can_be_required_to_use_two_factor() {
     assert_eq!(admin.call("POST", "/api/me/2fa/off", Some(json!({"password": "correct horse"}))).await.0, StatusCode::CONFLICT);
 }
 
+#[tokio::test]
+async fn sessions_are_kept_hashed_and_sensitive_changes_need_more_than_a_session() {
+    use sha2::{Digest, Sha256};
+    let (mut admin, store) = system_with_store(false);
+    admin.login_admin().await;
+
+    // The database keeps a hash of the session token, and the hash doesn't log anyone in.
+    let token = admin.cookie.as_ref().unwrap().split_once('=').unwrap().1.to_string();
+    let crate::tenancy::Store::Single(db) = &*store else { panic!("single mode") };
+    let stored: Vec<String> =
+        db.conn().prepare("SELECT token FROM sessions").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    let hashed: String = Sha256::digest(token.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(stored, vec![hashed.clone()]);
+    let mut thief = admin.same_system();
+    thief.cookie = Some(format!("roomlog_session={hashed}"));
+    assert_eq!(thief.call("GET", "/api/me", None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(admin.ok("GET", "/api/me/sessions", None).await[0]["this_device"], true);
+
+    // With two-factor sign-in on, the password alone can't make new recovery codes or turn it off.
+    let s = admin.ok("POST", "/api/me/2fa/setup", None).await;
+    let secret = s["secret"].as_str().unwrap().to_string();
+    let r = admin.ok("POST", "/api/me/2fa/confirm", Some(json!({"code": crate::totp::current_code(&secret, 0)}))).await;
+    let codes: Vec<String> = r["recovery_codes"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_string()).collect();
+    let with = |code: &str| json!({"password": "correct horse", "code": code});
+    for path in ["/api/me/2fa/recovery", "/api/me/2fa/off"] {
+        assert_eq!(admin.call("POST", path, Some(json!({"password": "correct horse"}))).await.0, StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(admin.call("POST", path, Some(with("000000"))).await.0, StatusCode::BAD_REQUEST, "{path}");
+    }
+    // A recovery code will do (a lost phone), and so will the app's next code.
+    let fresh = admin.ok("POST", "/api/me/2fa/recovery", Some(with(&codes[0]))).await;
+    assert_eq!(fresh["recovery_codes"].as_array().unwrap().len(), 10);
+    admin.ok("POST", "/api/me/2fa/off", Some(with(&crate::totp::current_code(&secret, 1)))).await;
+    assert_eq!(admin.ok("GET", "/api/me", None).await["two_factor"], false);
+
+    // Wrong passwords when asked to confirm count like failed logins: once the budget is used
+    // up, even the right password waits, and nothing happens.
+    let mut limited = false;
+    for _ in 0..12 {
+        let (st, _) = admin.call("POST", "/api/me/delete", Some(json!({"password": "wrong guess"}))).await;
+        if st == StatusCode::TOO_MANY_REQUESTS {
+            limited = true;
+            break;
+        }
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+    assert!(limited, "guessing is limited");
+    assert_eq!(admin.call("POST", "/api/me/delete", Some(json!({"password": "correct horse"}))).await.0, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(auth::user_count(&db.conn()).unwrap(), 1, "the account is still there");
+    let log = admin.ok("GET", "/api/audit", None).await.to_string();
+    assert!(log.contains("confirmation failed") && log.contains("wrong two-factor code"), "{log}");
+}
+
 #[test]
 fn the_daily_clean_up_removes_details_after_the_retention_period() {
     let mut conn = db::open(":memory:").unwrap();

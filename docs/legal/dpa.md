@@ -321,10 +321,12 @@ claim).
   passwords.
 * Optional two-factor sign-in (TOTP, with recovery codes). [We require it for admins.]
 * Sessions end after 7 days without use, and after 30 days in any case. Staff can see their
-  devices and log out everywhere.
+  devices and log out everywhere. Only a hash of each session token is stored.
+* Turning off two-factor sign-in, or making new recovery codes, needs the password and a code.
 * Session cookies are `HttpOnly`, `SameSite` and `Secure`.
 * Rate limits: each address gets 10 login attempts, then one every 30 seconds; each username
-  gets 10 failed logins, then one a minute from anywhere; the public request forms and sign-up
+  gets 10 failed logins, then one a minute from anywhere, and wrong passwords or codes given to
+  confirm a sensitive action count towards the same limit; the public request forms and sign-up
   are limited per address.
 * Exporting the whole database needs the admin's password again, is recorded, and can leave
   out staff passwords.

@@ -227,13 +227,14 @@ struct ExportIn {
 /// in wherever it runs, unless `without_passwords`. It's everyone's data, so
 /// the admin's password is asked for again and the download is logged.
 async fn export(
+    axum::extract::State(st): axum::extract::State<AppState>,
     staff: Staff,
     church: Church,
     Extension(client): Extension<crate::limits::Client>,
     Json(b): Json<ExportIn>,
 ) -> Result<Response, ApiError> {
     staff.require(Role::Admin)?;
-    crate::auth::confirm_password(&church, &staff, b.password).await?;
+    crate::auth::confirm_password(&st, &church, &staff, &client, b.password).await?;
     let tmp = std::env::temp_dir().join(format!("roomlog-export-{}.db", random_token(16)));
     let result = (|| -> Result<Vec<u8>, ApiError> {
         church.conn().execute("VACUUM INTO ?1", [tmp.to_string_lossy()])?;

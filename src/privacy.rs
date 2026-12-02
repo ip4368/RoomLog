@@ -1051,7 +1051,7 @@ async fn close_church(
     if !hosted(&st) {
         return Err(ApiError::not_found());
     }
-    crate::auth::confirm_password(&church, &staff, b.password).await?;
+    crate::auth::confirm_password(&st, &church, &staff, &client, b.password).await?;
     let name = crate::db::get_settings(&church.conn())?.church_name;
     if b.name.trim().to_lowercase() != name.trim().to_lowercase() {
         return Err(ApiError::bad(format!("Type the church's name, {name}, to confirm")));

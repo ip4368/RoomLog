@@ -285,7 +285,12 @@ turns two-factor sign-in off).
 * **Activity:** who signed in, changed accounts or settings, exported data or acted on requests,
   with coarse addresses (the last part removed).
 * **Two-factor sign-in** with an authenticator app, and recovery codes, under *Your account*,
-  where staff also see and sign out their devices. Sessions end after 7 days unused.
+  where staff also see and sign out their devices. Turning it off, or making new recovery codes,
+  needs the password and a code. Sessions end after 7 days unused, and the database keeps only a
+  hash of each session's token, so a copy of it can't be used to log in.
+* Wherever RoomLog asks for your password again (downloading the database, deleting your
+  account, closing a church, changing two-factor sign-in), wrong guesses count against the same
+  limits as failed logins.
 * Phone numbers and emails are shown only to staff whose role needs them: room-booking
   organisers' to Room bookings; loan organisers' and groups' to AV & loans (admins see all). Church events can hide their name on the
   public calendar.

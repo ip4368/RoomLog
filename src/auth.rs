@@ -18,6 +18,7 @@ use chrono::{Duration, NaiveDateTime};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::api::{ApiError, ApiResult, AppState, clean, now, random_token, required};
 use crate::db::{fmt_dt, parse_dt};
@@ -105,6 +106,18 @@ impl Staff {
     }
 }
 
+/// What the database keeps for a session: a hash of the cookie's token, so a
+/// copy of the database (a backup, a replica, a stolen file) can't be used to
+/// log in as anyone. The token is random and long, so a plain SHA-256 is enough.
+fn session_key(token: &str) -> String {
+    Sha256::digest(token.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// This device's session, as kept in the database (see `session_key`).
+fn current_session(headers: &HeaderMap) -> String {
+    cookie_value(headers, SESSION_COOKIE).map(|t| session_key(&t)).unwrap_or_default()
+}
+
 fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).find_map(|kv| {
         let (k, v) = kv.trim().split_once('=')?;
@@ -116,7 +129,7 @@ impl FromRequestParts<AppState> for Staff {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
-        let token = cookie_value(&parts.headers, SESSION_COOKIE).ok_or_else(ApiError::unauthorized)?;
+        let token = session_key(&cookie_value(&parts.headers, SESSION_COOKIE).ok_or_else(ApiError::unauthorized)?);
         let church = Church::from_request_parts(parts, state).await?;
         let conn = church.conn();
         let t = now(&conn);
@@ -322,7 +335,7 @@ async fn login(
     // Failed attempts per username, wherever they come from (per-address limits
     // are in `limits::limit`). Checked before the password, so a guesser who has
     // used up the budget learns nothing even when they guess right.
-    let failures_key = format!("login-failures:{}:{}", church.key(), body.username.trim().to_lowercase());
+    let failures_key = failures_key(&church, &body.username);
     if let Err(wait) = st.limiter.peek(&failures_key, limits::LOGIN_FAILURES) {
         return Ok(limits::too_many(wait));
     }
@@ -381,7 +394,7 @@ async fn login(
         conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", [&t])?;
         conn.execute(
             "INSERT INTO sessions(token, user_id, expires_at, created_at, last_seen_at, device) VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
-            params![token, user_id, fmt_dt(now(&conn) + Duration::days(SESSION_DAYS)), t, device_name(&headers)],
+            params![session_key(&token), user_id, fmt_dt(now(&conn) + Duration::days(SESSION_DAYS)), t, device_name(&headers)],
         )?;
         audit::record(&conn, &who, "login", &format!("user {user_id}"), how);
     }
@@ -401,7 +414,7 @@ async fn logout(
     Extension(client): Extension<limits::Client>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    if let Some(t) = cookie_value(&headers, SESSION_COOKIE) {
+    if let Some(t) = cookie_value(&headers, SESSION_COOKIE).map(|t| session_key(&t)) {
         let conn = church.conn();
         let who: Option<(Id, String)> = conn
             .query_row("SELECT u.id, u.username FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?1", [&t], |r| {
@@ -454,6 +467,7 @@ struct PasswordIn {
 }
 
 async fn change_own_password(
+    State(st): State<AppState>,
     staff: Staff,
     church: Church,
     Extension(client): Extension<limits::Client>,
@@ -461,12 +475,9 @@ async fn change_own_password(
     Json(b): Json<PasswordIn>,
 ) -> ApiResult<Value> {
     check_password_strength(&b.new_password)?;
-    let hash: String = church.conn().query_row("SELECT password_hash FROM users WHERE id = ?1", [staff.id], |r| r.get(0))?;
-    if !verify_async(b.current_password, hash).await {
-        return Err(ApiError::bad("Current password is wrong"));
-    }
+    check_own_password(&st, &church, &staff, &client, b.current_password, "Current password is wrong").await?;
     let new_hash = hash_async(b.new_password).await;
-    let current = cookie_value(&headers, SESSION_COOKIE).unwrap_or_default();
+    let current = current_session(&headers);
     let conn = church.conn();
     conn.execute("UPDATE users SET password_hash = ?1 WHERE id = ?2", params![new_hash, staff.id])?;
     // Log out other devices, keep this one.
@@ -711,12 +722,70 @@ struct ConfirmIn {
     password: String,
 }
 
-pub async fn confirm_password(church: &Church, staff: &Staff, password: String) -> Result<(), ApiError> {
+/// The budget of wrong passwords (and two-factor codes) for one account,
+/// wherever they come from: at login, and when a logged-in person is asked
+/// for their password again. Shared, so someone holding a stolen session
+/// can't use the confirmation forms to guess the password faster.
+fn failures_key(church: &Church, username: &str) -> String {
+    format!("login-failures:{}:{}", church.key(), username.trim().to_lowercase())
+}
+
+/// A wrong password or code from someone already logged in: counted against
+/// the account's budget, logged, and slowed down like a failed login.
+async fn own_check_failed(st: &AppState, church: &Church, staff: &Staff, client: &limits::Client, what: &str) {
+    st.limiter.hit(&failures_key(church, &staff.username), limits::LOGIN_FAILURES);
+    audit::record(&church.conn(), &audit::Actor::staff(staff, &client.0), "confirmation failed", &format!("user {}", staff.id), what);
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+}
+
+async fn check_own_password(
+    st: &AppState,
+    church: &Church,
+    staff: &Staff,
+    client: &limits::Client,
+    password: String,
+    wrong: &str,
+) -> Result<(), ApiError> {
+    if let Err(wait) = st.limiter.peek(&failures_key(church, &staff.username), limits::LOGIN_FAILURES) {
+        return Err(ApiError::too_many(limits::wait_message(wait)));
+    }
     let hash: String = church.conn().query_row("SELECT password_hash FROM users WHERE id = ?1", [staff.id], |r| r.get(0))?;
     if !verify_async(password, hash).await {
-        return Err(ApiError::bad("Your password is wrong"));
+        own_check_failed(st, church, staff, client, "wrong password").await;
+        return Err(ApiError::bad(wrong));
     }
     Ok(())
+}
+
+/// Asks a logged-in staff member for their password again, before something
+/// sensitive (a download of everything, deleting an account, closing a church,
+/// changing two-factor sign-in).
+pub async fn confirm_password(
+    st: &AppState,
+    church: &Church,
+    staff: &Staff,
+    client: &limits::Client,
+    password: String,
+) -> Result<(), ApiError> {
+    check_own_password(st, church, staff, client, password, "Your password is wrong").await
+}
+
+/// Asks for a code from the authenticator app (or a recovery code) as well as
+/// the password, before two-factor sign-in is changed: the password alone
+/// mustn't be enough to remove the second factor.
+async fn confirm_code(st: &AppState, church: &Church, staff: &Staff, client: &limits::Client, code: &str) -> Result<(), ApiError> {
+    if code.trim().is_empty() {
+        return Err(ApiError::bad("Enter the code from your authenticator app, or a recovery code"));
+    }
+    let checked = totp::check(&church.conn(), staff.id, code, false)?;
+    match checked {
+        totp::Check::Ok | totp::Check::Recovery { .. } => Ok(()),
+        totp::Check::Reused => Err(ApiError::bad("That code has just been used. Wait for the next one.")),
+        totp::Check::Wrong => {
+            own_check_failed(st, church, staff, client, "wrong two-factor code").await;
+            Err(ApiError::bad("That code isn't right"))
+        }
+    }
 }
 
 /// A response that also logs this device out.
@@ -734,7 +803,7 @@ async fn delete_me(
     Extension(client): Extension<limits::Client>,
     Json(b): Json<ConfirmIn>,
 ) -> Result<Response, ApiError> {
-    confirm_password(&church, &staff, b.password).await?;
+    confirm_password(&st, &church, &staff, &client, b.password).await?;
     let mut conn = church.conn();
     let tx = conn.transaction()?;
     remove_user(&tx, staff.id)?;
@@ -778,31 +847,47 @@ async fn confirm_2fa(staff: Staff, church: Church, Extension(client): Extension<
     Ok(Json(json!({ "recovery_codes": codes })))
 }
 
-/// Turns it off (password needed), unless admins must use it.
+#[derive(Deserialize)]
+struct ConfirmWithCodeIn {
+    password: String,
+    /// From the authenticator app, or a recovery code.
+    #[serde(default)]
+    code: String,
+}
+
+/// Turns it off (password and a code needed), unless admins must use it.
 async fn off_2fa(
     State(st): State<AppState>,
     staff: Staff,
     church: Church,
     Extension(client): Extension<limits::Client>,
-    Json(b): Json<ConfirmIn>,
+    Json(b): Json<ConfirmWithCodeIn>,
 ) -> ApiResult<Value> {
     if st.require_admin_2fa && staff.has(Role::Admin) {
         return Err(ApiError::conflict("Admins here must use two-factor sign-in", None));
     }
-    confirm_password(&church, &staff, b.password).await?;
+    confirm_password(&st, &church, &staff, &client, b.password).await?;
+    confirm_code(&st, &church, &staff, &client, &b.code).await?;
     let conn = church.conn();
     totp::turn_off(&conn, staff.id)?;
     audit::record(&conn, &audit::Actor::staff(&staff, &client.0), "two-factor sign-in off", &format!("user {}", staff.id), "");
     Ok(Json(json!({ "ok": true })))
 }
 
-/// New recovery codes (the old ones stop working).
-async fn recovery_2fa(staff: Staff, church: Church, Extension(client): Extension<limits::Client>, Json(b): Json<ConfirmIn>) -> ApiResult<Value> {
-    confirm_password(&church, &staff, b.password).await?;
-    let conn = church.conn();
-    if !totp::is_on(&conn, staff.id)? {
+/// New recovery codes (the old ones stop working). Password and a code needed.
+async fn recovery_2fa(
+    State(st): State<AppState>,
+    staff: Staff,
+    church: Church,
+    Extension(client): Extension<limits::Client>,
+    Json(b): Json<ConfirmWithCodeIn>,
+) -> ApiResult<Value> {
+    if !totp::is_on(&church.conn(), staff.id)? {
         return Err(ApiError::conflict("Two-factor sign-in isn't on", None));
     }
+    confirm_password(&st, &church, &staff, &client, b.password).await?;
+    confirm_code(&st, &church, &staff, &client, &b.code).await?;
+    let conn = church.conn();
     let codes = totp::new_recovery_codes(&conn, staff.id)?;
     audit::record(&conn, &audit::Actor::staff(&staff, &client.0), "new recovery codes", &format!("user {}", staff.id), "");
     Ok(Json(json!({ "recovery_codes": codes })))
@@ -812,7 +897,7 @@ async fn recovery_2fa(staff: Staff, church: Church, Extension(client): Extension
 
 /// The devices you're logged in on.
 async fn my_sessions(staff: Staff, church: Church, headers: HeaderMap) -> ApiResult<Value> {
-    let current = cookie_value(&headers, SESSION_COOKIE).unwrap_or_default();
+    let current = current_session(&headers);
     let conn = church.conn();
     let mut stmt = conn.prepare(
         "SELECT rowid, device, created_at, last_seen_at, token = ?2 FROM sessions WHERE user_id = ?1 AND expires_at > ?3
@@ -844,7 +929,7 @@ async fn end_session(staff: Staff, church: Church, Extension(client): Extension<
 
 /// Logs out everywhere except this device.
 async fn end_other_sessions(staff: Staff, church: Church, Extension(client): Extension<limits::Client>, headers: HeaderMap) -> ApiResult<Value> {
-    let current = cookie_value(&headers, SESSION_COOKIE).unwrap_or_default();
+    let current = current_session(&headers);
     let conn = church.conn();
     let n = conn.execute("DELETE FROM sessions WHERE user_id = ?1 AND token <> ?2", params![staff.id, current])?;
     audit::record(&conn, &audit::Actor::staff(&staff, &client.0), "logged out other devices", &format!("user {}", staff.id), &format!("{n} devices"));

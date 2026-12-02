@@ -2501,9 +2501,10 @@ function myTwoFactor() {
   const show = () => {
     if (me.two_factor) {
       const pw = password();
+      const code = h('input', { autocomplete: 'one-time-code', inputmode: 'numeric' });
       const off = h('button', { type: 'button', class: 'danger' }, 'Turn off');
       off.addEventListener('click', busy(off, async () => {
-        await POST('/api/me/2fa/off', { password: pw.value });
+        await POST('/api/me/2fa/off', { password: pw.value, code: code.value });
         me.two_factor = false;
         toast('Two-factor sign-in is off');
         show();
@@ -2511,12 +2512,14 @@ function myTwoFactor() {
       const fresh = h('button', { type: 'button' }, 'New recovery codes');
       const out = h('div');
       fresh.addEventListener('click', busy(fresh, async () => {
-        const r = await POST('/api/me/2fa/recovery', { password: pw.value });
+        const r = await POST('/api/me/2fa/recovery', { password: pw.value, code: code.value });
+        pw.value = code.value = '';
         out.replaceChildren(showRecoveryCodes(r.recovery_codes));
       }));
       box.replaceChildren(h('h3', {}, 'Two-factor sign-in'),
         h('p', {}, 'On: you log in with your password and a code from your authenticator app.'),
-        h('div', { class: 'grid' }, field('Your password (to change this)', pw)),
+        h('div', { class: 'grid' }, field('Your password (to change this)', pw),
+          field('Code from your app', code, { hint: 'Or one of your recovery codes' })),
         h('div', { class: 'row' }, fresh, off), out);
       return;
     }

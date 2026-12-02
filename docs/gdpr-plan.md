@@ -21,8 +21,8 @@ Where each item ended up, and where it differs from the plan below:
 | C1 | `bookings::contact_for`, `api::Refs::for_staff` | |
 | C2 | `src/audit.rs`, Settings → Activity | |
 | C3 | `main.rs` `security_headers` | The CSP allows inline styles (the app sets `style` attributes) but no inline scripts |
-| C4 | `src/auth.rs` | Settings → Your account lists devices and signs them out |
-| C5 | `src/totp.rs` | `REQUIRE_ADMIN_2FA=1` makes it compulsory for admins |
+| C4 | `src/auth.rs` | Settings → Your account lists devices and signs them out. Session tokens are stored as SHA-256 hashes (migration 7 logs everyone out once). Password re-entry shares the login limits |
+| C5 | `src/totp.rs` | `REQUIRE_ADMIN_2FA=1` makes it compulsory for admins. Turning it off or making new recovery codes needs the password and a code |
 | C6 | `src/replica.rs` (`REPLICA_KEY`, AES-256-GCM, file header `RLSEAL01`) | Cluster traffic: a private, encrypted network is documented as required (README), rather than TLS between servers |
 | C7 | `POST /api/export` | |
 | C8 | `limits.rs`, `deploy/` | |

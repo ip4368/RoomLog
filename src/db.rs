@@ -342,6 +342,12 @@ const MIGRATIONS: &[&str] = &[
         fingerprint TEXT NOT NULL DEFAULT ''
     );
     "#,
+    // 7: sessions.token now holds a SHA-256 of the cookie's token (src/auth.rs, session_key),
+    // so a copy of the database can't be used to log in. Old sessions held the token itself;
+    // they're dropped, and everyone logs in again once.
+    r#"
+    DELETE FROM sessions;
+    "#,
 ];
 
 /// Turns a `(kind_id, type_id)` pair read from a line table into a [`Want`].
