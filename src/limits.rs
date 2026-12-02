@@ -220,7 +220,8 @@ pub async fn limit(State(st): State<AppState>, mut req: Request, next: Next) -> 
     if let Some((name, rule)) = rule_for(req.method(), req.uri().path()) {
         let key = format!("{name}:{client}");
         if let Err(wait) = st.limiter.check(&key, rule) {
-            tracing::warn!(limit = name, client = %key, "rate limited");
+            // The server log keeps a coarse address only (docs/gdpr-plan.md, C8).
+            tracing::warn!(limit = name, client = %crate::audit::coarse(&client), "rate limited");
             return too_many(wait);
         }
     }

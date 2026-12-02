@@ -47,9 +47,12 @@ browser's). Until you do, RoomLog uses the server's, which on most servers and i
 | `ADMIN_PASSWORD`     | *(first run)*  | Creates the first staff account, `admin`, with this password (min 8 chars). Ignored once accounts exist. |
 | `DATABASE_PATH`      | `roomlog.db`   | SQLite file. Back this file up (it's the whole system). Before a new version upgrades it, a copy of the old file is saved next to it as `<file>.v<N>-backup-<time>`. |
 | `BIND`               | `0.0.0.0:8080` | Listen address                                                |
-| `COOKIE_SECURE`      | off            | Set to `1` when served over HTTPS (recommended)               |
+| `COOKIE_SECURE`      | off (on when hosting many) | Set to `1` when served over HTTPS (recommended)   |
+| `REQUIRE_ADMIN_2FA`  | off            | `1`: admins must turn on two-factor sign-in before they can do anything else |
+| `OPERATOR_NAME`, `OPERATOR_PRIVACY_URL`, `OPERATOR_TERMS_URL`, `OPERATOR_DPA_URL` | *(unset)* | Who runs the service, and links to their privacy notice, terms and data processing agreement (templates in `docs/legal/`). Shown in each church's privacy notice and, when hosting many, at sign-up |
+| `OPERATOR_TERMS_VERSION` | `2026-12` | The "Version" line of those terms and agreement. When it changes, each hosted church's admins are asked to accept the new version |
 | `TRUST_PROXY`        | `auto`         | Whose `X-Forwarded-For` to believe when working out a visitor's address (for rate limits). `auto`: only from the same machine or a private network, i.e. your own reverse proxy. `always` or `never` to override. |
-| `LOG_FORMAT`         | text           | `json` for one JSON object per line                           |
+| `LOG_FORMAT`         | text           | `json` for one JSON object per line. Logs hold coarse addresses and church names, not people's details; the Compose files rotate them (30 MB at most), and `deploy/roomlog.service` says how to limit the journal |
 | `RUST_LOG`           | `info`         | Log detail, e.g. `debug` or `roomlog=debug,info`              |
 
 ### Hosting many churches
@@ -73,7 +76,7 @@ For local testing, `BASE_DOMAIN=roomlog.localhost` works without DNS: browsers s
 
 | Environment variable | Default  | Meaning |
 |----------------------|----------|---------|
-| `DATA_DIR`           | *(unset)* | Where the churches live: `control.db` (the list of churches), `churches/<id>.db`, `backups/` (copies made before upgrades, newest two per church) and `trash/` (copies of deleted churches) |
+| `DATA_DIR`           | *(unset)* | Where the churches live: `control.db` (the list of churches), `churches/<id>.db`, `backups/` (copies made before upgrades, newest two per church, at most 30 days) and `trash/` (copies of deleted churches, 30 days) |
 | `BASE_DOMAIN`        | *(required)* | Churches are at `<address>.BASE_DOMAIN`. `BASE_DOMAIN` itself shows sign-up or a short notice |
 | `SIGNUP`             | `closed` | `open` lets anyone create a church at `https://BASE_DOMAIN` (limited per visitor). Otherwise use `roomlog church create` |
 | `MAX_OPEN_CHURCHES`  | `10000`  | Databases kept open at once; idle ones beyond this are closed (and reopened when needed). Each open church uses about 230 KB and 3 open files; RoomLog raises its open-file limit as far as the system allows, and keeps fewer open if that isn't enough. Above about 20,000 per process, opening churches gets slow |
@@ -82,12 +85,19 @@ Commands (all safe while the server is running):
 
 * `roomlog church list`, `church create <address> <name> [--demo] [--time-zone <zone>]`,
   `church import <address> <file> <name>`, `church suspend|resume <address>`,
-  `church delete <address> --yes` (a copy goes to `trash/`).
+  `church delete <address> --yes` (a copy stays in `trash/`, and in `REPLICA_URL`, for 30 days;
+  then RoomLog removes them).
+* `roomlog church contacts`: each church's data-protection contact and the terms it accepted,
+  e.g. to tell them all about a breach (`docs/data-protection/breach-runbook.md`).
 * `roomlog backup <file> --church <address>`; likewise `reset-password` and `seed-demo`.
 * `roomlog migrate-all [--sample <n>] [--jobs <n>]`: churches are upgraded when they're next
   used after a new release; this does it for all of them now (or a random sample first).
 
-Each church's admins can download all of its data (Settings → *The church's data*).
+Each church's admins can download all of its data (Settings → *The church's data*), and close
+the church (Settings → *Close this church*): it stops at once, can be reopened by the operator
+(`church resume`) for 30 days, and is then deleted with all its copies. When anyone can sign up,
+churches accept the operator's terms and give a data-protection contact; set `OPERATOR_*` above
+and see `docs/legal/` and `docs/data-protection/` for what the operator needs in place.
 
 With Docker: `deploy/multi/` has a Compose file and a Caddyfile that gets each church's
 certificate on its first visit. That suits tens of churches; for more, use a wildcard
@@ -117,7 +127,9 @@ also how churches move: the next node starts from the newest copy.
   down from being cut off itself (in which case its churches may already be elsewhere). Its list
   is copied to `REPLICA_URL` too, so it can be restarted anywhere.
 * Keep nodes and the control service on a private network: only routers should be reachable from
-  outside.
+  outside. Traffic between them is plain HTTP and carries church data, so the network must be
+  private and encrypted: one cloud VPC, or a WireGuard (or Tailscale) mesh between servers in
+  different places. Encrypt the servers' disks too, as most clouds do by default.
 
 ```sh
 # Everywhere:
@@ -131,6 +143,7 @@ roomlog router                                                                  
 
 roomlog cluster create grace "Grace Church"
 roomlog cluster nodes; roomlog cluster list
+roomlog cluster contacts             # each church's data-protection contact
 ```
 
 `tools/cluster-demo.sh` runs a whole cluster on one machine and checks all of the above, including
@@ -182,7 +195,14 @@ roomlog restore-drill            # prove the newest copy restores (e.g. weekly f
   first used), it restores the newest copy automatically. A new server with an empty disk and the
   same `REPLICA_URL` picks up where the old one left off.
 * RoomLog keeps the newest 10 copies of each church, plus the newest of each day for 30 days.
-  Copies of deleted churches stay until you remove them (e.g. with a bucket lifecycle rule).
+  A deleted church's copies are removed 30 days after it's deleted (at once for a church that
+  closed itself, as it already had 30 days to change its mind).
+* **Encrypt the copies** with `REPLICA_KEY` (`openssl rand -hex 32`): each is sealed with
+  AES-256-GCM before it leaves the server, so the storage provider can't read it. Keep the key
+  safe, and somewhere other than the copies: without it they can't be restored. Older,
+  unencrypted copies still restore.
+* **Restoring brings back nothing that was erased:** RoomLog keeps a list of what people deleted
+  (no details, just which rows), and `restore` applies it to the older copy.
 * A copy nobody has restored is a guess. `roomlog restore-drill` fetches the newest copy into a
   scratch directory, checks it, upgrades it as this version would, and compares its contents with
   the live database, which it only reads. It exits non-zero if anything fails, so cron can alert.
@@ -193,7 +213,8 @@ roomlog restore-drill            # prove the newest copy restores (e.g. weekly f
 |----------------------|---------|---------|
 | `REPLICA_URL`        | *(off)* | `s3://<bucket>/<prefix>` or `file:///<absolute path>` |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | | S3 credentials |
-| `S3_REGION`          | `us-east-1` | |
+| `S3_REGION`          | `us-east-1` | Required when hosting many churches or a cluster, to a UK or EU region (e.g. `eu-west-2`), so you know where church data is kept |
+| `REPLICA_KEY`        | *(off)* | 64 hex characters: encrypts the copies |
 | `S3_ENDPOINT`        | AWS     | For S3-compatible services (uses path-style addresses) |
 | `REPLICA_JOBS`       | `4`     | Copies made at the same time |
 
@@ -245,7 +266,27 @@ The name of whoever approves or declines a request is recorded on it.
 
 Each download says who holds the data, why, who sees it, how long it's kept and what the person
 can do about it. Locked out? Run
-`roomlog reset-password <username>` on the server (it reads the new password from stdin).
+`roomlog reset-password <username>` on the server (it reads the new password from stdin; it also
+turns two-factor sign-in off).
+
+**Privacy and security, for admins** (Settings):
+
+* **Data protection:** the church's contact for privacy questions, and how long details are kept.
+  Organisers' details are removed **12 months** after a request ends (declined, cancelled,
+  returned, or its last date), leaving a depersonalised room and equipment record; the activity
+  log is kept 12 months. RoomLog does this itself each day. The church's **privacy notice**, built
+  from these settings, is at `/privacy` and linked from every form.
+* **Data requests:** find everything held about someone (by email, phone or name), download it
+  for them, erase it, pause it, or put it on hold so the clean-up keeps it (e.g. for a dispute).
+  `roomlog person find|export|erase` does the same from the server. See
+  `docs/data-protection/rights-requests.md`.
+* **Activity:** who signed in, changed accounts or settings, exported data or acted on requests,
+  with coarse addresses (the last part removed).
+* **Two-factor sign-in** with an authenticator app, and recovery codes, under *Your account*,
+  where staff also see and sign out their devices. Sessions end after 7 days unused.
+* Phone numbers and emails are shown only to staff whose role needs them: room-booking
+  organisers' to Room bookings; loan organisers' and groups' to AV & loans (admins see all). Church events can hide their name on the
+  public calendar.
 
 ### WhatsApp messages (optional, self-hosted only)
 

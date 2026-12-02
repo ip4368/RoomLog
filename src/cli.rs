@@ -182,7 +182,8 @@ the commands above, and:
                                  New church from a self-hosted RoomLog database
   church suspend <address>       Stop serving it (its data is kept)
   church resume <address>
-  church delete <address> --yes  Remove it (a copy goes to DATA_DIR/trash)
+  church delete <address> --yes  Remove it. A copy stays in DATA_DIR/trash, and its
+                                 copies in REPLICA_URL, for 30 days; then all go
   church contacts                Each church's data-protection contact email and the
                                  version of the terms it accepted (e.g. to tell churches
                                  about a breach)
@@ -197,7 +198,7 @@ need CONTROL_URL, CLUSTER_SECRET, and REPLICA_URL for create and import):
   cluster create <address> <name> [--demo] [--time-zone <zone>]
   cluster import <address> <file> <name>
   cluster suspend|resume <address>
-  cluster delete <address> --yes (its copies in REPLICA_URL are kept)
+  cluster delete <address> --yes (its copies in REPLICA_URL go after 30 days)
   cluster move <address> [--to <node>]
   cluster drain <node>           Move every church off a server (e.g. before maintenance)
   cluster undrain <node>
@@ -303,7 +304,8 @@ pub fn run(mode: &Mode, mut args: Vec<String>) {
 
 /// After restoring an older copy to `dest`: applies the erasure journal of the
 /// live database at `live` (or, if there isn't one, of the newest copy), so
-/// nothing people had erased comes back (docs/gdpr-plan.md, B5).
+/// nothing people had erased comes back (docs/gdpr-plan.md, B5). Then runs the
+/// retention clean-up on it, for details that have expired since.
 pub fn reapply_erasures(dest: &Path, live: &Path, rep: &Replicator, name: &str) -> Result<usize, String> {
     let target = db::open(&dest.to_string_lossy()).map_err(|e| e.to_string())?;
     let newest = std::env::temp_dir().join(format!("roomlog-journal-{}.db", crate::api::random_token(12)));
@@ -328,6 +330,9 @@ pub fn reapply_erasures(dest: &Path, live: &Path, rep: &Replicator, name: &str) 
     })();
     let _ = std::fs::remove_file(&newest);
     let n = result?;
+    // An older copy may hold details that have since passed their retention period.
+    let mut target = target;
+    crate::maintenance::run(&mut target).map_err(|e| e.to_string())?;
     target.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").map_err(|e| e.to_string())?;
     Ok(n)
 }

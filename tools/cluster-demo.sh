@@ -20,6 +20,8 @@ export CLUSTER_SECRET=demo-secret-0123456789abcdef
 export CONTROL_URL=http://127.0.0.1:$CPORT
 export REPLICA_URL=file://$WORK/replicas
 export BASE_DOMAIN=rooms.test
+# Plain HTTP here; hosted servers send Secure cookies by default.
+export COOKIE_SECURE=0
 export RUST_LOG=${RUST_LOG:-info}
 unset DATABASE_PATH DATA_DIR
 

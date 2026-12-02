@@ -1,7 +1,32 @@
 # GDPR: where RoomLog falls short, and the plan to close the gaps
 
-Status: **proposal** (2026-12-01). Built so far: self-service rights for organisers and staff
-(B2 and B3: see, correct, download, pause, delete; 2026-12-02).
+Status: **built** (2026-12-02) on branch `gdpr`: every item in phases A, B, C and E, and the
+templates for phase F (`docs/legal/`, `docs/data-protection/`). WhatsApp stays deferred. What's
+left is for the operator: fill in and get the templates reviewed, and the steps outside RoomLog
+in `docs/data-protection/README.md` (ICO fee, Art. 27 representative, penetration test).
+
+Where each item ended up, and where it differs from the plan below:
+
+| Item | Where | Notes |
+|---|---|---|
+| A1, A2 | `src/privacy.rs` (`policy`, `notice`), Settings → Data protection, `/privacy` | Hosted churches must give a contact email; admins see a reminder until they do |
+| A3 | `docs/legal/`, `src/platform.rs` | Sign-up needs the terms ticked and an email. `OPERATOR_TERMS_VERSION` (default `2026-12`) is what churches accept; changing it asks admins again |
+| A4 | Groups page, `groups.contact_informed_at` | |
+| A5 | `cli::require_region_when_hosted` | Only when copying to `s3://`; a `file://` copy is the operator's own disk |
+| B1, B8 | `src/maintenance.rs` | Writes only when something is due, so quiet churches aren't copied daily. Collected loans are never due |
+| B2, B3 | `src/privacy.rs`, `src/bookings.rs`, `src/api.rs`, `src/auth.rs`, `src/mydata.rs` | |
+| B4 | Settings → Data requests; `roomlog person` | `person` isn't available for a cluster: use the page |
+| B5 | `privacy::apply_journal`, `cli::reapply_erasures` | `roomlog restore` re-applies the journal and runs the clean-up. Automatic restores (start, takeover) use the newest copy, which already carries the journal, and the daily clean-up runs at start (one church) or five minutes later (many) rather than before serving. Journal rows carry a fingerprint, as SQLite can reuse ids |
+| B6, B7 | `src/tenancy.rs` (`lifecycle` in `control.db`), `src/cluster/control.rs` | A church that closes itself is deleted with every copy when its 30 days are up (not 30 more); one deleted by the operator keeps its copies 30 days |
+| C1 | `bookings::contact_for`, `api::Refs::for_staff` | |
+| C2 | `src/audit.rs`, Settings → Activity | |
+| C3 | `main.rs` `security_headers` | The CSP allows inline styles (the app sets `style` attributes) but no inline scripts |
+| C4 | `src/auth.rs` | Settings → Your account lists devices and signs them out |
+| C5 | `src/totp.rs` | `REQUIRE_ADMIN_2FA=1` makes it compulsory for admins |
+| C6 | `src/replica.rs` (`REPLICA_KEY`, AES-256-GCM, file header `RLSEAL01`) | Cluster traffic: a private, encrypted network is documented as required (README), rather than TLS between servers |
+| C7 | `POST /api/export` | |
+| C8 | `limits.rs`, `deploy/` | |
+| E1–E3 | Event form, hints, organiser-to-group tick | |
 
 This is an engineering review, not legal advice. Before opening sign-up to organisations, have
 the legal documents (terms, DPA, privacy notices) and the DPIA reviewed by someone qualified.

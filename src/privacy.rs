@@ -449,9 +449,12 @@ pub fn routes() -> Router<AppState> {
 // -------------------------------------------------------- terms and the DPA
 
 /// The version of the operator's terms of service and data processing
-/// agreement (docs/legal/terms.md, dpa.md). Raise it when they change: every
-/// hosted church's admins are then asked to accept the new version.
-pub const TERMS_VERSION: &str = "2026-12";
+/// agreement (docs/legal/terms.md, dpa.md): `OPERATOR_TERMS_VERSION`, matching
+/// their "Version" lines. Change it when they change: every hosted church's
+/// admins are then asked to accept the new version.
+pub fn terms_version() -> String {
+    std::env::var("OPERATOR_TERMS_VERSION").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "2026-12".into())
+}
 
 /// Where the operator publishes its documents, for links (`OPERATOR_*_URL`).
 pub fn operator_links() -> Value {
@@ -466,7 +469,7 @@ pub fn operator_links() -> Value {
 
 /// Records that `by` accepted the current terms and DPA for the church.
 pub fn accept_terms(conn: &Connection, by: &str) -> rusqlite::Result<()> {
-    crate::db::set_setting(conn, "terms_version", TERMS_VERSION)?;
+    crate::db::set_setting(conn, "terms_version", &terms_version())?;
     crate::db::set_setting(conn, "terms_accepted_by", by)?;
     crate::db::set_setting(conn, "terms_accepted_at", &fmt_dt(chrono::Utc::now().naive_utc()))
 }
@@ -474,7 +477,8 @@ pub fn accept_terms(conn: &Connection, by: &str) -> rusqlite::Result<()> {
 /// The terms an admin of a hosted church still has to accept, if any.
 pub fn terms_to_accept(conn: &Connection) -> rusqlite::Result<Option<Value>> {
     let accepted = crate::db::get_setting(conn, "terms_version")?.unwrap_or_default();
-    Ok((accepted != TERMS_VERSION).then(|| json!({ "version": TERMS_VERSION, "links": operator_links() })))
+    let current = terms_version();
+    Ok((accepted != current).then(|| json!({ "version": current, "links": operator_links() })))
 }
 
 async fn post_accept_terms(
@@ -489,7 +493,7 @@ async fn post_accept_terms(
     }
     let conn = church.conn();
     accept_terms(&conn, &format!("{} ({})", staff.display_name, staff.username))?;
-    crate::audit::record(&conn, &crate::audit::Actor::staff(&staff, &client.0), "terms accepted", "church", &format!("version {TERMS_VERSION}"));
+    crate::audit::record(&conn, &crate::audit::Actor::staff(&staff, &client.0), "terms accepted", "church", &format!("version {}", terms_version()));
     Ok(Json(json!({ "ok": true })))
 }
 

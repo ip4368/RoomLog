@@ -1099,7 +1099,7 @@ async fn hosted_churches_accept_terms_and_give_a_contact() {
     // Set up from the command line: nothing accepted, no contact yet.
     let me = grace.ok("GET", "/api/me", None).await;
     assert_eq!((me["hosted"].as_bool(), me["needs_dp_contact"].as_bool()), (Some(true), Some(true)));
-    assert_eq!(me["terms_to_accept"]["version"], crate::privacy::TERMS_VERSION);
+    assert_eq!(me["terms_to_accept"]["version"], crate::privacy::terms_version());
     grace.ok("POST", "/api/terms/accept", None).await;
     assert_eq!(grace.ok("GET", "/api/me", None).await["terms_to_accept"], Value::Null);
     // Hosted, the contact email is required.

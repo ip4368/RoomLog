@@ -11,6 +11,10 @@ services:
   roomlog:
     build: ../..
     restart: unless-stopped
+    # Server logs: rotated, at most 30 MB (docs/gdpr-plan.md, C8).
+    logging: &logging
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
     environment:
       DATABASE_PATH: ""          # the image's single-church default; not used here
       DATA_DIR: /data
@@ -22,12 +26,24 @@ services:
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
       S3_ENDPOINT: ${S3_ENDPOINT:-}
+      S3_REGION: ${S3_REGION:-}
+      # Encrypts the copies (64 hex characters: openssl rand -hex 32). Keep it safe
+      # and apart from the copies: without it they can't be restored.
+      REPLICA_KEY: ${REPLICA_KEY:-}
+      # Who runs this service, for the privacy notice and the terms (see docs/legal/).
+      OPERATOR_NAME: ${OPERATOR_NAME:-}
+      OPERATOR_PRIVACY_URL: ${OPERATOR_PRIVACY_URL:-}
+      OPERATOR_TERMS_URL: ${OPERATOR_TERMS_URL:-}
+      OPERATOR_DPA_URL: ${OPERATOR_DPA_URL:-}
+      OPERATOR_TERMS_VERSION: ${OPERATOR_TERMS_VERSION:-}
+      REQUIRE_ADMIN_2FA: ${REQUIRE_ADMIN_2FA:-}
     volumes:
       - roomlog-data:/data
 
   caddy:
     image: caddy:2
     restart: unless-stopped
+    logging: *logging
     ports:
       - "80:80"
       - "443:443"

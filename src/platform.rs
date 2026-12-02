@@ -37,7 +37,7 @@ async fn info(_: OnPlatform, State(st): State<AppState>) -> ApiResult<Value> {
         "base_domain": base_domain,
         "signup_open": signup_open,
         "operator": crate::privacy::operator_links(),
-        "terms_version": crate::privacy::TERMS_VERSION,
+        "terms_version": crate::privacy::terms_version(),
     })))
 }
 

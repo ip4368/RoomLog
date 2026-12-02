@@ -10,6 +10,11 @@
 #   sudo -u roomlog env DATABASE_PATH=/var/lib/roomlog/roomlog.db roomlog reset-password admin
 #
 # Put Caddy (or another HTTPS proxy) in front: it listens on 127.0.0.1 only.
+#
+# Logs go to the journal (journalctl -u roomlog). They hold coarse addresses and
+# church names, not people's details, but keep them no longer than needed: in
+# /etc/systemd/journald.conf set, e.g., MaxRetentionSec=30day and SystemMaxUse=500M,
+# then `sudo systemctl restart systemd-journald` (docs/gdpr-plan.md, C8).
 [Unit]
 Description=RoomLog: church rooms, AV equipment and loans
 After=network-online.target
@@ -23,6 +28,8 @@ WorkingDirectory=/var/lib/roomlog
 Environment=DATABASE_PATH=/var/lib/roomlog/roomlog.db
 Environment=BIND=127.0.0.1:8080
 Environment=COOKIE_SECURE=1
+# Also in /etc/roomlog.env if you use them: REPLICA_URL, REPLICA_KEY, S3_REGION,
+# OPERATOR_NAME, OPERATOR_PRIVACY_URL, REQUIRE_ADMIN_2FA (see README).
 EnvironmentFile=-/etc/roomlog.env
 ExecStart=/usr/local/bin/roomlog
 Restart=on-failure

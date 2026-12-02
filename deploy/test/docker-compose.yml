@@ -14,6 +14,10 @@ services:
   roomlog:
     build: ../..
     restart: unless-stopped
+    # Server logs: rotated, at most 30 MB (docs/gdpr-plan.md, C8).
+    logging: &logging
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
     ports:
       - "127.0.0.1:${PORT:-8380}:8080"
     environment:
@@ -28,6 +32,7 @@ services:
   whatsapp:
     build: ../../whatsapp-helper
     restart: unless-stopped
+    logging: *logging
     # The helper's API, for poking at it with curl (needs the token).
     ports:
       - "127.0.0.1:${HELPER_PORT:-8391}:8090"

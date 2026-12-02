@@ -126,7 +126,7 @@ pub fn prune_files(dir: &std::path::Path, prefix: &str, keep: usize, max_days: u
         .filter(|e| e.file_name().to_string_lossy().starts_with(prefix))
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
-    files.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    files.sort_unstable_by_key(|f| std::cmp::Reverse(f.0));
     let too_old = std::time::SystemTime::now() - std::time::Duration::from_secs(max_days * 86400);
     for (i, (modified, path)) in files.into_iter().enumerate() {
         if i >= keep || modified < too_old {

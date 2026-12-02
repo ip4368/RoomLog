@@ -17,6 +17,10 @@ services:
   roomlog:
     build: ..
     restart: unless-stopped
+    # Server logs: rotated, at most 30 MB (docs/gdpr-plan.md, C8).
+    logging: &logging
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
     environment:
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       COOKIE_SECURE: "1"
@@ -25,6 +29,17 @@ services:
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
       S3_ENDPOINT: ${S3_ENDPOINT:-}
+      S3_REGION: ${S3_REGION:-}
+      # Encrypts the copies (64 hex characters: openssl rand -hex 32). Keep it safe
+      # and apart from the copies: without it they can't be restored.
+      REPLICA_KEY: ${REPLICA_KEY:-}
+      # Who runs this service, for the privacy notice and the terms (see docs/legal/).
+      OPERATOR_NAME: ${OPERATOR_NAME:-}
+      OPERATOR_PRIVACY_URL: ${OPERATOR_PRIVACY_URL:-}
+      OPERATOR_TERMS_URL: ${OPERATOR_TERMS_URL:-}
+      OPERATOR_DPA_URL: ${OPERATOR_DPA_URL:-}
+      OPERATOR_TERMS_VERSION: ${OPERATOR_TERMS_VERSION:-}
+      REQUIRE_ADMIN_2FA: ${REQUIRE_ADMIN_2FA:-}
       WHATSAPP_HELPER_URL: ${WHATSAPP_HELPER_URL:-}
       WHATSAPP_HELPER_TOKEN: ${WHATSAPP_HELPER_TOKEN:-}
       WHATSAPP_WEBHOOK_SECRET: ${WHATSAPP_WEBHOOK_SECRET:-}
@@ -35,6 +50,7 @@ services:
     build: ../whatsapp-helper
     profiles: [whatsapp]
     restart: unless-stopped
+    logging: *logging
     # Refuses to start without a token and secret (set them in .env, as above).
     environment:
       WA_TOKEN: ${WHATSAPP_HELPER_TOKEN:-}
@@ -47,6 +63,7 @@ services:
   caddy:
     image: caddy:2
     restart: unless-stopped
+    logging: *logging
     ports:
       - "80:80"
       - "443:443"
