@@ -332,11 +332,14 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX idx_audit_at ON audit_log(at);
     -- Rows depersonalised or deleted at someone's request, re-applied after a restore.
+    -- `what`: depersonalise-booking, delete-loan, delete-user, clear-group-contact, ...
+    -- `fingerprint`: the row's created_at (or a group's name), since ids can be reused.
     CREATE TABLE erasures (
-        id     INTEGER PRIMARY KEY,
-        at     TEXT NOT NULL,
-        tbl    TEXT NOT NULL,
-        row_id INTEGER NOT NULL
+        id          INTEGER PRIMARY KEY,
+        at          TEXT NOT NULL,
+        what        TEXT NOT NULL,
+        row_id      INTEGER NOT NULL,
+        fingerprint TEXT NOT NULL DEFAULT ''
     );
     "#,
 ];

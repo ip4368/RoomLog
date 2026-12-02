@@ -7,7 +7,7 @@ use axum::extract::{Path, Query};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime};
 use rand::Rng;
 use rand::distributions::Alphanumeric;
@@ -34,6 +34,8 @@ pub struct AppState {
     pub trust_proxy: TrustProxy,
     /// The WhatsApp helper, when this server has one (single mode only).
     pub whatsapp: Option<Arc<crate::whatsapp::Helper>>,
+    /// Admins must use two-factor sign-in (`REQUIRE_ADMIN_2FA`).
+    pub require_admin_2fa: bool,
 }
 
 impl AppState {
@@ -42,7 +44,17 @@ impl AppState {
         Self::with_store(Store::Single(Arc::new(ChurchDb::new("", conn))), cookie_secure)
     }
     pub fn with_store(store: Store, cookie_secure: bool) -> Self {
-        AppState { store: Arc::new(store), cookie_secure, limiter: Arc::default(), trust_proxy: TrustProxy::Auto, whatsapp: None }
+        AppState {
+            store: Arc::new(store),
+            cookie_secure,
+            limiter: Arc::default(),
+            trust_proxy: TrustProxy::Auto,
+            whatsapp: None,
+            require_admin_2fa: false,
+        }
+    }
+    pub fn with_require_admin_2fa(self, require_admin_2fa: bool) -> Self {
+        AppState { require_admin_2fa, ..self }
     }
     pub fn with_trust_proxy(self, trust_proxy: TrustProxy) -> Self {
         AppState { trust_proxy, ..self }
@@ -89,6 +101,9 @@ impl ApiError {
     }
     pub fn unauthorized_msg(msg: impl Into<String>) -> Self {
         ApiError(StatusCode::UNAUTHORIZED, msg.into(), None)
+    }
+    pub fn unauthorized_detail(msg: impl Into<String>, detail: Value) -> Self {
+        ApiError(StatusCode::UNAUTHORIZED, msg.into(), Some(detail))
     }
     pub fn forbidden(msg: impl Into<String>) -> Self {
         ApiError(StatusCode::FORBIDDEN, msg.into(), None)
@@ -174,7 +189,12 @@ struct SettingsIn {
     time_zone: Option<String>,
 }
 
-async fn put_settings(staff: Staff, church: Church, Json(b): Json<SettingsIn>) -> ApiResult<db::Settings> {
+async fn put_settings(
+    staff: Staff,
+    church: Church,
+    Extension(client): Extension<crate::limits::Client>,
+    Json(b): Json<SettingsIn>,
+) -> ApiResult<db::Settings> {
     staff.require(Role::Admin)?;
     if !(0..=24 * 14).contains(&b.buffer_hours) {
         return Err(ApiError::bad("Buffer must be between 0 and 336 hours"));
@@ -188,20 +208,40 @@ async fn put_settings(staff: Staff, church: Church, Json(b): Json<SettingsIn>) -
     if let Some(tz) = &b.time_zone {
         db::set_setting(&conn, "time_zone", tz.trim())?;
     }
+    crate::audit::record(&conn, &crate::audit::Actor::staff(&staff, &client.0), "settings changed", "church", "");
     Ok(Json(db::get_settings(&conn)?))
+}
+
+#[derive(Deserialize)]
+struct ExportIn {
+    password: String,
+    /// Leave staff passwords and two-factor secrets out (staff then use
+    /// `roomlog reset-password` wherever it runs).
+    #[serde(default)]
+    without_passwords: bool,
 }
 
 /// A copy of the whole church as a RoomLog database file: a backup, or a
 /// way to move to a self-hosted RoomLog (it runs there unchanged). Login
 /// sessions are left out; accounts and passwords come along so staff can log
-/// in wherever it runs.
-async fn export(staff: Staff, church: Church) -> Result<Response, ApiError> {
+/// in wherever it runs, unless `without_passwords`. It's everyone's data, so
+/// the admin's password is asked for again and the download is logged.
+async fn export(
+    staff: Staff,
+    church: Church,
+    Extension(client): Extension<crate::limits::Client>,
+    Json(b): Json<ExportIn>,
+) -> Result<Response, ApiError> {
     staff.require(Role::Admin)?;
+    crate::auth::confirm_password(&church, &staff, b.password).await?;
     let tmp = std::env::temp_dir().join(format!("roomlog-export-{}.db", random_token(16)));
     let result = (|| -> Result<Vec<u8>, ApiError> {
         church.conn().execute("VACUUM INTO ?1", [tmp.to_string_lossy()])?;
         let copy = Connection::open(&tmp)?;
         copy.execute("DELETE FROM sessions", [])?;
+        if b.without_passwords {
+            copy.execute("UPDATE users SET password_hash = '!', totp_secret = '', totp_recovery = ''", [])?;
+        }
         copy.execute_batch("VACUUM")?;
         drop(copy);
         std::fs::read(&tmp).map_err(|e| {
@@ -211,6 +251,13 @@ async fn export(staff: Staff, church: Church) -> Result<Response, ApiError> {
     })();
     let _ = std::fs::remove_file(&tmp);
     let bytes = result?;
+    crate::audit::record(
+        &church.conn(),
+        &crate::audit::Actor::staff(&staff, &client.0),
+        "church data downloaded",
+        "church",
+        if b.without_passwords { "without staff passwords" } else { "with staff passwords" },
+    );
     let name = format!("roomlog-{}.db", now(&church.conn()).format("%Y-%m-%d"));
     Ok((
         [
@@ -1807,9 +1854,11 @@ async fn change_status(staff: Staff, church: Church, Path(id): Path<Id>, Json(b)
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn delete_loan(staff: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
+async fn delete_loan(staff: Staff, church: Church, Extension(client): Extension<crate::limits::Client>, Path(id): Path<Id>) -> ApiResult<Value> {
     staff.require(Role::Av)?;
-    church.conn().execute("DELETE FROM loans WHERE id = ?1", [id])?;
+    let conn = church.conn();
+    crate::privacy::forget_loan(&conn, id)?;
+    crate::audit::record(&conn, &crate::audit::Actor::staff(&staff, &client.0), "request deleted", &format!("loan {id}"), "");
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1997,12 +2046,14 @@ async fn public_cancel(church: Church, Path(token): Path<String>) -> ApiResult<V
 /// "Correct my details".
 async fn public_loan_contact(
     church: Church,
+    Extension(client): Extension<crate::limits::Client>,
     Path(token): Path<String>,
     Json(b): Json<crate::privacy::ContactIn>,
 ) -> ApiResult<Value> {
     let conn = church.conn();
     let loan = get_loan_by_token(&conn, &token)?;
     crate::privacy::correct(&conn, crate::privacy::Table::Loans, loan.id, &crate::privacy::clean_contact(&b)?)?;
+    crate::audit::record(&conn, &crate::audit::Actor::organiser(&client.0), "contact details corrected", &format!("loan {}", loan.id), "");
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -2012,7 +2063,12 @@ struct PauseIn {
 }
 
 /// "Pause my request" / "Resume".
-async fn public_loan_pause(church: Church, Path(token): Path<String>, Json(b): Json<PauseIn>) -> ApiResult<Value> {
+async fn public_loan_pause(
+    church: Church,
+    Extension(client): Extension<crate::limits::Client>,
+    Path(token): Path<String>,
+    Json(b): Json<PauseIn>,
+) -> ApiResult<Value> {
     let conn = church.conn();
     let loan = get_loan_by_token(&conn, &token)?;
     if b.paused && !loan.paused && !crate::privacy::can_pause(&loan.status, loan_finished(&loan.status)) {
@@ -2022,6 +2078,8 @@ async fn public_loan_pause(church: Church, Path(token): Path<String>, Json(b): J
         ));
     }
     crate::privacy::set_paused(&conn, crate::privacy::Table::Loans, loan.id, b.paused)?;
+    let what = if b.paused { "request paused" } else { "request resumed" };
+    crate::audit::record(&conn, &crate::audit::Actor::organiser(&client.0), what, &format!("loan {}", loan.id), "");
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -2034,7 +2092,12 @@ struct DeleteIn {
 
 /// "Delete my details": depersonalises the request (cancelling it first if
 /// it's pending, or approved and `cancel` is set).
-async fn public_loan_delete(church: Church, Path(token): Path<String>, Json(b): Json<DeleteIn>) -> ApiResult<Value> {
+async fn public_loan_delete(
+    church: Church,
+    Extension(client): Extension<crate::limits::Client>,
+    Path(token): Path<String>,
+    Json(b): Json<DeleteIn>,
+) -> ApiResult<Value> {
     use crate::privacy::Delete;
     let mut conn = church.conn();
     let loan = get_loan_by_token(&conn, &token)?;
@@ -2059,6 +2122,8 @@ async fn public_loan_delete(church: Church, Path(token): Path<String>, Json(b): 
     }
     let tx = conn.transaction()?;
     crate::privacy::depersonalise_loan(&tx, loan.id)?;
+    crate::privacy::journal(&tx, "loans", loan.id)?;
+    crate::audit::record(&tx, &crate::audit::Actor::organiser(&client.0), "details deleted", &format!("loan {}", loan.id), "");
     tx.commit()?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -2073,8 +2138,9 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::whatsapp::routes())
         .merge(crate::mydata::routes())
         .merge(crate::privacy::routes())
+        .merge(crate::audit::routes())
         .route("/api/settings", get(get_settings).put(put_settings))
-        .route("/api/export", get(export))
+        .route("/api/export", post(export))
         .route("/api/rooms", get(list_rooms).post(create_room))
         .route("/api/rooms/{id}", put(update_room).delete(delete_room))
         .route("/api/kinds", get(list_kinds).post(create_kind))

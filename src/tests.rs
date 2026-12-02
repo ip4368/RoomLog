@@ -1231,32 +1231,44 @@ async fn admins_can_export_a_working_copy() {
     let mut c = Client::new();
     c.login_admin().await;
     c.ok("POST", "/api/rooms", Some(json!({"name": "Main Hall"}))).await;
-    let resp = c
-        .app
-        .clone()
-        .oneshot(Request::builder().uri("/api/export").header(header::COOKIE, c.cookie.clone().unwrap()).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert!(resp.headers()[header::CONTENT_DISPOSITION].to_str().unwrap().starts_with("attachment; filename=\"roomlog-"));
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let export = |body: Value| {
+        Request::builder()
+            .method("POST")
+            .uri("/api/export")
+            .header(header::COOKIE, c.cookie.clone().unwrap())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    // The admin's password is asked for again.
+    let resp = c.app.clone().oneshot(export(json!({"password": "wrong"}))).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    for without_passwords in [false, true] {
+        let resp = c.app.clone().oneshot(export(json!({"password": "correct horse", "without_passwords": without_passwords}))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers()[header::CONTENT_DISPOSITION].to_str().unwrap().starts_with("attachment; filename=\"roomlog-"));
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
 
-    // It runs as a self-hosted database: same data and accounts, no sessions.
-    let path = std::env::temp_dir().join(format!("roomlog-export-test-{}.db", std::process::id()));
-    std::fs::write(&path, &bytes).unwrap();
-    let conn = db::open(path.to_str().unwrap()).unwrap();
-    let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
-    assert_eq!(count("SELECT COUNT(*) FROM rooms"), 1);
-    assert_eq!(count("SELECT COUNT(*) FROM users"), 1);
-    assert_eq!(count("SELECT COUNT(*) FROM sessions"), 0);
-    drop(conn);
-    remove_db(&path);
+        // It runs as a self-hosted database: same data and accounts, no sessions.
+        let path = std::env::temp_dir().join(format!("roomlog-export-test-{}.db", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let conn = db::open(path.to_str().unwrap()).unwrap();
+        let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(count("SELECT COUNT(*) FROM rooms"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM users"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM sessions"), 0);
+        assert_eq!(count("SELECT COUNT(*) FROM users WHERE password_hash = '!'"), i64::from(without_passwords));
+        drop(conn);
+        remove_db(&path);
+    }
+    let log = c.ok("GET", "/api/audit", None).await.to_string();
+    assert!(log.contains("church data downloaded") && log.contains("without staff passwords"), "{log}");
 
     // Only admins.
     c.ok("POST", "/api/users", Some(json!({"username": "av", "display_name": "AV", "password": "long enough", "roles": ["av"], "active": true}))).await;
     let mut av = c.same_system();
     av.login("av", "long enough").await;
-    assert_eq!(av.call("GET", "/api/export", None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(av.call("POST", "/api/export", Some(json!({"password": "long enough"}))).await.0, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
@@ -1566,6 +1578,163 @@ async fn privacy_notice_settings_and_public_names() {
     let events = admin.ok("GET", "/api/events", None).await;
     let flag = |t: &str| events.as_array().unwrap().iter().find(|e| e["title"] == t).unwrap()["public_title"].clone();
     assert_eq!((flag("Bereavement support"), flag("Coffee morning")), (json!(false), json!(true)));
+}
+
+/// A single-church system whose database the test can also reach directly.
+fn system_with_store(require_admin_2fa: bool) -> (Client, std::sync::Arc<crate::tenancy::Store>) {
+    let conn = db::open(":memory:").unwrap();
+    auth::create_user(&conn, "admin", "Admin", "correct horse", &[Role::Admin]).unwrap();
+    let state = api::AppState::new(conn, true).with_require_admin_2fa(require_admin_2fa);
+    let store = state.store.clone();
+    (Client { app: app(state), cookie: None, host: None }, store)
+}
+
+fn sql(store: &crate::tenancy::Store, statement: &str) {
+    let crate::tenancy::Store::Single(db) = store else { panic!("single mode") };
+    db.conn().execute_batch(statement).unwrap();
+}
+
+#[tokio::test]
+async fn two_factor_sign_in_devices_and_the_activity_log() {
+    let (mut admin, store) = system_with_store(false);
+    admin.login_admin().await;
+
+    // Security headers on pages and the API; HSTS when cookies are secure.
+    for path in ["/", "/api/me"] {
+        let (_, h, _) = admin.call_with("GET", path, None, &[]).await;
+        assert!(h["content-security-policy"].to_str().unwrap().contains("frame-ancestors 'none'"), "{path}");
+        assert_eq!(h["referrer-policy"], "no-referrer");
+        assert!(h.contains_key("strict-transport-security"));
+    }
+
+    // Set up two-factor sign-in: the first code from the app turns it on.
+    let s = admin.ok("POST", "/api/me/2fa/setup", None).await;
+    let secret = s["secret"].as_str().unwrap().to_string();
+    assert!(s["uri"].as_str().unwrap().starts_with("otpauth://totp/") && s["qr_svg"].as_str().unwrap().contains("<svg"));
+    assert_eq!(admin.call("POST", "/api/me/2fa/confirm", Some(json!({"code": "000000"}))).await.0, StatusCode::BAD_REQUEST);
+    let r = admin.ok("POST", "/api/me/2fa/confirm", Some(json!({"code": crate::totp::current_code(&secret, 0)}))).await;
+    let codes: Vec<String> = r["recovery_codes"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_string()).collect();
+    assert_eq!(codes.len(), 10);
+    assert_eq!(admin.ok("GET", "/api/me", None).await["two_factor"], true);
+
+    // Logging in now needs a code too, used once only.
+    admin.ok("POST", "/api/logout", None).await;
+    let login = |code: &str| json!({"username": "admin", "password": "correct horse", "code": code});
+    let (st, v) = admin.call("POST", "/api/login", Some(login(""))).await;
+    assert_eq!((st, v["detail"]["needs_code"].as_bool()), (StatusCode::UNAUTHORIZED, Some(true)));
+    let (st, _) = admin.call("POST", "/api/login", Some(login(&crate::totp::current_code(&secret, 0)))).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "the code that turned it on was just used");
+    admin.ok("POST", "/api/login", Some(login(&crate::totp::current_code(&secret, 1)))).await;
+    // A recovery code works once.
+    let mut phone = admin.same_system();
+    let v = phone.ok("POST", "/api/login", Some(login(&codes[0].to_lowercase()))).await;
+    assert_eq!(v["recovery_codes_left"], 9);
+    assert_eq!(phone.call("POST", "/api/login", Some(login(&codes[0]))).await.0, StatusCode::UNAUTHORIZED);
+
+    // Devices: both sessions are listed; log the other one out.
+    let list = admin.ok("GET", "/api/me/sessions", None).await;
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    assert_eq!(list.as_array().unwrap().iter().filter(|s| s["this_device"] == true).count(), 1);
+    admin.ok("POST", "/api/me/sessions/others", None).await;
+    assert_eq!(phone.call("GET", "/api/me", None).await.0, StatusCode::UNAUTHORIZED);
+
+    // A week unused, and the session ends.
+    sql(&store, "UPDATE sessions SET last_seen_at = '2000-01-01T00:00:00'");
+    assert_eq!(admin.call("GET", "/api/me", None).await.0, StatusCode::UNAUTHORIZED);
+    admin.ok("POST", "/api/login", Some(login(&codes[1]))).await;
+
+    // An admin can turn another account's two-factor sign-in off (lost phone).
+    admin.ok("POST", "/api/users", Some(json!({"username": "sam", "display_name": "Sam", "roles": ["av"], "password": "password1"}))).await;
+    let mut sam = admin.same_system();
+    sam.login("sam", "password1").await;
+    let s = sam.ok("POST", "/api/me/2fa/setup", None).await;
+    sam.ok("POST", "/api/me/2fa/confirm", Some(json!({"code": crate::totp::current_code(s["secret"].as_str().unwrap(), 0)}))).await;
+    let users = admin.ok("GET", "/api/users", None).await;
+    let sam_row = users.as_array().unwrap().iter().find(|u| u["username"] == "sam").unwrap().clone();
+    assert_eq!(sam_row["two_factor"], true);
+    let mut body = sam_row.clone();
+    body["reset_2fa"] = json!(true);
+    admin.ok("PUT", &format!("/api/users/{}", sam_row["id"]), Some(body)).await;
+    assert_eq!(sam.call("GET", "/api/me", None).await.0, StatusCode::UNAUTHORIZED, "logged out");
+    sam.login("sam", "password1").await;
+    assert_eq!(sam.ok("GET", "/api/me", None).await["two_factor"], false);
+
+    // The activity log has it all, with shortened addresses and nobody's details; admins only.
+    let log = admin.ok("GET", "/api/audit", None).await;
+    let actions: Vec<&str> = log.as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap()).collect();
+    for a in ["login", "login failed", "logout", "two-factor sign-in on", "account created", "account changed", "logged out other devices"] {
+        assert!(actions.contains(&a), "{a} in {actions:?}");
+    }
+    assert!(log.to_string().contains("two-factor sign-in turned off"));
+    assert!(!log.to_string().contains("correct horse") && !log.to_string().contains("password1"));
+    assert_eq!(sam.call("GET", "/api/audit", None).await.0, StatusCode::FORBIDDEN);
+    let mine = sam.ok("GET", "/api/me/data", None).await;
+    assert!(mine["activity"].as_array().is_some_and(|a| !a.is_empty()), "the account's own download includes its activity");
+}
+
+#[tokio::test]
+async fn admins_can_be_required_to_use_two_factor() {
+    let (mut admin, _store) = system_with_store(true);
+    admin.login_admin().await;
+    let me = admin.ok("GET", "/api/me", None).await;
+    assert_eq!(me["must_set_up_2fa"], true);
+    let (st, v) = admin.call("GET", "/api/rooms", None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+    let s = admin.ok("POST", "/api/me/2fa/setup", None).await;
+    admin.ok("POST", "/api/me/2fa/confirm", Some(json!({"code": crate::totp::current_code(s["secret"].as_str().unwrap(), 0)}))).await;
+    admin.ok("GET", "/api/rooms", None).await;
+    assert_eq!(admin.call("POST", "/api/me/2fa/off", Some(json!({"password": "correct horse"}))).await.0, StatusCode::CONFLICT);
+}
+
+#[test]
+fn restoring_an_older_copy_doesnt_bring_erased_data_back() {
+    let dir = std::env::temp_dir().join(format!("roomlog-journal-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let live = db::open(dir.join("live.db").to_str().unwrap()).unwrap();
+    live.execute_batch(
+        "INSERT INTO rooms(id, name) VALUES (1, 'Hall');
+         INSERT INTO bookings(id, token, status, room_id, title, organiser_name, email, start_date, start_time,
+                              duration_minutes, recurrence, created_at, updated_at)
+         VALUES (1, 'tok1', 'declined', 1, 'Smith wedding', 'Casey', 'c@example.org', '2026-01-01', '10:00', 60, 'none',
+                 '2025-12-01T10:00:00', '2025-12-01T10:00:00'),
+                (2, 'tok2', 'declined', 1, 'Party', 'Robin', 'r@example.org', '2026-01-02', '10:00', 60, 'none',
+                 '2025-12-02T10:00:00', '2025-12-02T10:00:00');
+         INSERT INTO groups(id, name, contact_name, contact_phone) VALUES (1, 'Youth', 'Sam', '0700');",
+    )
+    .unwrap();
+    // Yesterday's copy, made before anything was erased.
+    let old_path = dir.join("old.db");
+    live.execute("VACUUM INTO ?1", [old_path.to_str().unwrap()]).unwrap();
+
+    // Since then: Casey deleted their details, Robin's request was deleted (and its id 2 reused
+    // by a new request), and the group contact asked to be removed.
+    crate::privacy::journal(&live, "bookings", 1).unwrap();
+    crate::privacy::depersonalise_booking(&live, 1).unwrap();
+    crate::privacy::forget_booking(&live, 2).unwrap();
+    live.execute_batch(
+        "INSERT INTO bookings(id, token, status, room_id, title, organiser_name, email, start_date, start_time,
+                              duration_minutes, recurrence, created_at, updated_at)
+         VALUES (2, 'tok3', 'pending', 1, 'New', 'Kim', 'k@example.org', '2026-02-01', '10:00', 60, 'none',
+                 '2026-01-15T10:00:00', '2026-01-15T10:00:00');",
+    )
+    .unwrap();
+    crate::privacy::note_erasure(&live, "clear-group-contact", 1).unwrap();
+    crate::privacy::clear_group_contact(&live, 1).unwrap();
+
+    // Restoring yesterday's copy: everything erased since is erased again.
+    let old = db::open(old_path.to_str().unwrap()).unwrap();
+    assert_eq!(crate::privacy::apply_journal(&old, &live).unwrap(), 3);
+    let text = |c: &rusqlite::Connection, sql: &str| c.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
+    assert_eq!(text(&old, "SELECT organiser_name || '|' || email || '|' || title FROM bookings WHERE id = 1"), "Removed||Booking #1");
+    assert_eq!(old.query_row("SELECT COUNT(*) FROM bookings WHERE id = 2", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    assert_eq!(text(&old, "SELECT contact_name || contact_phone FROM groups WHERE id = 1"), "");
+    // Applying it again changes nothing; and the new request that reused id 2 is never touched.
+    assert_eq!(crate::privacy::apply_journal(&old, &live).unwrap(), 0);
+    assert_eq!(crate::privacy::apply_journal(&live, &live).unwrap(), 0);
+    assert_eq!(text(&live, "SELECT organiser_name FROM bookings WHERE id = 2"), "Kim");
+    drop((old, live));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

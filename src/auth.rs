@@ -13,7 +13,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use chrono::{Duration, NaiveDateTime};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -22,11 +22,14 @@ use serde_json::{Value, json};
 use crate::api::{ApiError, ApiResult, AppState, clean, now, random_token, required};
 use crate::db::{fmt_dt, parse_dt};
 use crate::engine::Id;
-use crate::limits;
+use crate::{audit, limits, totp};
 use crate::tenancy::Church;
 
 const SESSION_COOKIE: &str = "roomlog_session";
+/// A session lasts at most this long…
 const SESSION_DAYS: i64 = 30;
+/// …and ends sooner if it isn't used for this long (docs/gdpr-plan.md, C4).
+const IDLE_DAYS: i64 = 7;
 const MIN_PASSWORD: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,21 +119,40 @@ impl FromRequestParts<AppState> for Staff {
         let token = cookie_value(&parts.headers, SESSION_COOKIE).ok_or_else(ApiError::unauthorized)?;
         let church = Church::from_request_parts(parts, state).await?;
         let conn = church.conn();
-        conn.query_row(
-            "SELECT u.id, u.username, u.display_name, u.roles FROM sessions s JOIN users u ON u.id = s.user_id
-             WHERE s.token = ?1 AND s.expires_at > ?2 AND u.active = 1",
-            params![token, fmt_dt(now(&conn))],
-            |r| {
-                Ok(Staff {
-                    id: r.get(0)?,
-                    username: r.get(1)?,
-                    display_name: r.get(2)?,
-                    roles: roles_from_db(&r.get::<_, String>(3)?),
-                })
-            },
-        )
-        .optional()?
-        .ok_or_else(ApiError::unauthorized)
+        let t = now(&conn);
+        let (staff, last_seen, two_factor) = conn
+            .query_row(
+                "SELECT u.id, u.username, u.display_name, u.roles, s.last_seen_at,
+                        u.totp_secret <> '' AND u.totp_secret NOT LIKE 'pending:%'
+                 FROM sessions s JOIN users u ON u.id = s.user_id
+                 WHERE s.token = ?1 AND s.expires_at > ?2 AND u.active = 1 AND COALESCE(s.last_seen_at, ?3) > ?3",
+                params![token, fmt_dt(t), fmt_dt(t - Duration::days(IDLE_DAYS))],
+                |r| {
+                    let staff = Staff {
+                        id: r.get(0)?,
+                        username: r.get(1)?,
+                        display_name: r.get(2)?,
+                        roles: roles_from_db(&r.get::<_, String>(3)?),
+                    };
+                    Ok((staff, r.get::<_, Option<String>>(4)?, r.get::<_, bool>(5)?))
+                },
+            )
+            .optional()?
+            .ok_or_else(ApiError::unauthorized)?;
+        // Noted at most hourly, so using RoomLog doesn't write on every request.
+        if last_seen.as_deref().and_then(parse_dt).is_none_or(|seen| seen < t - Duration::hours(1)) {
+            conn.execute("UPDATE sessions SET last_seen_at = ?1 WHERE token = ?2", params![fmt_dt(t), token])?;
+        }
+        if state.require_admin_2fa && staff.roles.contains(&Role::Admin) && !two_factor {
+            let path = parts.uri.path();
+            let allowed = path == "/api/me" || path.starts_with("/api/me/2fa") || path == "/api/logout";
+            if !allowed {
+                return Err(ApiError::forbidden(
+                    "Admins here must use two-factor sign-in. Set it up under Settings → Your account first.",
+                ));
+            }
+        }
+        Ok(staff)
     }
 }
 
@@ -231,8 +253,10 @@ pub fn insert_user(
 /// Returns false if there is no such user.
 pub fn reset_password(conn: &Connection, username: &str, password: &str) -> Result<bool, ApiError> {
     check_password_strength(password)?;
+    // Whoever is locked out may have lost their phone too: two-factor sign-in goes off.
     let n = conn.execute(
-        "UPDATE users SET password_hash = ?1, active = 1 WHERE username = ?2",
+        "UPDATE users SET password_hash = ?1, active = 1, totp_secret = '', totp_recovery = '', totp_last_step = 0
+         WHERE username = ?2",
         params![hash_password(password), username.trim()],
     )?;
     conn.execute("DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE username = ?1)", [username.trim()])?;
@@ -258,6 +282,26 @@ fn ensure_an_admin_remains(conn: &Connection) -> Result<(), ApiError> {
 struct LoginIn {
     username: String,
     password: String,
+    /// From the authenticator app, or a recovery code, if two-factor sign-in is on.
+    #[serde(default)]
+    code: String,
+}
+
+/// "Firefox on Windows", from the User-Agent, for the list of devices.
+fn device_name(headers: &HeaderMap) -> String {
+    let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let browser = [("Edg/", "Edge"), ("OPR/", "Opera"), ("Firefox/", "Firefox"), ("Chrome/", "Chrome"), ("Safari/", "Safari")]
+        .into_iter()
+        .find(|(k, _)| ua.contains(k))
+        .map_or("A browser", |(_, n)| n);
+    let os = [("iPhone", "iPhone"), ("iPad", "iPad"), ("Android", "Android"), ("Windows", "Windows"), ("Mac OS", "Mac"), ("CrOS", "ChromeOS"), ("Linux", "Linux")]
+        .into_iter()
+        .find(|(k, _)| ua.contains(k))
+        .map(|(_, n)| n);
+    match os {
+        Some(os) => format!("{browser} on {os}"),
+        None => browser.to_string(),
+    }
 }
 
 fn session_cookie(token: &str, max_age: i64, secure: bool) -> HeaderValue {
@@ -268,7 +312,13 @@ fn session_cookie(token: &str, max_age: i64, secure: bool) -> HeaderValue {
     HeaderValue::from_str(&cookie).expect("ascii cookie")
 }
 
-async fn login(State(st): State<AppState>, church: Church, Json(body): Json<LoginIn>) -> Result<Response, ApiError> {
+async fn login(
+    State(st): State<AppState>,
+    church: Church,
+    Extension(client): Extension<limits::Client>,
+    headers: HeaderMap,
+    Json(body): Json<LoginIn>,
+) -> Result<Response, ApiError> {
     // Failed attempts per username, wherever they come from (per-address limits
     // are in `limits::limit`). Checked before the password, so a guesser who has
     // used up the budget learns nothing even when they guess right.
@@ -287,28 +337,81 @@ async fn login(State(st): State<AppState>, church: Church, Json(body): Json<Logi
     let user_id = match found {
         Some((id, _, true)) if password_ok => id,
         _ => {
+            // By account if there is one; a mistyped username isn't recorded (it may be a password).
+            if let Some((id, _, active)) = &found {
+                let who = audit::Actor { user_id: Some(*id), name: body.username.trim().to_string(), client: audit::coarse(&client.0) };
+                audit::record(&church.conn(), &who, "login failed", &format!("user {id}"), if *active { "wrong password" } else { "account paused or disabled" });
+            }
             st.limiter.hit(&failures_key, limits::LOGIN_FAILURES);
             tokio::time::sleep(std::time::Duration::from_millis(800)).await;
             return Err(ApiError::unauthorized_msg("Wrong username or password"));
         }
     };
+    let who = audit::Actor { user_id: Some(user_id), name: body.username.trim().to_string(), client: audit::coarse(&client.0) };
+    let mut how = "";
+    let mut recovery_left = None;
+    if totp::is_on(&church.conn(), user_id)? {
+        let need = |msg: &str| ApiError::unauthorized_detail(msg, json!({ "needs_code": true }));
+        if body.code.trim().is_empty() {
+            return Err(need("Enter the code from your authenticator app"));
+        }
+        let checked = totp::check(&church.conn(), user_id, &body.code, false)?;
+        match checked {
+            totp::Check::Ok => how = "with an authenticator code",
+            totp::Check::Recovery { left } => {
+                how = "with a recovery code";
+                recovery_left = Some(left);
+            }
+            totp::Check::Reused | totp::Check::Wrong => {
+                audit::record(&church.conn(), &who, "login failed", &format!("user {user_id}"), "wrong two-factor code");
+                st.limiter.hit(&failures_key, limits::LOGIN_FAILURES);
+                tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                return Err(need(if checked == totp::Check::Reused {
+                    "That code has just been used. Wait for the next one."
+                } else {
+                    "That code isn't right"
+                }));
+            }
+        }
+    }
     let token = random_token(48);
     {
         let conn = church.conn();
-        conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", [fmt_dt(now(&conn))])?;
+        let t = fmt_dt(now(&conn));
+        conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", [&t])?;
         conn.execute(
-            "INSERT INTO sessions(token, user_id, expires_at) VALUES (?1, ?2, ?3)",
-            params![token, user_id, fmt_dt(now(&conn) + Duration::days(SESSION_DAYS))],
+            "INSERT INTO sessions(token, user_id, expires_at, created_at, last_seen_at, device) VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
+            params![token, user_id, fmt_dt(now(&conn) + Duration::days(SESSION_DAYS)), t, device_name(&headers)],
         )?;
+        audit::record(&conn, &who, "login", &format!("user {user_id}"), how);
+    }
+    if let Some(left) = recovery_left {
+        let mut resp = Json(json!({ "ok": true, "recovery_codes_left": left })).into_response();
+        resp.headers_mut().insert(header::SET_COOKIE, session_cookie(&token, SESSION_DAYS * 86400, st.cookie_secure));
+        return Ok(resp);
     }
     let mut resp = Json(json!({ "ok": true })).into_response();
     resp.headers_mut().insert(header::SET_COOKIE, session_cookie(&token, SESSION_DAYS * 86400, st.cookie_secure));
     Ok(resp)
 }
 
-async fn logout(State(st): State<AppState>, church: Church, headers: HeaderMap) -> Result<Response, ApiError> {
+async fn logout(
+    State(st): State<AppState>,
+    church: Church,
+    Extension(client): Extension<limits::Client>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
     if let Some(t) = cookie_value(&headers, SESSION_COOKIE) {
-        church.conn().execute("DELETE FROM sessions WHERE token = ?1", [t])?;
+        let conn = church.conn();
+        let who: Option<(Id, String)> = conn
+            .query_row("SELECT u.id, u.username FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?1", [&t], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        conn.execute("DELETE FROM sessions WHERE token = ?1", [t])?;
+        if let Some((id, name)) = who {
+            audit::record(&conn, &audit::Actor { user_id: Some(id), name, client: audit::coarse(&client.0) }, "logout", &format!("user {id}"), "");
+        }
     }
     let mut resp = Json(json!({ "ok": true })).into_response();
     resp.headers_mut().insert(header::SET_COOKIE, session_cookie("", 0, st.cookie_secure));
@@ -322,7 +425,10 @@ async fn me(State(st): State<AppState>, staff: Staff, church: Church) -> ApiResu
     let count = |sql: &str| -> rusqlite::Result<i64> { conn.query_row(sql, [], |r| r.get(0)) };
     let (phone, whatsapp, email): (String, bool, String) = conn
         .query_row("SELECT phone, whatsapp, email FROM users WHERE id = ?1", [staff.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let two_factor = totp::is_on(&conn, staff.id)?;
     Ok(Json(json!({
+        "two_factor": two_factor,
+        "must_set_up_2fa": st.require_admin_2fa && staff.has(Role::Admin) && !two_factor,
         "hosted": hosted,
         // Hosted churches must say where people write about their data (docs/gdpr-plan.md, A1).
         "needs_dp_contact": hosted && staff.has(Role::Admin) && dp.contact_email.is_empty(),
@@ -350,6 +456,7 @@ struct PasswordIn {
 async fn change_own_password(
     staff: Staff,
     church: Church,
+    Extension(client): Extension<limits::Client>,
     headers: HeaderMap,
     Json(b): Json<PasswordIn>,
 ) -> ApiResult<Value> {
@@ -364,6 +471,7 @@ async fn change_own_password(
     conn.execute("UPDATE users SET password_hash = ?1 WHERE id = ?2", params![new_hash, staff.id])?;
     // Log out other devices, keep this one.
     conn.execute("DELETE FROM sessions WHERE user_id = ?1 AND token != ?2", params![staff.id, current])?;
+    audit::record(&conn, &audit::Actor::staff(&staff, &client.0), "password changed", &format!("user {}", staff.id), "other devices logged out");
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -379,6 +487,7 @@ struct UserDto {
     roles: Vec<Role>,
     active: bool,
     created_at: NaiveDateTime,
+    two_factor: bool,
 }
 
 #[derive(Deserialize)]
@@ -397,6 +506,9 @@ struct UserIn {
     /// Required for new accounts; leave empty to keep the current password.
     #[serde(default)]
     password: String,
+    /// Turn off two-factor sign-in (they lost their phone and recovery codes).
+    #[serde(default)]
+    reset_2fa: bool,
 }
 
 fn yes() -> bool {
@@ -407,7 +519,8 @@ async fn list_users(staff: Staff, church: Church) -> ApiResult<Vec<UserDto>> {
     staff.require(Role::Admin)?;
     let conn = church.conn();
     let mut stmt = conn
-        .prepare("SELECT id, username, display_name, email, roles, active, created_at, phone, whatsapp FROM users ORDER BY display_name")?;
+        .prepare("SELECT id, username, display_name, email, roles, active, created_at, phone, whatsapp,
+                         totp_secret <> '' AND totp_secret NOT LIKE 'pending:%' FROM users ORDER BY display_name")?;
     let rows = stmt.query_map([], |r| {
         Ok(UserDto {
             id: r.get(0)?,
@@ -419,12 +532,18 @@ async fn list_users(staff: Staff, church: Church) -> ApiResult<Vec<UserDto>> {
             created_at: parse_dt(&r.get::<_, String>(6)?).unwrap_or_default(),
             phone: r.get(7)?,
             whatsapp: r.get(8)?,
+            two_factor: r.get(9)?,
         })
     })?;
     Ok(Json(rows.collect::<Result<_, _>>()?))
 }
 
-async fn create_user_handler(staff: Staff, church: Church, Json(b): Json<UserIn>) -> ApiResult<Value> {
+async fn create_user_handler(
+    staff: Staff,
+    church: Church,
+    Extension(client): Extension<limits::Client>,
+    Json(b): Json<UserIn>,
+) -> ApiResult<Value> {
     staff.require(Role::Admin)?;
     let username = check_username(&b.username)?;
     let display_name = required(&b.display_name, "Name")?;
@@ -439,10 +558,18 @@ async fn create_user_handler(staff: Staff, church: Church, Json(b): Json<UserIn>
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![username, display_name, email, hash, roles_to_db(&b.roles), b.active, fmt_dt(now(&conn)), phone, b.whatsapp && !phone.is_empty()],
     )?;
-    Ok(Json(json!({ "id": conn.last_insert_rowid() })))
+    let id = conn.last_insert_rowid();
+    audit::record(&conn, &audit::Actor::staff(&staff, &client.0), "account created", &format!("user {id}"), &format!("roles: {}", roles_to_db(&b.roles)));
+    Ok(Json(json!({ "id": id })))
 }
 
-async fn update_user(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): Json<UserIn>) -> ApiResult<Value> {
+async fn update_user(
+    staff: Staff,
+    church: Church,
+    Extension(client): Extension<limits::Client>,
+    Path(id): Path<Id>,
+    Json(b): Json<UserIn>,
+) -> ApiResult<Value> {
     staff.require(Role::Admin)?;
     let username = check_username(&b.username)?;
     let display_name = required(&b.display_name, "Name")?;
@@ -459,6 +586,8 @@ async fn update_user(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): 
         Some(hash_async(b.password).await)
     };
     let mut conn = church.conn();
+    let before: Option<(String, bool)> =
+        conn.query_row("SELECT roles, active FROM users WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
     let tx = conn.transaction()?;
     let n = tx.execute(
         "UPDATE users SET username = ?1, display_name = ?2, email = ?3, roles = ?4, active = ?5, phone = ?6, whatsapp = ?7
@@ -475,11 +604,36 @@ async fn update_user(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): 
         tx.execute("DELETE FROM sessions WHERE user_id = ?1", [id])?;
     }
     ensure_an_admin_remains(&tx)?;
+    // What changed that matters for security, without anyone's details.
+    let mut changes = vec![];
+    if let Some((roles, active)) = &before {
+        if *roles != roles_to_db(&b.roles) {
+            changes.push(format!("roles: {roles} → {}", roles_to_db(&b.roles)));
+        }
+        if *active != b.active {
+            changes.push(if b.active { "turned on".into() } else { "turned off".to_string() });
+        }
+    }
+    if new_hash.is_some() {
+        changes.push("password set".into());
+    }
+    if b.reset_2fa {
+        totp::turn_off(&tx, id)?;
+        tx.execute("DELETE FROM sessions WHERE user_id = ?1", [id])?;
+        changes.push("two-factor sign-in turned off".into());
+    }
+    let detail = if changes.is_empty() { "details".to_string() } else { changes.join("; ") };
+    audit::record(&tx, &audit::Actor::staff(&staff, &client.0), "account changed", &format!("user {id}"), &detail);
     tx.commit()?;
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn delete_user(staff: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
+async fn delete_user(
+    staff: Staff,
+    church: Church,
+    Extension(client): Extension<limits::Client>,
+    Path(id): Path<Id>,
+) -> ApiResult<Value> {
     staff.require(Role::Admin)?;
     if id == staff.id {
         return Err(ApiError::bad("You can't delete your own account here. Use Settings → Your account."));
@@ -488,6 +642,7 @@ async fn delete_user(staff: Staff, church: Church, Path(id): Path<Id>) -> ApiRes
     let tx = conn.transaction()?;
     remove_user(&tx, id)?;
     ensure_an_admin_remains(&tx)?;
+    audit::record(&tx, &audit::Actor::staff(&staff, &client.0), "account deleted", &format!("user {id}"), "");
     tx.commit()?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -516,6 +671,7 @@ fn remove_user(conn: &Connection, id: Id) -> Result<(), ApiError> {
             )?;
         }
     }
+    crate::privacy::note_erasure(conn, "delete-user", id)?;
     conn.execute("DELETE FROM whatsapp_outbox WHERE user_id = ?1", [id])?;
     conn.execute("DELETE FROM users WHERE id = ?1", [id])?;
     Ok(())
@@ -531,12 +687,12 @@ struct MyDetailsIn {
 }
 
 /// Staff correct their own name and email.
-async fn put_me(staff: Staff, church: Church, Json(b): Json<MyDetailsIn>) -> ApiResult<Value> {
+async fn put_me(staff: Staff, church: Church, Extension(client): Extension<limits::Client>, Json(b): Json<MyDetailsIn>) -> ApiResult<Value> {
     let display_name = required(&b.display_name, "Name")?;
     let email = clean(&b.email, "Email")?;
-    church
-        .conn()
-        .execute("UPDATE users SET display_name = ?1, email = ?2 WHERE id = ?3", params![display_name, email, staff.id])?;
+    let conn = church.conn();
+    conn.execute("UPDATE users SET display_name = ?1, email = ?2 WHERE id = ?3", params![display_name, email, staff.id])?;
+    audit::record(&conn, &audit::Actor::staff(&staff, &client.0), "own details corrected", &format!("user {}", staff.id), "");
     Ok(Json(json!({ "display_name": display_name, "email": email })))
 }
 
@@ -545,7 +701,7 @@ struct ConfirmIn {
     password: String,
 }
 
-async fn confirm_password(church: &Church, staff: &Staff, password: String) -> Result<(), ApiError> {
+pub async fn confirm_password(church: &Church, staff: &Staff, password: String) -> Result<(), ApiError> {
     let hash: String = church.conn().query_row("SELECT password_hash FROM users WHERE id = ?1", [staff.id], |r| r.get(0))?;
     if !verify_async(password, hash).await {
         return Err(ApiError::bad("Your password is wrong"));
@@ -562,30 +718,158 @@ fn logged_out(st: &AppState) -> Response {
 
 /// "Pause my account": logs out everywhere and disables the login until an
 /// admin turns it back on.
-async fn pause_me(State(st): State<AppState>, staff: Staff, church: Church, Json(b): Json<ConfirmIn>) -> Result<Response, ApiError> {
+async fn pause_me(
+    State(st): State<AppState>,
+    staff: Staff,
+    church: Church,
+    Extension(client): Extension<limits::Client>,
+    Json(b): Json<ConfirmIn>,
+) -> Result<Response, ApiError> {
     confirm_password(&church, &staff, b.password).await?;
     let mut conn = church.conn();
     let tx = conn.transaction()?;
     tx.execute("UPDATE users SET active = 0 WHERE id = ?1", [staff.id])?;
     tx.execute("DELETE FROM sessions WHERE user_id = ?1", [staff.id])?;
     ensure_an_admin_remains(&tx).map_err(|_| ApiError::conflict("You're the only admin. Make someone else an admin first.", None))?;
+    audit::record(&tx, &audit::Actor::staff(&staff, &client.0), "own account paused", &format!("user {}", staff.id), "");
     tx.commit()?;
     Ok(logged_out(&st))
 }
 
 /// "Delete my account".
-async fn delete_me(State(st): State<AppState>, staff: Staff, church: Church, Json(b): Json<ConfirmIn>) -> Result<Response, ApiError> {
+async fn delete_me(
+    State(st): State<AppState>,
+    staff: Staff,
+    church: Church,
+    Extension(client): Extension<limits::Client>,
+    Json(b): Json<ConfirmIn>,
+) -> Result<Response, ApiError> {
     confirm_password(&church, &staff, b.password).await?;
     let mut conn = church.conn();
     let tx = conn.transaction()?;
     remove_user(&tx, staff.id)?;
     ensure_an_admin_remains(&tx).map_err(|_| ApiError::conflict("You're the only admin. Make someone else an admin first.", None))?;
+    audit::record(&tx, &audit::Actor::staff(&staff, &client.0), "own account deleted", &format!("user {}", staff.id), "");
     tx.commit()?;
     Ok(logged_out(&st))
 }
 
+// ------------------------------------------- two-factor sign-in (C5)
+
+/// Starts setting up two-factor sign-in: a new secret, as a QR code for the
+/// app, confirmed by `confirm_2fa`.
+async fn setup_2fa(staff: Staff, church: Church) -> ApiResult<Value> {
+    let conn = church.conn();
+    if totp::is_on(&conn, staff.id)? {
+        return Err(ApiError::conflict("Two-factor sign-in is already on", None));
+    }
+    let secret = totp::new_secret();
+    conn.execute("UPDATE users SET totp_secret = ?1 WHERE id = ?2", params![format!("pending:{secret}"), staff.id])?;
+    let issuer = format!("RoomLog {}", crate::db::get_settings(&conn)?.church_name);
+    let uri = totp::uri(&issuer, &staff.username, &secret);
+    Ok(Json(json!({ "secret": secret, "uri": uri, "qr_svg": totp::qr_svg(&uri) })))
+}
+
+#[derive(Deserialize)]
+struct CodeIn {
+    code: String,
+}
+
+/// Finishes setting up: the first code from the app turns it on. Returns
+/// recovery codes, shown once.
+async fn confirm_2fa(staff: Staff, church: Church, Extension(client): Extension<limits::Client>, Json(b): Json<CodeIn>) -> ApiResult<Value> {
+    let conn = church.conn();
+    if totp::check(&conn, staff.id, &b.code, true)? != totp::Check::Ok {
+        return Err(ApiError::bad("That code isn't right. Check the time on your phone, and try the next code."));
+    }
+    conn.execute("UPDATE users SET totp_secret = substr(totp_secret, 9) WHERE id = ?1 AND totp_secret LIKE 'pending:%'", [staff.id])?;
+    let codes = totp::new_recovery_codes(&conn, staff.id)?;
+    audit::record(&conn, &audit::Actor::staff(&staff, &client.0), "two-factor sign-in on", &format!("user {}", staff.id), "");
+    Ok(Json(json!({ "recovery_codes": codes })))
+}
+
+/// Turns it off (password needed), unless admins must use it.
+async fn off_2fa(
+    State(st): State<AppState>,
+    staff: Staff,
+    church: Church,
+    Extension(client): Extension<limits::Client>,
+    Json(b): Json<ConfirmIn>,
+) -> ApiResult<Value> {
+    if st.require_admin_2fa && staff.has(Role::Admin) {
+        return Err(ApiError::conflict("Admins here must use two-factor sign-in", None));
+    }
+    confirm_password(&church, &staff, b.password).await?;
+    let conn = church.conn();
+    totp::turn_off(&conn, staff.id)?;
+    audit::record(&conn, &audit::Actor::staff(&staff, &client.0), "two-factor sign-in off", &format!("user {}", staff.id), "");
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// New recovery codes (the old ones stop working).
+async fn recovery_2fa(staff: Staff, church: Church, Extension(client): Extension<limits::Client>, Json(b): Json<ConfirmIn>) -> ApiResult<Value> {
+    confirm_password(&church, &staff, b.password).await?;
+    let conn = church.conn();
+    if !totp::is_on(&conn, staff.id)? {
+        return Err(ApiError::conflict("Two-factor sign-in isn't on", None));
+    }
+    let codes = totp::new_recovery_codes(&conn, staff.id)?;
+    audit::record(&conn, &audit::Actor::staff(&staff, &client.0), "new recovery codes", &format!("user {}", staff.id), "");
+    Ok(Json(json!({ "recovery_codes": codes })))
+}
+
+// ------------------------------------------------------ your devices (C4)
+
+/// The devices you're logged in on.
+async fn my_sessions(staff: Staff, church: Church, headers: HeaderMap) -> ApiResult<Value> {
+    let current = cookie_value(&headers, SESSION_COOKIE).unwrap_or_default();
+    let conn = church.conn();
+    let mut stmt = conn.prepare(
+        "SELECT rowid, device, created_at, last_seen_at, token = ?2 FROM sessions WHERE user_id = ?1 AND expires_at > ?3
+         ORDER BY COALESCE(last_seen_at, created_at) DESC",
+    )?;
+    let rows: Vec<Value> = stmt
+        .query_map(params![staff.id, current, fmt_dt(now(&conn))], |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "device": r.get::<_, String>(1)?,
+                "since": r.get::<_, Option<String>>(2)?.and_then(|s| parse_dt(&s)),
+                "last_used": r.get::<_, Option<String>>(3)?.and_then(|s| parse_dt(&s)),
+                "this_device": r.get::<_, bool>(4)?,
+            }))
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(Json(json!(rows)))
+}
+
+/// Logs one of your devices out.
+async fn end_session(staff: Staff, church: Church, Extension(client): Extension<limits::Client>, Path(id): Path<i64>) -> ApiResult<Value> {
+    let conn = church.conn();
+    if conn.execute("DELETE FROM sessions WHERE rowid = ?1 AND user_id = ?2", params![id, staff.id])? == 0 {
+        return Err(ApiError::not_found());
+    }
+    audit::record(&conn, &audit::Actor::staff(&staff, &client.0), "logged a device out", &format!("user {}", staff.id), "");
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Logs out everywhere except this device.
+async fn end_other_sessions(staff: Staff, church: Church, Extension(client): Extension<limits::Client>, headers: HeaderMap) -> ApiResult<Value> {
+    let current = cookie_value(&headers, SESSION_COOKIE).unwrap_or_default();
+    let conn = church.conn();
+    let n = conn.execute("DELETE FROM sessions WHERE user_id = ?1 AND token <> ?2", params![staff.id, current])?;
+    audit::record(&conn, &audit::Actor::staff(&staff, &client.0), "logged out other devices", &format!("user {}", staff.id), &format!("{n} devices"));
+    Ok(Json(json!({ "ended": n })))
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route("/api/me/2fa/setup", post(setup_2fa))
+        .route("/api/me/2fa/confirm", post(confirm_2fa))
+        .route("/api/me/2fa/off", post(off_2fa))
+        .route("/api/me/2fa/recovery", post(recovery_2fa))
+        .route("/api/me/sessions", get(my_sessions))
+        .route("/api/me/sessions/{id}", axum::routing::delete(end_session))
+        .route("/api/me/sessions/others", post(end_other_sessions))
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
         .route("/api/me", get(me).put(put_me))

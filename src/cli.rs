@@ -289,6 +289,37 @@ pub fn run(mode: &Mode, mut args: Vec<String>) {
     }
 }
 
+/// After restoring an older copy to `dest`: applies the erasure journal of the
+/// live database at `live` (or, if there isn't one, of the newest copy), so
+/// nothing people had erased comes back (docs/gdpr-plan.md, B5).
+pub fn reapply_erasures(dest: &Path, live: &Path, rep: &Replicator, name: &str) -> Result<usize, String> {
+    let target = db::open(&dest.to_string_lossy()).map_err(|e| e.to_string())?;
+    let newest = std::env::temp_dir().join(format!("roomlog-journal-{}.db", crate::api::random_token(12)));
+    let source_path = if live.exists() {
+        live.to_path_buf()
+    } else {
+        match rep.restore(name, None, None, &newest)? {
+            Some(_) => newest.clone(),
+            None => return Ok(0),
+        }
+    };
+    let result = (|| {
+        let source = rusqlite::Connection::open_with_flags(&source_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| e.to_string())?;
+        let has_journal: bool = source
+            .query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'erasures')", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if !has_journal {
+            return Ok(0);
+        }
+        crate::privacy::apply_journal(&target, &source).map_err(|e| e.to_string())
+    })();
+    let _ = std::fs::remove_file(&newest);
+    let n = result?;
+    target.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").map_err(|e| e.to_string())?;
+    Ok(n)
+}
+
 fn replica_command(mode: &Mode, cmd: &str, args: &[String], church: Option<&str>, at: Option<&str>, rep: &Arc<Replicator>) {
     // Which database: the single one, or a church by address.
     let (name, path) = match (mode, church) {
@@ -328,6 +359,12 @@ fn replica_command(mode: &Mode, cmd: &str, args: &[String], church: Option<&str>
             match rep.restore(&name, None, at, Path::new(dest)).unwrap_or_else(|e| fail(e)) {
                 Some(s) => println!("Restored the copy from {} UTC to {dest}", s.at.format("%Y-%m-%d %H:%M:%S")),
                 None => fail(format!("No copy of {name} in {}{}", rep.describe(), if at.is_some() { " from then" } else { "" })),
+            }
+            // An older copy mustn't bring back what people have since had erased.
+            match reapply_erasures(Path::new(dest), &path, rep, &name) {
+                Ok(0) => {}
+                Ok(n) => println!("Erased {n} records again that were erased after that copy was made"),
+                Err(e) => fail(format!("Restored, but re-applying later erasures failed ({e}); don't use {dest} until that works")),
             }
         }
         "restore-drill" => {

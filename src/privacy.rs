@@ -28,8 +28,8 @@
 
 use axum::extract::State;
 use axum::routing::get;
-use axum::{Json, Router};
-use rusqlite::{Connection, params};
+use axum::{Extension, Json, Router};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -183,10 +183,8 @@ pub fn depersonalise_booking(conn: &Connection, id: Id) -> rusqlite::Result<()> 
     let token: String = conn.query_row("SELECT token FROM bookings WHERE id = ?1", [id], |r| r.get(0))?;
     let title = format!("Booking #{id}");
     // Messages about it: updates to the organiser carry its link; polls to staff name them.
-    conn.execute(
-        "DELETE FROM whatsapp_outbox WHERE body LIKE '%/booking/' || ?1 || '%' OR (purpose = 'booking' AND target_id = ?2)",
-        params![token, id],
-    )?;
+    conn.execute("DELETE FROM whatsapp_outbox WHERE body LIKE '%/booking/' || ?1 || '%'", [&token])?;
+    forget_polls(conn, "purpose = 'booking'", id)?;
     conn.execute(
         "UPDATE occurrence_overrides SET note = '' WHERE event_id = (SELECT event_id FROM bookings WHERE id = ?1)",
         [id],
@@ -207,11 +205,8 @@ pub fn depersonalise_booking(conn: &Connection, id: Id) -> rusqlite::Result<()> 
 pub fn depersonalise_loan(conn: &Connection, id: Id) -> rusqlite::Result<()> {
     let token: String = conn.query_row("SELECT token FROM loans WHERE id = ?1", [id], |r| r.get(0))?;
     // Updates to the organiser carry its link; polls to staff and asks to groups name them.
-    conn.execute(
-        "DELETE FROM whatsapp_outbox
-         WHERE body LIKE '%/status/' || ?1 || '%' OR (purpose IN ('loan', 'ask') AND target_id = ?2)",
-        params![token, id],
-    )?;
+    conn.execute("DELETE FROM whatsapp_outbox WHERE body LIKE '%/status/' || ?1 || '%'", [&token])?;
+    forget_polls(conn, "purpose IN ('loan', 'ask')", id)?;
     conn.execute("UPDATE occurrence_overrides SET note = '' WHERE loan_id = ?1", [id])?;
     conn.execute(
         "UPDATE loans SET organiser_name = ?1, organisation = '', email = '', phone = '', event_name = '',
@@ -220,6 +215,15 @@ pub fn depersonalise_loan(conn: &Connection, id: Id) -> rusqlite::Result<()> {
          WHERE id = ?4",
         params![REMOVED, gone_token(), fmt_dt(now(conn)), id],
     )?;
+    Ok(())
+}
+
+/// Polls about a request: unsent ones are dropped; sent ones lose their text
+/// (which names the organiser) but stay, so a late vote is still recognised
+/// and the voter told the request is gone.
+fn forget_polls(conn: &Connection, which: &str, id: Id) -> rusqlite::Result<()> {
+    conn.execute(&format!("DELETE FROM whatsapp_outbox WHERE {which} AND target_id = ?1 AND status = 'pending'"), [id])?;
+    conn.execute(&format!("UPDATE whatsapp_outbox SET body = '(removed)' WHERE {which} AND target_id = ?1"), [id])?;
     Ok(())
 }
 
@@ -410,9 +414,19 @@ async fn get_policy(_: Staff, church: Church) -> ApiResult<Policy> {
     Ok(Json(policy(&church.conn())?))
 }
 
-async fn put_policy(State(st): State<AppState>, staff: Staff, church: Church, Json(b): Json<Policy>) -> ApiResult<Policy> {
+async fn put_policy(
+    State(st): State<AppState>,
+    staff: Staff,
+    church: Church,
+    Extension(client): Extension<crate::limits::Client>,
+    Json(b): Json<Policy>,
+) -> ApiResult<Policy> {
     staff.require(Role::Admin)?;
-    Ok(Json(save_policy(&church.conn(), &b, hosted(&st))?))
+    let conn = church.conn();
+    let saved = save_policy(&conn, &b, hosted(&st))?;
+    let detail = format!("keep organisers' details {} months, activity {} months", saved.retention_months, saved.audit_months);
+    crate::audit::record(&conn, &crate::audit::Actor::staff(&staff, &client.0), "data protection settings changed", "church", &detail);
+    Ok(Json(saved))
 }
 
 async fn public_notice(State(st): State<AppState>, church: Church) -> ApiResult<Value> {
@@ -457,11 +471,164 @@ pub fn terms_to_accept(conn: &Connection) -> rusqlite::Result<Option<Value>> {
     Ok((accepted != TERMS_VERSION).then(|| json!({ "version": TERMS_VERSION, "links": operator_links() })))
 }
 
-async fn post_accept_terms(State(st): State<AppState>, staff: Staff, church: Church) -> ApiResult<Value> {
+async fn post_accept_terms(
+    State(st): State<AppState>,
+    staff: Staff,
+    church: Church,
+    Extension(client): Extension<crate::limits::Client>,
+) -> ApiResult<Value> {
     staff.require(Role::Admin)?;
     if !hosted(&st) {
         return Err(ApiError::not_found());
     }
-    accept_terms(&church.conn(), &format!("{} ({})", staff.display_name, staff.username))?;
+    let conn = church.conn();
+    accept_terms(&conn, &format!("{} ({})", staff.display_name, staff.username))?;
+    crate::audit::record(&conn, &crate::audit::Actor::staff(&staff, &client.0), "terms accepted", "church", &format!("version {TERMS_VERSION}"));
     Ok(Json(json!({ "ok": true })))
+}
+
+// ------------------------------------------------------- erasure journal (B5)
+//
+// Every erasure someone asked for is written to `erasures`, so that restoring
+// a copy made before it doesn't bring the data back: after a restore, the
+// journal of the live database (or the newest copy) is applied to the
+// restored one (`apply_journal`). Ids can be reused once the newest row is
+// deleted, so each entry also carries the row's `created_at` (a group's name),
+// and is only applied to a row that still matches.
+
+/// What can be erased, and how to identify the row.
+const ERASABLE: &[(&str, &str, &str)] = &[
+    // (what, table, fingerprint column)
+    ("depersonalise-booking", "bookings", "created_at"),
+    ("delete-booking", "bookings", "created_at"),
+    ("depersonalise-loan", "loans", "created_at"),
+    ("delete-loan", "loans", "created_at"),
+    ("delete-user", "users", "created_at"),
+    ("clear-group-contact", "groups", "name"),
+    ("delete-group", "groups", "name"),
+];
+
+fn erasable(what: &str) -> Option<(&'static str, &'static str)> {
+    ERASABLE.iter().find(|(w, _, _)| *w == what).map(|(_, t, f)| (*t, *f))
+}
+
+/// Notes an erasure, before it's made (the fingerprint is read from the row).
+pub fn note_erasure(conn: &Connection, what: &str, row_id: Id) -> rusqlite::Result<()> {
+    let Some((table, col)) = erasable(what) else { return Ok(()) };
+    let fingerprint: String = conn
+        .query_row(&format!("SELECT COALESCE({col}, '') FROM {table} WHERE id = ?1"), [row_id], |r| r.get(0))
+        .optional()?
+        .unwrap_or_default();
+    conn.execute(
+        "INSERT INTO erasures(at, what, row_id, fingerprint) VALUES (?1, ?2, ?3, ?4)",
+        params![fmt_dt(chrono::Utc::now().naive_utc()), what, row_id, fingerprint],
+    )?;
+    Ok(())
+}
+
+/// For depersonalised requests: `table` is "bookings" or "loans".
+pub fn journal(conn: &Connection, table: &str, id: Id) -> rusqlite::Result<()> {
+    note_erasure(conn, if table == "bookings" { "depersonalise-booking" } else { "depersonalise-loan" }, id)
+}
+
+/// Staff delete a booking request: the row, and messages about it, go.
+pub fn forget_booking(conn: &Connection, id: Id) -> rusqlite::Result<()> {
+    note_erasure(conn, "delete-booking", id)?;
+    depersonalise_booking(conn, id)?;
+    conn.execute("DELETE FROM bookings WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+/// Staff delete a loan request.
+pub fn forget_loan(conn: &Connection, id: Id) -> rusqlite::Result<()> {
+    note_erasure(conn, "delete-loan", id)?;
+    depersonalise_loan(conn, id)?;
+    conn.execute("DELETE FROM loans WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+/// Removes a group contact's details (keeping the group).
+pub fn clear_group_contact(conn: &Connection, id: Id) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE groups SET contact_name = '', contact_phone = '', contact_email = '', contact_informed_at = NULL WHERE id = ?1",
+        [id],
+    )?;
+    conn.execute("DELETE FROM whatsapp_outbox WHERE group_id = ?1", [id])?;
+    Ok(())
+}
+
+/// Applies `source`'s erasure journal to `target` (a restored copy), and
+/// copies the entries across. Returns how many rows were erased again.
+pub fn apply_journal(target: &Connection, source: &Connection) -> rusqlite::Result<usize> {
+    let mut stmt = source.prepare("SELECT at, what, row_id, fingerprint FROM erasures ORDER BY id")?;
+    let entries: Vec<(String, String, Id, String)> =
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
+    let mut redone = 0;
+    for (at, what, id, fingerprint) in entries {
+        let already: bool = target.query_row(
+            "SELECT EXISTS (SELECT 1 FROM erasures WHERE at = ?1 AND what = ?2 AND row_id = ?3)",
+            params![at, what, id],
+            |r| r.get(0),
+        )?;
+        if !already {
+            target.execute(
+                "INSERT INTO erasures(at, what, row_id, fingerprint) VALUES (?1, ?2, ?3, ?4)",
+                params![at, what, id, fingerprint],
+            )?;
+        }
+        let Some((table, col)) = erasable(&what) else { continue };
+        let matches: bool = target.query_row(
+            &format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE id = ?1 AND COALESCE({col}, '') = ?2)"),
+            params![id, fingerprint],
+            |r| r.get(0),
+        )?;
+        if !matches {
+            continue;
+        }
+        match what.as_str() {
+            "depersonalise-booking" => {
+                let done: bool = target.query_row("SELECT anonymised_at IS NOT NULL FROM bookings WHERE id = ?1", [id], |r| r.get(0))?;
+                if done {
+                    continue;
+                }
+                depersonalise_booking(target, id)?;
+            }
+            "depersonalise-loan" => {
+                let done: bool = target.query_row("SELECT anonymised_at IS NOT NULL FROM loans WHERE id = ?1", [id], |r| r.get(0))?;
+                if done {
+                    continue;
+                }
+                depersonalise_loan(target, id)?;
+            }
+            "delete-booking" => {
+                depersonalise_booking(target, id)?;
+                target.execute("DELETE FROM bookings WHERE id = ?1", [id])?;
+            }
+            "delete-loan" => {
+                depersonalise_loan(target, id)?;
+                target.execute("DELETE FROM loans WHERE id = ?1", [id])?;
+            }
+            "delete-user" => {
+                target.execute("DELETE FROM whatsapp_outbox WHERE user_id = ?1", [id])?;
+                target.execute("DELETE FROM users WHERE id = ?1", [id])?;
+            }
+            "clear-group-contact" => {
+                let empty: bool = target.query_row(
+                    "SELECT contact_name = '' AND contact_phone = '' AND contact_email = '' FROM groups WHERE id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                if empty {
+                    continue;
+                }
+                clear_group_contact(target, id)?;
+            }
+            "delete-group" => {
+                target.execute("DELETE FROM groups WHERE id = ?1", [id])?;
+            }
+            _ => continue,
+        }
+        redone += 1;
+    }
+    Ok(redone)
 }

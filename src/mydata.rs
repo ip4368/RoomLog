@@ -109,7 +109,8 @@ pub fn messages_with_link(conn: &Connection, path: &str) -> rusqlite::Result<Vec
 
 /// `GET /api/me/data`: a staff member's own account, the requests they
 /// decided (as references; organisers' details are theirs, not this person's),
-/// their signed-in devices and the WhatsApp messages sent to them.
+/// their signed-in devices, the activity log's entries about them and the
+/// WhatsApp messages sent to them.
 async fn my_data(staff: Staff, church: Church) -> Result<Response, ApiError> {
     let conn = church.conn();
     let account = conn.query_row(
@@ -129,9 +130,19 @@ async fn my_data(staff: Staff, church: Church) -> Result<Response, ApiError> {
         },
     )?;
 
-    let mut stmt = conn.prepare("SELECT expires_at FROM sessions WHERE user_id = ?1 AND expires_at > ?2 ORDER BY expires_at")?;
+    let mut stmt = conn.prepare(
+        "SELECT device, created_at, last_seen_at, expires_at FROM sessions WHERE user_id = ?1 AND expires_at > ?2 ORDER BY expires_at",
+    )?;
+    let opt_dt = |v: Option<String>| v.and_then(|s| parse_dt(&s));
     let signed_in: Vec<Value> = stmt
-        .query_map(params![staff.id, fmt_dt(now(&conn))], |r| Ok(json!({ "signed_in_until": parse_dt(&r.get::<_, String>(0)?) })))?
+        .query_map(params![staff.id, fmt_dt(now(&conn))], |r| {
+            Ok(json!({
+                "device": r.get::<_, String>(0)?,
+                "since": opt_dt(r.get(1)?),
+                "last_used": opt_dt(r.get(2)?),
+                "signed_in_until": parse_dt(&r.get::<_, String>(3)?),
+            }))
+        })?
         .collect::<Result<_, _>>()?;
 
     // Decisions are recorded by name ("Olive Office", or "Olive Office (WhatsApp)" for a vote).
@@ -192,6 +203,7 @@ async fn my_data(staff: Staff, church: Church) -> Result<Response, ApiError> {
             "account": account,
             "signed_in_devices": signed_in,
             "requests_you_decided": decisions,
+            "activity": crate::audit::for_user(&conn, staff.id)?,
             "whatsapp_messages_to_you": messages,
         }),
     )

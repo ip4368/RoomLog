@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use axum::extract::{Path, Query};
 use axum::routing::{get, post, put};
 use axum::response::Response;
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -24,7 +24,7 @@ use crate::db::{self, fmt_dt, parse_dt, recurrence_from_db, recurrence_to_db};
 use crate::engine::{self, Id, Line, Occurrence, Want};
 use crate::recurrence::{Recurrence, Rule, Span, nth_weekday_of_month};
 use crate::tenancy::Church;
-use crate::{mydata, privacy, whatsapp};
+use crate::{audit, limits, mydata, privacy, whatsapp};
 
 /// One-off bookings can run overnight or over several days.
 const MAX_ONE_OFF_MINUTES: i64 = 7 * 24 * 60;
@@ -794,13 +794,14 @@ async fn patch_notes(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): 
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn delete(staff: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
+async fn delete(staff: Staff, church: Church, Extension(client): Extension<limits::Client>, Path(id): Path<Id>) -> ApiResult<Value> {
     staff.require(Role::Bookings)?;
     let conn = church.conn();
     if get_booking(&conn, id)?.status == "approved" {
         return Err(ApiError::conflict("Cancel the booking before deleting it", None));
     }
-    conn.execute("DELETE FROM bookings WHERE id = ?1", [id])?;
+    privacy::forget_booking(&conn, id)?;
+    audit::record(&conn, &audit::Actor::staff(&staff, &client.0), "request deleted", &format!("booking {id}"), "");
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1082,10 +1083,16 @@ async fn public_cancel(church: Church, Path(token): Path<String>) -> ApiResult<V
 }
 
 /// "Correct my details".
-async fn public_contact(church: Church, Path(token): Path<String>, Json(b): Json<privacy::ContactIn>) -> ApiResult<Value> {
+async fn public_contact(
+    church: Church,
+    Extension(client): Extension<limits::Client>,
+    Path(token): Path<String>,
+    Json(b): Json<privacy::ContactIn>,
+) -> ApiResult<Value> {
     let conn = church.conn();
     let bk = get_booking_by_token(&conn, &token)?;
     privacy::correct(&conn, privacy::Table::Bookings, bk.id, &privacy::clean_contact(&b)?)?;
+    audit::record(&conn, &audit::Actor::organiser(&client.0), "contact details corrected", &format!("booking {}", bk.id), "");
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1095,7 +1102,12 @@ pub(crate) struct PauseIn {
 }
 
 /// "Pause my request" / "Resume".
-async fn public_pause(church: Church, Path(token): Path<String>, Json(b): Json<PauseIn>) -> ApiResult<Value> {
+async fn public_pause(
+    church: Church,
+    Extension(client): Extension<limits::Client>,
+    Path(token): Path<String>,
+    Json(b): Json<PauseIn>,
+) -> ApiResult<Value> {
     let mut conn = church.conn();
     let bk = get_booking_by_token(&conn, &token)?;
     if b.paused && !bk.paused && !privacy::can_pause(&bk.status, finished(&conn, &bk)?) {
@@ -1106,6 +1118,7 @@ async fn public_pause(church: Church, Path(token): Path<String>, Json(b): Json<P
     }
     let tx = conn.transaction()?;
     privacy::set_paused(&tx, privacy::Table::Bookings, bk.id, b.paused)?;
+    audit::record(&tx, &audit::Actor::organiser(&client.0), if b.paused { "request paused" } else { "request resumed" }, &format!("booking {}", bk.id), "");
     tx.commit()?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -1119,7 +1132,12 @@ pub(crate) struct DeleteIn {
 
 /// "Delete my details": depersonalises the booking (cancelling it first if
 /// it's pending, or approved and `cancel` is set).
-async fn public_delete(church: Church, Path(token): Path<String>, Json(b): Json<DeleteIn>) -> ApiResult<Value> {
+async fn public_delete(
+    church: Church,
+    Extension(client): Extension<limits::Client>,
+    Path(token): Path<String>,
+    Json(b): Json<DeleteIn>,
+) -> ApiResult<Value> {
     let mut conn = church.conn();
     let bk = get_booking_by_token(&conn, &token)?;
     match privacy::can_delete(&bk.status, finished(&conn, &bk)?) {
@@ -1138,6 +1156,8 @@ async fn public_delete(church: Church, Path(token): Path<String>, Json(b): Json<
     }
     let tx = conn.transaction()?;
     privacy::depersonalise_booking(&tx, bk.id)?;
+    privacy::journal(&tx, "bookings", bk.id)?;
+    audit::record(&tx, &audit::Actor::organiser(&client.0), "details deleted", &format!("booking {}", bk.id), "");
     tx.commit()?;
     Ok(Json(json!({ "ok": true })))
 }

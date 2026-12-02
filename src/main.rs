@@ -1,4 +1,5 @@
 mod api;
+mod audit;
 mod auth;
 mod bookings;
 mod cli;
@@ -14,6 +15,7 @@ mod privacy;
 mod recurrence;
 mod replica;
 mod tenancy;
+mod totp;
 #[cfg(test)]
 mod tests;
 mod whatsapp;
@@ -102,7 +104,39 @@ async fn readyz(State(st): State<api::AppState>) -> Response {
     }
 }
 
+/// Security headers on every response (docs/gdpr-plan.md, C3). Inline style
+/// attributes are allowed (the app sets them), inline scripts aren't.
+/// `Referrer-Policy: no-referrer` because status links carry private tokens.
+async fn security_headers(
+    axum::extract::State(hsts): axum::extract::State<bool>,
+    req: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    use axum::http::HeaderValue;
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.insert(
+        "Content-Security-Policy",
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
+             object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+        ),
+    );
+    h.insert("Referrer-Policy", HeaderValue::from_static("no-referrer"));
+    h.insert("X-Frame-Options", HeaderValue::from_static("DENY"));
+    h.insert("X-Content-Type-Options", HeaderValue::from_static("nosniff"));
+    h.insert(
+        "Permissions-Policy",
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()"),
+    );
+    if hsts {
+        h.insert("Strict-Transport-Security", HeaderValue::from_static("max-age=31536000"));
+    }
+    resp
+}
+
 pub fn app(state: api::AppState) -> axum::Router {
+    let hsts = state.cookie_secure;
     api::router(state.clone())
         .merge(axum::Router::new().route("/readyz", get(readyz)).with_state(state.clone()))
         // Only matched routes, so static files stay on the async threads.
@@ -112,6 +146,7 @@ pub fn app(state: api::AppState) -> axum::Router {
         .route("/healthz", get(healthz))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .fallback(static_handler)
+        .layer(middleware::from_fn_with_state(hsts, security_headers))
 }
 
 fn init_logging() {
@@ -232,8 +267,23 @@ async fn main() {
     serve(mode).await;
 }
 
+/// `COOKIE_SECURE`: on by default when hosting many churches (always HTTPS),
+/// off for a self-hosted server unless set (it may be plain HTTP on a LAN).
+fn cookie_secure(hosted: bool) -> bool {
+    match std::env::var("COOKIE_SECURE").as_deref() {
+        Ok("1" | "true" | "yes") => true,
+        Ok("0" | "false" | "no") => false,
+        _ => hosted,
+    }
+}
+
+/// `REQUIRE_ADMIN_2FA=1`: admins must set up two-factor sign-in.
+fn require_admin_2fa() -> bool {
+    matches!(std::env::var("REQUIRE_ADMIN_2FA").as_deref(), Ok("1" | "true" | "yes"))
+}
+
 async fn serve(mode: cli::Mode) {
-    let cookie_secure = matches!(std::env::var("COOKIE_SECURE").as_deref(), Ok("1" | "true" | "yes"));
+    let cookie_secure = cookie_secure(matches!(mode, cli::Mode::Multi { .. }));
     let bind = std::env::var("BIND").unwrap_or_else(|_| "0.0.0.0:8080".into());
     let trust_proxy = limits::TrustProxy::from_env(std::env::var("TRUST_PROXY").ok().as_deref()).unwrap_or_else(|e| {
         eprintln!("{e}");
@@ -292,7 +342,9 @@ async fn serve(mode: cli::Mode) {
         rep.start(jobs);
         tracing::info!("Copying every change to {}", rep.describe());
     }
-    let mut state = api::AppState::with_store(store, cookie_secure).with_trust_proxy(trust_proxy);
+    let mut state = api::AppState::with_store(store, cookie_secure)
+        .with_trust_proxy(trust_proxy)
+        .with_require_admin_2fa(require_admin_2fa());
     match (whatsapp, whatsapp_db) {
         (Some(helper), Some(db)) => {
             let helper = Arc::new(helper);
@@ -372,10 +424,11 @@ async fn run_node() {
     let serving = format!("cluster node {} for *.{}", cfg.id, cfg.base_domain);
     let node = or_exit(cluster::node::Node::start(cfg, client, replicator.clone()));
     replicator.start(std::env::var("REPLICA_JOBS").ok().and_then(|v| v.parse().ok()).unwrap_or(4));
-    let cookie_secure = matches!(std::env::var("COOKIE_SECURE").as_deref(), Ok("1" | "true" | "yes"));
     let trust_proxy = or_exit(limits::TrustProxy::from_env(std::env::var("TRUST_PROXY").ok().as_deref()));
     let bind = std::env::var("BIND").unwrap_or_else(|_| "0.0.0.0:8080".into());
-    let state = api::AppState::with_store(tenancy::Store::Cluster(node), cookie_secure).with_trust_proxy(trust_proxy);
+    let state = api::AppState::with_store(tenancy::Store::Cluster(node), cookie_secure(true))
+        .with_trust_proxy(trust_proxy)
+        .with_require_admin_2fa(require_admin_2fa());
     run_app(state, &bind, &serving, Some(replicator)).await;
 }
 

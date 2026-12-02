@@ -211,6 +211,7 @@ function showNav(path) {
   const todo = [];
   if (me.needs_dp_contact) todo.push(h('span', {}, 'Add a contact email for data protection questions. ', h('a', { href: '/admin/settings#data-protection', 'data-link': true }, 'Settings')));
   if (me.terms_to_accept) todo.push(termsBanner(me.terms_to_accept));
+  if (me.must_set_up_2fa) todo.push(h('span', {}, 'Admins here must use two-factor sign-in. ', h('a', { href: '/admin/settings#two-factor', 'data-link': true }, 'Set it up')));
   if (todo.length) {
     notice.hidden = false;
     notice.replaceChildren(h('div', { class: 'banner warn' }, todo.map((t) => h('p', {}, t))));
@@ -260,6 +261,7 @@ async function route() {
     if (path === '/admin/events') return await pageEvents();
     if (path === '/admin/settings') return await pageSettings();
     if (path === '/admin/users') return await pageUsers();
+    if (path === '/admin/activity') return await pageActivity();
     render(h('h1', {}, 'Not found'), h('p', {}, h('a', { href: '/', 'data-link': true }, 'Go home')));
   } catch (e) {
     if (e.status === 401) return;
@@ -1062,14 +1064,30 @@ function pageLogin() {
   showNav('/admin/login');
   const user = h('input', { autocomplete: 'username', autocapitalize: 'none', spellcheck: 'false' });
   const pw = h('input', { type: 'password', autocomplete: 'current-password' });
+  // Two-factor sign-in: asked for once the password is right.
+  const code = h('input', { autocomplete: 'one-time-code', inputmode: 'numeric', autocapitalize: 'none' });
+  const codeField = field('Code from your authenticator app', code, { hint: 'Or one of your recovery codes' });
+  codeField.hidden = true;
   const btn = h('button', { class: 'primary', type: 'submit' }, 'Log in');
   const form = h('form', { class: 'card', style: 'max-width:380px;margin:2rem auto' },
-    h('h1', {}, 'Staff login'), field('Username', user), field('Password', pw), btn,
-    h('p', { class: 'muted small' }, 'Forgotten your password? Ask an admin to reset it.'));
+    h('h1', {}, 'Staff login'), field('Username', user), field('Password', pw), codeField, btn,
+    h('p', { class: 'muted small' }, 'Forgotten your password, or lost your phone? Ask an admin.'));
   form.addEventListener('submit', busy(btn, async () => {
-    await POST('/api/login', { username: user.value, password: pw.value });
+    try {
+      const r = await POST('/api/login', { username: user.value, password: pw.value, code: code.value });
+      if (r.recovery_codes_left !== undefined) {
+        alert(`You used a recovery code. ${r.recovery_codes_left} left. Make new ones under Settings → Your account if you're running low.`);
+      }
+    } catch (e) {
+      if (e.body && e.body.detail && e.body.detail.needs_code) {
+        codeField.hidden = false;
+        code.focus();
+        if (!code.value) return;
+      }
+      throw e;
+    }
     await loadMe();
-    navigate(adminHome(), true);
+    navigate(me.must_set_up_2fa ? '/admin/settings' : adminHome(), true);
   }));
   render(form);
   user.focus();
@@ -2246,7 +2264,7 @@ async function pageSettings() {
   const links = [['Book a room', '/book'], ['Room availability', '/rooms'], ['Borrow equipment', '/request']];
   const dataCard = isAdmin ? h('div', { class: 'card' }, h('h2', {}, "The church's data"),
     h('p', {}, "Download everything (rooms, equipment, bookings, loans and staff accounts) as one RoomLog database file. Keep it as a backup, or run it with your own copy of RoomLog."),
-    h('a', { class: 'btn', href: '/api/export', download: '' }, 'Download a copy')) : null;
+    exportForm()) : null;
   render(
     h('h1', {}, 'Settings'),
     accountCard(),
@@ -2261,6 +2279,33 @@ async function pageSettings() {
           h('button', { class: 'small', onclick: () => copyText(link) }, 'Copy'));
       })),
   );
+}
+
+/** Download the whole church: asks for the password again (docs/gdpr-plan.md, C7). */
+function exportForm() {
+  const password = h('input', { type: 'password', autocomplete: 'current-password' });
+  const without = h('input', { type: 'checkbox' });
+  const btn = h('button', { type: 'submit' }, 'Download a copy');
+  const form = h('form', {},
+    h('div', { class: 'grid' }, field('Your password', password)),
+    h('label', { class: 'check' }, without, "Leave out staff passwords (they'll need new ones wherever it runs)"),
+    btn);
+  form.addEventListener('submit', busy(btn, async () => {
+    const res = await fetch('/api/export', {
+      method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: password.value, without_passwords: without.checked }),
+    });
+    if (!res.ok) throw new ApiError(res.status, await res.json().catch(() => null));
+    const name = (res.headers.get('Content-Disposition') || '').match(/filename="([^"]+)"/);
+    const url = URL.createObjectURL(await res.blob());
+    const a = h('a', { href: url, download: name ? name[1] : 'roomlog.db' });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    password.value = '';
+  }));
+  return form;
 }
 
 /** New terms of service / DPA for a hosted church's admin to accept (docs/gdpr-plan.md, A3). */
@@ -2444,8 +2489,93 @@ function accountCard() {
     h('p', {}, `${me.display_name} (${me.username}) · `, me.roles.map((r) => h('span', { class: 'pill' }, ROLE_LABELS[r] || r))),
     form,
     myDetails(),
+    myTwoFactor(),
+    myDevices(),
     me.whatsapp_on ? myWhatsApp() : null,
     myInformation());
+}
+
+/** Recovery codes, shown once. */
+function showRecoveryCodes(codes) {
+  return h('div', { class: 'banner info' }, 'Your recovery codes. Keep them somewhere safe: each one gets you in once if you lose your phone.',
+    h('p', {}, h('code', {}, codes.join('  '))),
+    h('button', { class: 'small', type: 'button', onclick: () => copyText(codes.join('\n')) }, 'Copy'));
+}
+
+/** Two-factor sign-in with an authenticator app (docs/gdpr-plan.md, C5). */
+function myTwoFactor() {
+  const box = h('div', { id: 'two-factor', style: 'margin-top:1rem' });
+  const password = () => h('input', { type: 'password', autocomplete: 'current-password' });
+  const show = () => {
+    if (me.two_factor) {
+      const pw = password();
+      const off = h('button', { type: 'button', class: 'danger' }, 'Turn off');
+      off.addEventListener('click', busy(off, async () => {
+        await POST('/api/me/2fa/off', { password: pw.value });
+        me.two_factor = false;
+        toast('Two-factor sign-in is off');
+        show();
+      }));
+      const fresh = h('button', { type: 'button' }, 'New recovery codes');
+      const out = h('div');
+      fresh.addEventListener('click', busy(fresh, async () => {
+        const r = await POST('/api/me/2fa/recovery', { password: pw.value });
+        out.replaceChildren(showRecoveryCodes(r.recovery_codes));
+      }));
+      box.replaceChildren(h('h3', {}, 'Two-factor sign-in'),
+        h('p', {}, 'On: you log in with your password and a code from your authenticator app.'),
+        h('div', { class: 'grid' }, field('Your password (to change this)', pw)),
+        h('div', { class: 'row' }, fresh, off), out);
+      return;
+    }
+    const start = h('button', { type: 'button' }, 'Set up two-factor sign-in');
+    start.addEventListener('click', busy(start, async () => {
+      const s = await POST('/api/me/2fa/setup');
+      const code = h('input', { autocomplete: 'one-time-code', inputmode: 'numeric' });
+      const confirmBtn = h('button', { class: 'primary', type: 'button' }, 'Turn on');
+      const img = h('img', { src: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(s.qr_svg)}`, alt: 'QR code for your authenticator app', width: 200, height: 200 });
+      confirmBtn.addEventListener('click', busy(confirmBtn, async () => {
+        const r = await POST('/api/me/2fa/confirm', { code: code.value });
+        me.two_factor = true;
+        me.must_set_up_2fa = false;
+        show();
+        box.append(showRecoveryCodes(r.recovery_codes));
+        showNav(location.pathname);
+      }));
+      box.replaceChildren(h('h3', {}, 'Two-factor sign-in'),
+        h('p', {}, 'Scan this with an authenticator app (e.g. Google Authenticator, Microsoft Authenticator, 1Password), then enter the code it shows.'),
+        img, h('p', { class: 'muted small' }, 'Or enter this key: ', h('code', {}, s.secret)),
+        h('div', { class: 'grid' }, field('Code', code)), confirmBtn);
+      code.focus();
+    }));
+    box.replaceChildren(h('h3', {}, 'Two-factor sign-in'),
+      h('p', { class: 'muted' }, 'Log in with a code from your phone as well as your password, so a stolen password isn\'t enough.'),
+      start);
+  };
+  show();
+  return box;
+}
+
+/** The devices you're logged in on (docs/gdpr-plan.md, C4). */
+function myDevices() {
+  const box = h('div', { style: 'margin-top:1rem' });
+  const load = async () => {
+    const list = await GET('/api/me/sessions');
+    const others = h('button', { type: 'button' }, 'Log out everywhere else');
+    others.addEventListener('click', busy(others, async () => {
+      const r = await POST('/api/me/sessions/others');
+      toast(`Logged out ${r.ended} other device${r.ended === 1 ? '' : 's'}`);
+      load();
+    }));
+    box.replaceChildren(h('h3', {}, 'Where you\'re logged in'),
+      h('p', { class: 'muted small' }, 'You\'re logged out after a week without using RoomLog on a device, and after 30 days in any case.'),
+      h('ul', {}, list.map((s) => h('li', {}, s.device || 'A browser', s.this_device ? h('strong', {}, ' (this device)') : '',
+        h('span', { class: 'muted small' }, ` · last used ${fmtDT(s.last_used || s.since)}`),
+        s.this_device ? null : h('button', { class: 'small', type: 'button', onclick: busy(null, async () => { await DEL(`/api/me/sessions/${s.id}`); load(); }) }, 'Log out')))),
+      list.length > 1 ? others : null);
+  };
+  load().catch((e) => toast(e.message, true));
+  return box;
 }
 
 /** Staff correct their own name and email. */
@@ -2527,6 +2657,7 @@ async function pageUsers() {
     const whatsapp = me.whatsapp_on ? h('input', { type: 'checkbox', checked: u.whatsapp }) : null;
     const password = h('input', { type: 'password', autocomplete: 'new-password' });
     const active = h('input', { type: 'checkbox', checked: u.active });
+    const reset2fa = h('input', { type: 'checkbox' });
     const roleBoxes = Object.keys(ROLE_LABELS).map((r) => [r, h('input', { type: 'checkbox', checked: u.roles.includes(r) })]);
     const save = h('button', { class: 'primary', type: 'submit' }, isNew ? 'Add user' : 'Save');
     const form = h('form', { class: 'card' },
@@ -2548,6 +2679,8 @@ async function pageUsers() {
       whatsapp ? h('div', { class: 'field' }, h('label', { class: 'check' }, whatsapp,
         'Message them on WhatsApp about new requests their roles can decide')) : null,
       h('div', { class: 'field' }, h('label', { class: 'check' }, active, 'Account active (untick to block login)')),
+      u.two_factor ? h('div', { class: 'field' }, h('label', { class: 'check' }, reset2fa,
+        'Turn off their two-factor sign-in (they lost their phone and recovery codes; they can set it up again)')) : null,
       h('div', { class: 'row' }, save, h('button', { type: 'button', onclick: () => editor.replaceChildren() }, 'Cancel'),
         isNew || u.id === me.id ? null : h('span', { class: 'spacer' }),
         isNew || u.id === me.id ? null : h('button', { type: 'button', class: 'danger', onclick: busy(null, async () => {
@@ -2560,6 +2693,7 @@ async function pageUsers() {
       const body = {
         username: username.value, display_name: display.value, email: email.value, password: password.value,
         active: active.checked, roles: roleBoxes.filter(([, b]) => b.checked).map(([r]) => r),
+        reset_2fa: reset2fa.checked,
         // Kept as they are when WhatsApp is off and the fields aren't shown.
         phone: phone ? phone.value : (u.phone || ''), whatsapp: whatsapp ? whatsapp.checked : !!u.whatsapp,
       };
@@ -2583,8 +2717,37 @@ async function pageUsers() {
           me.whatsapp_on && u.whatsapp ? h('div', { class: 'muted small' }, `WhatsApp ${u.phone}`) : null),
         h('td', {}, u.username),
         h('td', {}, u.roles.map((r) => h('span', { class: 'pill' }, ROLE_LABELS[r] || r))),
-        h('td', {}, u.active ? '' : h('span', { class: 'badge cancelled' }, 'disabled'))))))),
+        h('td', {}, u.active ? '' : h('span', { class: 'badge cancelled' }, 'disabled'),
+          u.two_factor ? h('span', { class: 'pill' }, 'two-factor') : null)))))),
+    h('p', {}, h('a', { href: '/admin/activity', 'data-link': true }, 'Activity log'), ': logins and changes to accounts and settings.'),
   );
+}
+
+/** Settings → Activity: what accounts did (docs/gdpr-plan.md, C2). */
+async function pageActivity() {
+  const rows = [];
+  const body = h('tbody');
+  const more = h('button', {}, 'Older');
+  const load = async () => {
+    const before = rows.length ? rows[rows.length - 1].id : null;
+    const page = await GET(`/api/audit${before ? `?before=${before}` : ''}`);
+    rows.push(...page);
+    body.append(...page.map((r) => h('tr', {},
+      h('td', { class: 'small' }, new Date(r.at).toLocaleString()),
+      h('td', {}, r.who), h('td', {}, r.action),
+      h('td', { class: 'small' }, [r.target, r.detail].filter(Boolean).join(' · ')),
+      h('td', { class: 'muted small' }, r.client))));
+    more.hidden = page.length < 100;
+  };
+  more.addEventListener('click', busy(more, load));
+  await load();
+  render(
+    h('div', { class: 'row' }, h('a', { href: '/admin/users', 'data-link': true }, '← Staff accounts')),
+    h('h1', {}, 'Activity log'),
+    h('p', { class: 'muted' }, 'Logins, and changes to accounts, settings and people\'s data. It never records anyone\'s details, only what was done. Addresses are shortened. Entries are removed after the time set under Settings → Data protection.'),
+    h('div', { class: 'card table-wrap' }, h('table', {},
+      h('thead', {}, h('tr', {}, ['When', 'Who', 'What', 'About', 'From'].map((t) => h('th', {}, t)))), body)),
+    more);
 }
 
 // -------------------------------------------------------------------- boot
