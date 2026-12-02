@@ -2373,38 +2373,96 @@ function whatsappCard() {
 function whatsappCardBody(o, reload) {
   const title = h('h2', {}, 'WhatsApp');
   if (!o.available) {
-    return [title, h('p', {}, 'RoomLog can send staff a WhatsApp message about each new request, so they can approve or decline it there, and keep organisers posted.'),
-      h('p', { class: 'muted small' }, "This isn't set up on this server. It needs the WhatsApp helper running next to a self-hosted RoomLog: see whatsapp-helper/README.md. It isn't offered when one server hosts many churches.")];
+    return [title, h('p', {}, 'RoomLog can send staff a WhatsApp message about each new request, so they can approve or decline it there, and keep organisers posted.')];
   }
   const s = o.settings;
   const hp = o.helper || {};
-  let status;
-  if (!hp.ok) {
-    status = h('div', { class: 'banner bad' }, `Can't reach the WhatsApp helper: ${hp.error || 'no answer'}`);
+  const bp = o.business || {};
+  const chosen = o.provider || s.provider || (o.unofficial_available ? 'unofficial' : 'business');
+
+  // --- Unofficial helper status (only shown for that connection) ---
+  let helperStatus;
+  if (!o.unofficial_available) {
+    helperStatus = h('div', { class: 'banner warn' }, "The unofficial helper isn't running on this server. It needs the WhatsApp helper next to a self-hosted RoomLog hosting one church: see whatsapp-helper/README.md. The official connection below works anywhere.");
+  } else if (!hp.ok) {
+    helperStatus = h('div', { class: 'banner bad' }, `Can't reach the WhatsApp helper: ${hp.error || 'no answer'}`);
   } else if (hp.logged_in) {
-    status = h('div', { class: 'banner ok' }, `Linked to +${hp.phone}, connected.`);
+    helperStatus = h('div', { class: 'banner ok' }, `Linked to +${hp.phone}, connected.`);
   } else if (hp.linked) {
-    status = h('div', { class: 'banner warn' }, `Linked to +${hp.phone}, but not connected right now. It reconnects by itself; if this lasts, check the phone has internet.`);
+    helperStatus = h('div', { class: 'banner warn' }, `Linked to +${hp.phone}, but not connected right now. It reconnects by itself; if this lasts, check the phone has internet.`);
   } else if (hp.waiting_for_scan) {
-    status = h('div', { class: 'banner info' },
+    helperStatus = h('div', { class: 'banner info' },
       h('p', {}, h('strong', {}, "Link RoomLog's WhatsApp number. "),
         'On the phone with that number, open WhatsApp → Settings → Linked devices → Link a device, and scan this code:'),
       h('img', { src: `/api/whatsapp/qr?t=${Date.now()}`, alt: 'Code to scan with WhatsApp', width: 240, height: 240, style: 'background:#fff;padding:8px;border-radius:6px' }),
       h('p', { class: 'small' }, 'The code changes every few seconds; this page keeps up.'));
   } else {
-    status = h('div', { class: 'banner info' }, 'The helper is starting…');
+    helperStatus = h('div', { class: 'banner info' }, 'The helper is starting…');
+  }
+
+  // --- Official Business Platform status ---
+  let businessStatus;
+  if (!s.business_phone_number_id) {
+    businessStatus = h('div', { class: 'banner info' }, 'Add your Meta credentials below. The step-by-step (Meta app, number, templates, webhook) is in docs/whatsapp-business.md.');
+  } else if (bp.ok) {
+    businessStatus = h('div', { class: 'banner ok' }, `Connected as ${bp.verified_name || 'your church'} (${bp.display_phone_number || s.business_phone_number_id})${bp.quality_rating ? `, quality ${bp.quality_rating}` : ''}.`);
+  } else {
+    businessStatus = h('div', { class: 'banner bad' }, `Meta refused those credentials: ${bp.error || 'no answer'}`);
   }
 
   const box = (checked) => h('input', { type: 'checkbox', checked });
+  const providerUnofficial = h('input', { type: 'radio', name: 'wa-provider', value: 'unofficial', checked: chosen === 'unofficial' });
+  const providerBusiness = h('input', { type: 'radio', name: 'wa-provider', value: 'business', checked: chosen === 'business' });
+  const secret = (isSet, placeholder) => h('input', { type: 'password', value: '', autocomplete: 'off', placeholder: isSet ? 'Saved — leave blank to keep it' : placeholder });
   const f = {
     enabled: box(s.enabled), notify_bookings: box(s.notify_bookings), notify_loans: box(s.notify_loans),
     organiser_updates: box(s.organiser_updates),
     country_code: h('input', { value: s.country_code, inputmode: 'numeric', placeholder: '44', style: 'max-width:6rem' }),
     public_url: h('input', { value: s.public_url || location.origin, type: 'url' }),
+    business_phone_number_id: h('input', { value: s.business_phone_number_id || '', inputmode: 'numeric', placeholder: 'e.g. 123456789012345' }),
+    business_access_token: secret(s.business_access_token_set, 'System-user access token'),
+    business_app_secret: secret(s.business_app_secret_set, 'App secret'),
+    business_verify_token: secret(s.business_verify_token_set, 'Make one up; enter it in Meta too'),
+    business_language: h('input', { value: s.business_language || 'en_GB', style: 'max-width:8rem' }),
+    business_api_version: h('input', { value: s.business_api_version || 'v21.0', style: 'max-width:8rem' }),
+    business_template_notification: h('input', { value: s.business_template_notification || 'roomlog_notification' }),
+    business_template_approval: h('input', { value: s.business_template_approval || 'roomlog_approval_request' }),
+    business_template_ask: h('input', { value: s.business_template_ask || 'roomlog_manage_less_request' }),
+    business_clear_secrets: box(false),
   };
+  const unofficialSection = h('div', { style: chosen === 'unofficial' ? '' : 'display:none' },
+    h('p', { class: 'muted small' }, 'Free, but unofficial: WhatsApp could block the number. Use a number just for RoomLog, never the office\'s main one. Everything can always be decided here as well.'),
+    helperStatus);
+  const businessSection = h('div', { style: chosen === 'business' ? '' : 'display:none' },
+    h('p', { class: 'muted small' }, 'The official connection. Meta charges per template message sent outside a 24-hour window after someone messages your number; replies and approvals work the same. Your credentials are stored in this church\'s database and never shown again.'),
+    businessStatus,
+    h('div', { class: 'grid', style: 'margin-top:0.7rem' },
+      field('Phone number ID', f.business_phone_number_id, { hint: 'Meta\'s ID for the sender number (WhatsApp Manager → Phone numbers), not the number itself' }),
+      field('Access token', f.business_access_token, { hint: 'A permanent system-user token with whatsapp_business_messaging' }),
+      field('App secret', f.business_app_secret, { hint: 'Meta app → Settings → Basic. Used to check Meta\'s webhooks really come from Meta' }),
+      field('Webhook verify token', f.business_verify_token, { hint: 'Any secret you make up, entered the same in Meta' }),
+      field('Template language', f.business_language, { hint: 'Exactly as the templates were created, e.g. en_GB' }),
+      field('API version', f.business_api_version, { hint: 'e.g. v21.0' }),
+      field('Notification template', f.business_template_notification, { hint: 'Utility template with one {{1}} body parameter' }),
+      field('Approval template', f.business_template_approval, { hint: 'Utility template, {{1}} plus Approve / Decline quick-reply buttons' }),
+      field('“Manage with less” template', f.business_template_ask, { hint: 'Utility template, {{1}} plus “Yes, that\'s fine” / “No, sorry” buttons' })),
+    h('p', { class: 'small' }, 'Webhook for Meta (subscribe to “messages”): ', h('code', {}, `${location.origin}/api/whatsapp/business/events`)),
+    h('label', { class: 'check' }, f.business_clear_secrets, 'Remove the saved Meta secrets when saving'));
+  const showProvider = () => {
+    unofficialSection.style.display = providerBusiness.checked ? 'none' : '';
+    businessSection.style.display = providerBusiness.checked ? '' : 'none';
+  };
+  providerUnofficial.addEventListener('change', showProvider);
+  providerBusiness.addEventListener('change', showProvider);
+
   const save = h('button', { class: 'primary', type: 'submit' }, 'Save');
   const form = h('form', {},
-    h('label', { class: 'check' }, f.enabled, h('strong', {}, 'Send WhatsApp messages')),
+    h('p', {}, h('strong', {}, 'How RoomLog sends WhatsApp messages')),
+    h('label', { class: 'check' }, providerUnofficial, h('span', {}, h('strong', {}, 'Unofficial helper'), ' — free, links a spare number like WhatsApp Web (this server, one church only)')),
+    h('label', { class: 'check' }, providerBusiness, h('span', {}, h('strong', {}, 'WhatsApp Business Platform (official)'), ' — Meta Cloud API with your church\'s own number and credentials')),
+    unofficialSection,
+    businessSection,
+    h('label', { class: 'check', style: 'margin-top:0.7rem' }, f.enabled, h('strong', {}, 'Send WhatsApp messages')),
     h('div', { style: 'margin-left:1.6rem' },
       h('label', { class: 'check' }, f.notify_bookings, 'New room booking requests, to staff with the "Room bookings" role'),
       h('label', { class: 'check' }, f.notify_loans, 'New equipment loan requests, to staff with the "AV & loans" role'),
@@ -2413,10 +2471,29 @@ function whatsappCardBody(o, reload) {
       field('Country code', f.country_code, { hint: 'Used for numbers written without one, e.g. 44 turns 07700 900123 into +44 7700 900123' }),
       field("RoomLog's address", f.public_url, { hint: 'For links in messages' })),
     h('p', { class: 'muted small' }, 'Staff get messages once they add their number and tick "Message me" under Your account (or an admin does, under Users). ',
-      'When a request can simply be approved they get a poll to approve or decline it; otherwise a link to decide here.'),
+      'When a request can simply be approved they get Approve / Decline buttons (a poll with the helper); otherwise a link to decide here.'),
     save);
   form.addEventListener('submit', busy(save, async () => {
-    await PUT('/api/whatsapp/settings', Object.fromEntries(Object.entries(f).map(([k, el]) => [k, el.type === 'checkbox' ? el.checked : el.value.trim()])));
+    const payload = {
+      enabled: f.enabled.checked,
+      provider: providerBusiness.checked ? 'business' : 'unofficial',
+      notify_bookings: f.notify_bookings.checked,
+      notify_loans: f.notify_loans.checked,
+      organiser_updates: f.organiser_updates.checked,
+      country_code: f.country_code.value.trim(),
+      public_url: f.public_url.value.trim(),
+      business_phone_number_id: f.business_phone_number_id.value.trim(),
+      business_language: f.business_language.value.trim(),
+      business_api_version: f.business_api_version.value.trim(),
+      business_template_notification: f.business_template_notification.value.trim(),
+      business_template_approval: f.business_template_approval.value.trim(),
+      business_template_ask: f.business_template_ask.value.trim(),
+      business_clear_secrets: f.business_clear_secrets.checked,
+    };
+    for (const k of ['business_access_token', 'business_app_secret', 'business_verify_token']) {
+      if (f[k].value.trim()) payload[k] = f[k].value.trim();
+    }
+    await PUT('/api/whatsapp/settings', payload);
     await loadMe();
     toast('Saved');
     reload();
@@ -2428,7 +2505,7 @@ function whatsappCardBody(o, reload) {
     toast(`Sending to ${r.to}`);
     setTimeout(reload, 4000);
   }));
-  const unlink = hp.linked ? h('button', { class: 'small danger' }, 'Unlink this number') : null;
+  const unlink = o.unofficial_available && hp.linked ? h('button', { class: 'small danger' }, 'Unlink this number') : null;
   if (unlink) unlink.addEventListener('click', busy(unlink, async () => {
     if (!confirm('Unlink the WhatsApp number from RoomLog? Messages stop until a number is linked again.')) return;
     await POST('/api/whatsapp/unlink');
@@ -2439,6 +2516,7 @@ function whatsappCardBody(o, reload) {
   if (retry) retry.addEventListener('click', busy(retry, async () => { await POST('/api/whatsapp/retry', {}); reload(); }));
 
   const STATUS = { pending: ['pending', 'waiting'], sent: ['approved', 'sent'], failed: ['declined', 'failed'] };
+  const PROVIDER = { business: 'official', unofficial: 'unofficial' };
   const recent = o.recent.length ? h('div', { class: 'table-wrap', style: 'margin-top:1rem' },
     h('h3', {}, 'Recent messages'),
     h('table', {},
@@ -2448,15 +2526,15 @@ function whatsappCardBody(o, reload) {
         return h('tr', {},
           h('td', { class: 'small' }, fmtDT(`${m.sent_at || m.created_at}Z`)),
           h('td', { class: 'small' }, m.to_phone),
-          h('td', { class: 'small' }, m.poll ? h('span', { class: 'pill' }, 'poll') : null, m.body.length > 120 ? `${m.body.slice(0, 120)}…` : m.body,
+          h('td', { class: 'small' }, m.poll ? h('span', { class: 'pill' }, 'buttons') : null,
+            m.provider ? h('span', { class: 'pill' }, PROVIDER[m.provider] || m.provider) : null,
+            m.body.length > 120 ? `${m.body.slice(0, 120)}…` : m.body,
             m.answer ? h('div', {}, h('strong', {}, `Answer: ${m.answer}`)) : null),
           h('td', {}, h('span', { class: `badge ${cls}` }, label),
             m.last_error ? h('div', { class: 'muted small' }, m.last_error) : null));
       })))) : null;
 
   return [title,
-    h('p', { class: 'muted small' }, 'This uses an unofficial WhatsApp connection, so WhatsApp could block the number. Use a number just for RoomLog, never the office\'s main one. Everything can always be decided here as well.'),
-    status,
     o.problem ? h('div', { class: 'banner warn' }, o.problem, o.problem_at ? h('div', { class: 'small' }, `Reported ${fmtDT(`${o.problem_at}Z`)}`) : null) : null,
     o.pending ? h('p', { class: 'small' }, `${o.pending} message${o.pending > 1 ? 's' : ''} waiting to be sent.`) : null,
     form,
