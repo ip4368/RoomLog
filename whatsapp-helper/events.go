@@ -89,22 +89,12 @@ func (h *helper) onMessage(evt *events.Message) {
 		return
 	}
 
-	if r := msg.GetReactionMessage(); r != nil {
-		// An empty emoji means the reaction was removed.
-		h.events.send(base.with(event{"type": "reaction", "id": info.ID, "target_id": r.GetKey().GetID(), "emoji": r.GetText()}))
-		return
-	}
-
-	text := msg.GetConversation()
-	quoted := ""
-	if ext := msg.GetExtendedTextMessage(); ext != nil {
-		text = ext.GetText()
-		quoted = ext.GetContextInfo().GetStanzaID()
-	}
-	if text == "" {
-		return // pictures, voice notes, stickers…: not something RoomLog can act on
-	}
-	h.events.send(base.with(event{"type": "message", "id": info.ID, "text": text, "reply_to": quoted}))
+	// Reactions and ordinary chat text: RoomLog acts only on poll votes, so
+	// don't collect or forward message contents it would only discard
+	// (data minimisation — see docs/privacy/). Revisit together with a
+	// RoomLog feature that actually uses them.
+	_ = base
+	return
 }
 
 // phoneOf finds the phone number behind a sender. WhatsApp increasingly addresses people by
@@ -125,6 +115,18 @@ func (h *helper) phoneOf(ctx context.Context, jid, alt types.JID) string {
 
 // --- Polls we sent, so votes (which only carry hashes) can be turned back into options. ---
 
+// Polls only need to outlive RoomLog's outbox (90 days there); votes on
+// older polls can no longer be matched, so don't keep them (or their
+// question text, which names people/events) around forever.
+const pollKeepDays = 90
+
+func prunePolls(ctx context.Context, db *sql.DB) {
+	cutoff := time.Now().UTC().AddDate(0, 0, -pollKeepDays).Format(time.RFC3339)
+	if _, err := db.ExecContext(ctx, `DELETE FROM roomlog_polls WHERE created_at < ?`, cutoff); err != nil {
+		log.Printf("pruning old polls: %v", err)
+	}
+}
+
 func initPolls(ctx context.Context, db *sql.DB) error {
 	_, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS roomlog_polls (
 		message_id TEXT PRIMARY KEY,
@@ -134,10 +136,14 @@ func initPolls(ctx context.Context, db *sql.DB) error {
 		options    TEXT NOT NULL,
 		created_at TEXT NOT NULL
 	)`)
+	if err == nil {
+		prunePolls(ctx, db)
+	}
 	return err
 }
 
 func savePoll(ctx context.Context, db *sql.DB, id string, chat types.JID, ref, question string, options []string) error {
+	prunePolls(ctx, db)
 	opts, _ := json.Marshal(options)
 	_, err := db.ExecContext(ctx,
 		`INSERT INTO roomlog_polls(message_id, chat, ref, question, options, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
@@ -226,12 +232,14 @@ func (f *forwarder) send(e event) {
 		return
 	}
 	if f.cfg.webhookURL == "" {
-		fmt.Printf("EVENT %s\n", body) // no RoomLog to tell: show it (handy while testing)
+		// No RoomLog to tell (testing): name the kind only — bodies carry
+		// phone numbers and message text, which don't belong in logs.
+		fmt.Printf("EVENT type=%v\n", e["type"])
 		return
 	}
 	if _, err := f.db.Exec(`INSERT INTO roomlog_events(body, created_at) VALUES (?, ?)`,
 		string(body), time.Now().UTC().Format(time.RFC3339)); err != nil {
-		log.Printf("can't store event, dropping it (%v): %s", err, body)
+		log.Printf("can't store event type=%v, dropping it (%v)", e["type"], err)
 		return
 	}
 	select {
@@ -271,7 +279,7 @@ func (f *forwarder) deliverAll(ctx context.Context) {
 			log.Printf("reading stored events: %v; retrying in %s", err, delay)
 		} else if err = f.post(ctx, []byte(body)); err == nil || permanent(err) {
 			if err != nil {
-				log.Printf("RoomLog refused an event for good, dropping it (%v): %s", err, body)
+				log.Printf("RoomLog refused event %d for good, dropping it (%v)", id, err)
 			}
 			if _, err := f.db.ExecContext(ctx, `DELETE FROM roomlog_events WHERE id = ?`, id); err != nil {
 				log.Printf("forgetting a delivered event: %v", err)

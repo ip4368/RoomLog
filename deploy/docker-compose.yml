@@ -21,9 +21,11 @@ services:
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       COOKIE_SECURE: "1"
       # Continuous copies to S3 (see README, "Continuous copies"):
+      # Set S3_REGION to your chosen region — the default is us-east-1 (USA).
       REPLICA_URL: ${REPLICA_URL:-}
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      S3_REGION: ${S3_REGION:-}
       S3_ENDPOINT: ${S3_ENDPOINT:-}
       WHATSAPP_HELPER_URL: ${WHATSAPP_HELPER_URL:-}
       WHATSAPP_HELPER_TOKEN: ${WHATSAPP_HELPER_TOKEN:-}

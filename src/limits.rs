@@ -39,16 +39,28 @@ pub const SIGNUP: Rule = Rule { burst: 3, every: Duration::from_secs(20 * 60) };
 pub const SIGNUP_ATTEMPTS: Rule = Rule { burst: 20, every: Duration::from_secs(30) };
 /// Public availability checks: organisers click these a lot, bots more.
 pub const CHECK: Rule = Rule { burst: 60, every: Duration::from_secs(2) };
+/// Organiser status links (bearer tokens): viewing/cancelling by link.
+/// Generous for a person refreshing, useless for guessing 32-char tokens.
+pub const TOKEN: Rule = Rule { burst: 30, every: Duration::from_secs(30) };
 
 /// Which limit applies to a request, if any. The name keys the bucket, so
 /// routes sharing a name share a budget.
 fn rule_for(method: &Method, path: &str) -> Option<(&'static str, Rule)> {
     match (method.as_str(), path) {
-        ("POST", "/api/login" | "/api/me/password") => Some(("login", LOGIN)),
+        ("POST", "/api/login" | "/api/login/mfa" | "/api/me/password") => Some(("login", LOGIN)),
+        // Authenticated password re-entry: same pace, own bucket so confirming
+        // for an export can't lock the account out of logging in.
+        ("POST", "/api/me/step-up") => Some(("step-up", LOGIN)),
         ("POST", "/api/public/requests" | "/api/public/bookings") => Some(("submit", SUBMIT)),
         ("POST", "/api/platform/signup") => Some(("signup-attempts", SIGNUP_ATTEMPTS)),
         ("POST", "/api/public/check" | "/api/public/bookings/check") | ("GET", "/api/public/availability") => {
             Some(("check", CHECK))
+        }
+        // Anything under a status link: /api/public/{requests,bookings}/<token>[/...]
+        _ if (path.starts_with("/api/public/requests/") || path.starts_with("/api/public/bookings/"))
+            && matches!(method.as_str(), "GET" | "POST") =>
+        {
+            Some(("token", TOKEN))
         }
         _ => None,
     }
@@ -315,6 +327,18 @@ mod tests {
         assert_eq!(client_key(&req(Some("[2001:db8:1:2:3:4:5:6]:1"), None), Auto), "2001:db8:1:2::/64");
         assert_eq!(client_key(&req(Some("[::ffff:9.9.9.9]:1"), None), Auto), "9.9.9.9");
         assert_eq!(client_key(&req(None, None), Auto), "unknown");
+    }
+
+    #[test]
+    fn status_links_are_rate_limited() {
+        let m = |s: &str| Method::from_bytes(s.as_bytes()).unwrap();
+        assert_eq!(rule_for(&m("GET"), "/api/public/requests/abc123").map(|r| r.0), Some("token"));
+        assert_eq!(rule_for(&m("POST"), "/api/public/bookings/abc123/cancel").map(|r| r.0), Some("token"));
+        assert_eq!(rule_for(&m("POST"), "/api/public/bookings/abc123/preferences").map(|r| r.0), Some("token"));
+        // Exact routes keep their own (stricter/different) budgets.
+        assert_eq!(rule_for(&m("POST"), "/api/public/bookings").map(|r| r.0), Some("submit"));
+        assert_eq!(rule_for(&m("POST"), "/api/public/bookings/check").map(|r| r.0), Some("check"));
+        assert!(rule_for(&m("GET"), "/api/public/rooms").is_none());
     }
 
     #[test]

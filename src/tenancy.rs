@@ -385,9 +385,11 @@ impl Multi {
         replicator: Option<Arc<Replicator>>,
     ) -> Result<Multi, String> {
         let data_dir = data_dir.into();
+        crate::db::restrict_dir(&data_dir);
         for sub in ["churches", "backups", "trash"] {
             let d = data_dir.join(sub);
             std::fs::create_dir_all(&d).map_err(|e| format!("Can't create {}: {e}", d.display()))?;
+            crate::db::restrict_dir(&d);
         }
         let path = data_dir.join("control.db");
         if let Some(rep) = &replicator
@@ -635,6 +637,7 @@ impl Multi {
             let conn = Connection::open(&path).map_err(|e| e.to_string())?;
             conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;
             conn.execute("VACUUM INTO ?1", [copy.to_string_lossy()]).map_err(|e| format!("Couldn't copy it to the trash: {e}"))?;
+            crate::db::restrict_file(&copy);
         }
         self.control().execute("DELETE FROM churches WHERE id = ?1", [row.id]).map_err(|e| e.to_string())?;
         self.open.forget(row.id);

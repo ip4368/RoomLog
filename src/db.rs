@@ -14,6 +14,7 @@ pub const DT_FMT: &str = "%Y-%m-%dT%H:%M:%S";
 const SCHEMA: &str = r#"
 PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
+PRAGMA secure_delete = ON;
 
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
@@ -296,6 +297,79 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE whatsapp_outbox ADD COLUMN target_version TEXT NOT NULL DEFAULT '';
     "#,
+    // 6: privacy/GDPR (see docs/privacy/). Private-by-choice church events,
+    // public equipment notes split from staff notes, consent provenance,
+    // restriction/erasure flags, an audit log, and rights-request tracking.
+    // Existing sessions end here: session tokens are hashed at rest from now
+    // on (src/auth.rs), so old plaintext rows could never match again.
+    r#"
+    ALTER TABLE events ADD COLUMN is_private INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE equipment_types ADD COLUMN public_notes TEXT NOT NULL DEFAULT '';
+    ALTER TABLE equipment_kinds ADD COLUMN public_notes TEXT NOT NULL DEFAULT '';
+    -- Kind notes were labelled "Notes for people asking", i.e. already meant
+    -- for public pages: keep showing them. Model notes had no such promise,
+    -- so they become staff-only until staff publish a public description.
+    UPDATE equipment_kinds SET public_notes = notes;
+    ALTER TABLE groups ADD COLUMN whatsapp_ok INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE groups ADD COLUMN consent_at TEXT;
+    ALTER TABLE groups ADD COLUMN source TEXT NOT NULL DEFAULT '';
+    ALTER TABLE loans ADD COLUMN restricted INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE loans ADD COLUMN erased_at TEXT;
+    ALTER TABLE loans ADD COLUMN consent_at TEXT;
+    ALTER TABLE loans ADD COLUMN notice_version TEXT NOT NULL DEFAULT '';
+    ALTER TABLE bookings ADD COLUMN restricted INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE bookings ADD COLUMN erased_at TEXT;
+    ALTER TABLE bookings ADD COLUMN consent_at TEXT;
+    ALTER TABLE bookings ADD COLUMN notice_version TEXT NOT NULL DEFAULT '';
+    ALTER TABLE sessions ADD COLUMN created_at TEXT NOT NULL DEFAULT '';
+    ALTER TABLE sessions ADD COLUMN last_seen_at TEXT NOT NULL DEFAULT '';
+    DELETE FROM sessions;
+    CREATE TABLE audit_log (
+        id            INTEGER PRIMARY KEY,
+        at            TEXT NOT NULL,
+        actor_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        actor_label   TEXT NOT NULL DEFAULT '',
+        action        TEXT NOT NULL,
+        object_type   TEXT NOT NULL DEFAULT '',
+        object_id     INTEGER,
+        detail        TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX idx_audit_log_at ON audit_log(at);
+    CREATE INDEX idx_audit_log_actor ON audit_log(actor_user_id, at);
+    CREATE TABLE rights_requests (
+        id            INTEGER PRIMARY KEY,
+        kind          TEXT NOT NULL,
+        subject_label TEXT NOT NULL DEFAULT '',
+        status        TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','done','refused')),
+        received_at   TEXT NOT NULL,
+        due_at        TEXT NOT NULL,
+        completed_at  TEXT,
+        handled_by    TEXT NOT NULL DEFAULT '',
+        notes         TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX idx_rights_requests_status ON rights_requests(status, due_at);
+    "#,
+    // 7: two-factor auth (TOTP) and step-up confirmation. `totp_secret` is
+    // set while enrolment is pending and kept once enabled; recovery codes
+    // are stored hashed. Session rows learn when they last stepped up.
+    r#"
+    ALTER TABLE users ADD COLUMN totp_secret TEXT;
+    ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE sessions ADD COLUMN step_up_at TEXT NOT NULL DEFAULT '';
+    CREATE TABLE recovery_codes (
+        id        INTEGER PRIMARY KEY,
+        user_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        code_hash TEXT NOT NULL UNIQUE,
+        used_at   TEXT
+    );
+    CREATE INDEX idx_recovery_codes_user ON recovery_codes(user_id);
+    CREATE TABLE mfa_challenges (
+        token_hash TEXT PRIMARY KEY,
+        user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
+    "#,
 ];
 
 /// Turns a `(kind_id, type_id)` pair read from a line table into a [`Want`].
@@ -362,6 +436,7 @@ pub fn open(path: &str) -> rusqlite::Result<Connection> {
 /// `open`, with the pre-upgrade copy saved where `backup_path(version)` says.
 pub fn open_with_backup(path: &str, backup_path: impl Fn(i64) -> String) -> rusqlite::Result<Connection> {
     let mut conn = Connection::open(path)?;
+    restrict_db_files(path);
     // Other processes (the CLI next to a running server) may hold the lock
     // briefly; wait rather than fail.
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -371,7 +446,7 @@ pub fn open_with_backup(path: &str, backup_path: impl Fn(i64) -> String) -> rusq
         // when hosting many churches. WAL mode is persistent, but a copy made
         // with VACUUM INTO (a restore or an import) doesn't have it, and
         // replication relies on it (replica::Replicator::watch).
-        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA secure_delete = ON;")?;
         return Ok(conn);
     }
     backup_before_upgrade(&conn, path, backup_path)?;
@@ -382,6 +457,47 @@ pub fn open_with_backup(path: &str, backup_path: impl Fn(i64) -> String) -> rusq
 
 pub fn backup_stamp() -> String {
     chrono::Local::now().format("%Y%m%d-%H%M%S").to_string()
+}
+
+/// Database files are whole churches in plaintext: keep them owner-only
+/// regardless of umask (see docs/privacy/at-rest-decision.md). Best effort —
+/// a failed chmod is logged, never fatal.
+pub fn restrict_file(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            tracing::warn!("restricting {} to owner-only failed: {e}", path.display());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Owner-only directory (data dirs, replica roots). Best effort, as above.
+pub fn restrict_dir(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)) {
+            tracing::warn!("restricting {} to owner-only failed: {e}", path.display());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Restricts a database file and its WAL siblings when they exist.
+pub fn restrict_db_files(path: &str) {
+    if path.is_empty() || path == ":memory:" {
+        return;
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let p = std::path::PathBuf::from(format!("{path}{suffix}"));
+        if p.exists() {
+            restrict_file(&p);
+        }
+    }
 }
 
 /// Some upgrades can't be undone (migration 3 drops a column), so before an
@@ -398,6 +514,7 @@ fn backup_before_upgrade(conn: &Connection, path: &str, backup_path: impl Fn(i64
     }
     let dest = backup_path(version);
     conn.execute("VACUUM INTO ?1", [&dest])?;
+    restrict_file(std::path::Path::new(&dest));
     tracing::info!("Upgrading {path} from schema version {version}; a copy of the old database is in {dest}");
     Ok(())
 }
@@ -524,12 +641,25 @@ pub fn parse_dt(s: &str) -> Option<NaiveDateTime> {
 
 // ---------------------------------------------------------------- settings
 
+/// Version of the privacy-notice wording shipped in the app. Stored with
+/// each new public request's opt-ins so consent can be demonstrated later.
+pub const NOTICE_VERSION: &str = "2026-12-01";
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Settings {
     pub church_name: String,
     pub buffer_hours: i64,
     /// IANA name, e.g. "Europe/London". Empty: the server's local time zone.
     pub time_zone: String,
+    /// Where people send privacy questions/rights requests. Empty = unset
+    /// (notices then say "contact the church office").
+    pub privacy_contact: String,
+    /// Establishment country for the Article 3 record, e.g. "GB". Free text;
+    /// empty = not yet recorded (see docs/privacy/ropa.md).
+    pub establishment_country: String,
+    /// Months after a loan/booking ends before the retention job anonymises
+    /// the organiser's details. 0 disables automatic anonymisation.
+    pub retention_months: i64,
 }
 
 pub fn get_setting(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
@@ -542,6 +672,9 @@ pub fn get_settings(conn: &Connection) -> rusqlite::Result<Settings> {
         church_name: get("church_name")?.unwrap_or_else(|| "Our Church".into()),
         buffer_hours: get("buffer_hours")?.and_then(|v| v.parse().ok()).unwrap_or(12),
         time_zone: get("time_zone")?.unwrap_or_default(),
+        privacy_contact: get("privacy_contact")?.unwrap_or_default(),
+        establishment_country: get("establishment_country")?.unwrap_or_default(),
+        retention_months: get("retention_months")?.and_then(|v| v.parse().ok()).unwrap_or(24),
     })
 }
 
@@ -588,6 +721,9 @@ pub struct EventRow {
     pub group_id: Option<Id>,
     pub rule: Rule,
     pub notes: String,
+    /// Hide the title on public pages (shown as "Booked"): for youth,
+    /// prayer, counselling and similar sensitive activities.
+    pub is_private: bool,
     pub needs: BTreeMap<Want, i64>,
 }
 
@@ -612,7 +748,7 @@ pub fn load_events(conn: &Connection) -> rusqlite::Result<Vec<EventRow>> {
     }
     let mut stmt = conn.prepare(
         "SELECT id, title, room_id, group_id, start_date, start_time, duration_minutes,
-                recurrence, interval_weeks, nth, until, notes
+                recurrence, interval_weeks, nth, until, notes, is_private
          FROM events ORDER BY title",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -633,6 +769,7 @@ pub fn load_events(conn: &Connection) -> rusqlite::Result<Vec<EventRow>> {
                 until: until.and_then(|u| NaiveDate::parse_from_str(&u, "%Y-%m-%d").ok()),
             },
             notes: r.get(11)?,
+            is_private: r.get(12)?,
             needs: BTreeMap::new(),
         })
     })?;
@@ -696,6 +833,8 @@ pub struct OccurrenceView {
     pub start: NaiveDateTime,
     pub end: NaiveDateTime,
     pub cancelled: bool,
+    /// Hide the title on public pages (see `EventRow::is_private`).
+    pub is_private: bool,
     /// Effective needs after overrides.
     #[serde(serialize_with = "engine::ser_lines")]
     pub needs: BTreeMap<Want, i64>,
@@ -733,6 +872,7 @@ pub fn expand_occurrences(conn: &Connection, window: &Span) -> rusqlite::Result<
                 start: span.start,
                 end: span.end,
                 cancelled,
+                is_private: e.is_private,
                 needs,
                 usual_needs: e.needs.clone(),
                 overrides: ovs,

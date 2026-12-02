@@ -35,6 +35,36 @@ const PRUNE_EVERY: u32 = 10;
 /// How long a signed S3 request stays valid.
 const SIGNED_FOR: Duration = Duration::from_secs(300);
 
+/// The S3 region in use, and whether it fell back to the default.
+fn region_from(set: Option<String>) -> (String, bool) {
+    match set {
+        Some(r) => (r, false),
+        None => ("us-east-1".into(), true),
+    }
+}
+
+/// Replica snapshots are whole databases: they must never travel in clear
+/// text. Plain HTTP is allowed only to this machine (local MinIO in dev).
+fn check_endpoint_https(endpoint: &str) -> Result<(), String> {
+    if endpoint.starts_with("https://") {
+        return Ok(());
+    }
+    if let Some(rest) = endpoint.strip_prefix("http://") {
+        let host = if let Some(v6) = rest.strip_prefix('[') {
+            v6.split(']').next().unwrap_or("")
+        } else {
+            rest.split(['/', ':']).next().unwrap_or("")
+        };
+        if matches!(host, "localhost" | "127.0.0.1" | "::1") {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "S3_ENDPOINT {endpoint:?} must start with https:// (http:// is only allowed for localhost): \
+         copies are complete databases and must not travel unencrypted"
+    ))
+}
+
 /// Where copies go.
 pub enum Backend {
     Dir(PathBuf),
@@ -52,6 +82,7 @@ impl Backend {
                 return Err(format!("REPLICA_URL {url:?}: use an absolute path, e.g. file:///srv/roomlog-replicas"));
             }
             std::fs::create_dir_all(path).map_err(|e| format!("Can't create {path}: {e}"))?;
+            crate::db::restrict_dir(std::path::Path::new(path));
             return Ok(Backend::Dir(path.into()));
         }
         let Some(rest) = url.strip_prefix("s3://") else {
@@ -62,9 +93,21 @@ impl Backend {
             return Err("REPLICA_URL s3://<bucket>/<prefix>: the bucket is missing".into());
         }
         let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-        let region = env("S3_REGION").unwrap_or_else(|| "us-east-1".into());
+        let (region, region_defaulted) = region_from(env("S3_REGION"));
+        if region_defaulted {
+            // Whole-database copies going to a default US region is exactly
+            // the silent transfer the GDPR audit flagged: say so loudly.
+            tracing::warn!(
+                "S3_REGION is not set, so copies go to us-east-1 (USA). If your churches are in the \
+                 UK/EEA, set S3_REGION (and S3_ENDPOINT if needed) to your chosen region first — \
+                 see docs/privacy/subprocessors.md"
+            );
+        }
         let (endpoint, style) = match env("S3_ENDPOINT") {
-            Some(e) => (e, UrlStyle::Path),
+            Some(e) => {
+                check_endpoint_https(&e)?;
+                (e, UrlStyle::Path)
+            }
             None => (format!("https://s3.{region}.amazonaws.com"), UrlStyle::VirtualHost),
         };
         let endpoint = endpoint.parse().map_err(|e| format!("S3_ENDPOINT: {e}"))?;
@@ -102,6 +145,7 @@ impl Backend {
                 // Write then rename, so a copy is never seen half-written.
                 let tmp = dest.with_extension("partial");
                 std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+                crate::db::restrict_file(&tmp);
                 std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())
             }
             Backend::S3 { bucket, credentials, prefix, agent } => {
@@ -406,6 +450,7 @@ impl Replicator {
                 .map_err(|e| format!("open {}: {e}", path.display()))?;
             conn.busy_timeout(Duration::from_secs(5)).map_err(|e| e.to_string())?;
             conn.execute("VACUUM INTO ?1", [tmp.to_string_lossy()]).map_err(|e| format!("snapshot: {e}"))?;
+            crate::db::restrict_file(&tmp);
             drop(conn);
             let bytes = std::fs::read(&tmp).map_err(|e| e.to_string())?;
             self.backend.put(&snapshot_key(name, epoch, Utc::now()), &bytes)
@@ -432,6 +477,17 @@ impl Replicator {
             self.backend.delete(&key)?;
         }
         Ok(())
+    }
+
+    /// Deletes every stored copy of `name` (church exit / erasure). Returns
+    /// how many copies were deleted.
+    pub fn purge(&self, name: &str) -> Result<usize, String> {
+        let snaps = self.snapshots(name)?;
+        let n = snaps.len();
+        for s in snaps {
+            self.backend.delete(&s.key)?;
+        }
+        Ok(n)
     }
 
     /// Copies everything with unsaved changes now, waiting for copies already
@@ -484,6 +540,7 @@ impl Replicator {
         };
         let tmp = dest.with_extension("restoring");
         self.backend.get_to(&snap.key, &tmp)?;
+        crate::db::restrict_file(&tmp);
         // Make sure it's a database before putting it in place.
         rusqlite::Connection::open_with_flags(&tmp, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .and_then(|c| c.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0)))
@@ -505,6 +562,34 @@ mod tests {
     fn snap(day: u32, hour: u32, epoch: u64) -> Snapshot {
         let at = NaiveDate::from_ymd_opt(2026, 11, day).unwrap().and_hms_opt(hour, 0, 0).unwrap();
         Snapshot { key: format!("e{epoch}-{day}-{hour}"), epoch, at }
+    }
+
+    #[test]
+    fn endpoints_must_be_https_except_loopback() {
+        assert!(check_endpoint_https("https://s3.eu-west-2.amazonaws.com").is_ok());
+        assert!(check_endpoint_https("http://localhost:9000").is_ok());
+        assert!(check_endpoint_https("http://127.0.0.1:9000/minio").is_ok());
+        assert!(check_endpoint_https("http://[::1]:9000").is_ok());
+        assert!(check_endpoint_https("http://minio.example.org:9000").is_err());
+        assert!(check_endpoint_https("minio.example.org:9000").is_err());
+        assert_eq!(region_from(None), ("us-east-1".to_string(), true));
+        assert_eq!(region_from(Some("eu-west-2".into())), ("eu-west-2".to_string(), false));
+    }
+
+    #[test]
+    fn purge_deletes_every_copy() {
+        let dir = temp("purge");
+        let rep = Replicator::new(Backend::Dir(dir.join("replicas")));
+        let path = dir.join("church.db");
+        let mut conn = crate::db::open(path.to_str().unwrap()).unwrap();
+        rep.watch(&mut conn, "churches/7", &path, 0).unwrap();
+        conn.execute("INSERT INTO rooms(name) VALUES ('Main Hall')", []).unwrap();
+        rep.flush().unwrap();
+        assert_eq!(rep.snapshots("churches/7").unwrap().len(), 1);
+        assert_eq!(rep.purge("churches/7").unwrap(), 1);
+        assert!(rep.snapshots("churches/7").unwrap().is_empty());
+        assert_eq!(rep.purge("churches/7").unwrap(), 0, "purging again is fine");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
