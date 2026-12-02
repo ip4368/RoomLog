@@ -424,14 +424,17 @@ gather every schema change above while it's unreleased (`anonymised_at`, `paused
 `sessions.last_seen_at`) so churches upgrade once. `migrate-all` already handles the hosted
 fleet.
 
-## Open questions
+## Decided (2026-12-02)
 
-1. **Staff notes in downloads.** Organisers' downloads leave out staff's private notes on a
-   request (`admin_notes`) and who decided it. The right of access covers notes about a person,
-   so a church may have to hand them over on request. Either include them and label the field
-   "the organiser can see these if they download their details", or keep them out and let the
-   admin add them by hand when asked. Today: left out.
-2. **Who handles data requests in the app:** Admin only (as proposed), or a separate "data
-   protection" role?
-3. **Email later?** "Email me everything you hold for this address" would let people who lost
-   their links serve themselves too, at the cost of adding an email provider.
+1. **Staff notes stay out of every copy a person gets**: their own download and the admin's
+   Data requests copy alike, and so do staff names (who decided). They're the church's working
+   notes. If someone formally asks for notes about them, the church decides, with advice if
+   needed (`docs/data-protection/rights-requests.md`, "Exemptions").
+2. **Data requests are Admin only.** People serve themselves in the normal cases: anyone with
+   their status link, or the device they asked from, can download, correct, pause or delete
+   without an admin. Admins are needed only when the link is lost, for group contacts, and for
+   holds.
+3. **No email for now.**
+4. **Pause and delete stay separate.** Pausing (restriction, Art. 18) keeps the details but
+   stops them being used, and can be undone; deleting (erasure, Art. 17) can't. A staff member
+   who wants their account gone uses Delete.

@@ -1780,11 +1780,12 @@ async fn admins_answer_data_requests_for_people_without_a_link() {
     assert_eq!(kinds, ["booking", "loan"]);
     assert_eq!(admin.call("GET", "/api/data-requests?q=sa", None).await.0, StatusCode::BAD_REQUEST);
 
-    // A copy of everything, staff notes included (the church checks it before sending).
+    // A copy of what Sam gave and what was decided; staff's private notes stay out.
     let (st, _, file) = admin.call_with("POST", "/api/data-requests/export", Some(json!({"q": "Sam Jones"})), &[]).await;
     assert_eq!(st, StatusCode::OK);
     let text = file.to_string();
-    assert!(text.contains("Sam asked for the piano") && text.contains("sam@example.org") && text.contains("Camp"), "{text}");
+    assert!(text.contains("sam@example.org") && text.contains("Camp"), "{text}");
+    assert!(!text.contains("Sam asked for the piano") && !text.contains("staff_notes"), "{text}");
     assert_eq!(file["records"].as_array().unwrap().len(), 3);
 
     // Hold one past the retention period; pause another; then erase.

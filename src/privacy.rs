@@ -833,9 +833,9 @@ pub fn find_person(conn: &Connection, q: &str) -> Result<Vec<Found>, ApiError> {
     Ok(out)
 }
 
-/// Every field of the records found, for a person's copy (Art. 15, 20). As
-/// the church answering a request, this includes staff notes: check them for
-/// anything about other people before sending.
+/// The records found, for a person's copy (Art. 15, 20): what they gave and
+/// what was decided. Staff's private notes and staff names are left out, as in
+/// the organiser's own download.
 pub fn export_person(conn: &Connection, found: &[&Found]) -> rusqlite::Result<Value> {
     let row_json = |sql: &str, id: Id| -> rusqlite::Result<Value> {
         let mut stmt = conn.prepare(sql)?;
@@ -860,13 +860,13 @@ pub fn export_person(conn: &Connection, found: &[&Found]) -> rusqlite::Result<Va
         let sql = match f.kind {
             "booking" => "SELECT id, status, title AS event_name, organiser_name, organisation, email, phone, attendees,
                           start_date, start_time, duration_minutes, recurrence, until, av_support, public_title,
-                          notes, admin_notes AS staff_notes, message_to_organiser, decided_by, decided_at,
+                          notes, message_to_organiser, decided_at,
                           whatsapp_updates, created_at, updated_at FROM bookings WHERE id = ?1",
             "loan" => "SELECT id, status, event_name, event_location, organiser_name, organisation, email, phone, pickup_at,
-                       return_at, notes, admin_notes AS staff_notes, message_to_organiser, decided_by, whatsapp_updates,
+                       return_at, notes, message_to_organiser, whatsapp_updates,
                        created_at, updated_at FROM loans WHERE id = ?1",
             "user" => "SELECT id, username, display_name, email, phone, whatsapp, roles, active, created_at FROM users WHERE id = ?1",
-            "group" => "SELECT id, name AS group_name, contact_name, contact_phone, contact_email, notes,
+            "group" => "SELECT id, name AS group_name, contact_name, contact_phone, contact_email,
                         contact_informed_at FROM groups WHERE id = ?1",
             "message" => "SELECT id, to_phone, body, status, answer, created_at, sent_at FROM whatsapp_outbox WHERE id = ?1",
             _ => continue,
