@@ -14,6 +14,7 @@ A copy of the database is saved next to it first.
 Stop RoomLog before running this.
 """
 import datetime
+import os
 import sqlite3
 import sys
 
@@ -95,6 +96,12 @@ def main(path):
 
     backup = f"{path}.v3-backup-{datetime.datetime.now():%Y%m%d-%H%M%S}"
     conn.execute("VACUUM INTO ?", (backup,))
+    # The backup is a whole church in plaintext: owner-only, and delete it
+    # once the downgrade is proven (it is a personal-data copy like any other).
+    try:
+        os.chmod(backup, 0o600)
+    except OSError:
+        pass
 
     # Category = name of the top-level kind above each model.
     parent = dict(conn.execute("SELECT id, parent_id FROM equipment_kinds"))

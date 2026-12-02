@@ -81,6 +81,24 @@ fn roomlog(o: &Opts) -> Command {
 /// demo data) and clones of it.
 fn populate(o: &Opts) {
     let control = rusqlite::Connection::open(o.data.join("control.db")).ok();
+    // Privacy guard: this tool clones church1's file thousands of times.
+    // Refuse a data directory that holds anything but its own load-test
+    // churches, so real data can never be cloned by pointing --data wrong.
+    if let Some(c) = &control {
+        let slugs: Vec<String> = c
+            .prepare("SELECT slug FROM churches")
+            .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(0))?.collect())
+            .unwrap_or_default();
+        let foreign: Vec<&String> = slugs
+            .iter()
+            .filter(|s| !s.strip_prefix("church").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+            .collect();
+        assert!(
+            foreign.is_empty(),
+            "{} contains churches this load test didn't create ({foreign:?}); refusing to clone real data — use a scratch --data directory",
+            o.data.display()
+        );
+    }
     let existing: usize = control
         .as_ref()
         .and_then(|c| c.query_row("SELECT COUNT(*) FROM churches", [], |r| r.get::<_, i64>(0)).ok())
