@@ -693,6 +693,9 @@ fn remove_user(conn: &Connection, id: Id) -> Result<(), ApiError> {
         }
     }
     crate::privacy::note_erasure(conn, "delete-user", id)?;
+    if let Some(phone) = conn.query_row("SELECT phone FROM users WHERE id = ?1", [id], |r| r.get::<_, String>(0)).optional()? {
+        crate::whatsapp::forget_window(conn, &phone);
+    }
     conn.execute("DELETE FROM whatsapp_outbox WHERE user_id = ?1", [id])?;
     conn.execute("DELETE FROM users WHERE id = ?1", [id])?;
     Ok(())

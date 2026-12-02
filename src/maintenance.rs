@@ -81,6 +81,12 @@ pub fn run(conn: &mut Connection) -> rusqlite::Result<Summary> {
         privacy::depersonalise_loan(&tx, id)?;
     }
     s.sessions = tx.execute("DELETE FROM sessions WHERE expires_at <= ?1", [fmt_dt(t)])?;
+    // WhatsApp Business 24-hour windows (kept in UTC) are meaningless after a
+    // day; don't keep phone numbers around longer than that.
+    tx.execute(
+        "DELETE FROM whatsapp_windows WHERE last_inbound_at < ?1",
+        [fmt_dt(chrono::Utc::now().naive_utc() - chrono::Duration::days(2))],
+    )?;
     s.activity = audit::prune(&tx, p.audit_months)?;
     if s.bookings + s.loans > 0 {
         let detail = format!(

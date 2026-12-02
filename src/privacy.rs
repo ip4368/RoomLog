@@ -181,7 +181,9 @@ pub fn set_paused(conn: &Connection, table: Table, id: Id, paused: bool) -> rusq
 /// Removes everything personal from a booking, keeping the room record. The
 /// status link stops working.
 pub fn depersonalise_booking(conn: &Connection, id: Id) -> rusqlite::Result<()> {
-    let token: String = conn.query_row("SELECT token FROM bookings WHERE id = ?1", [id], |r| r.get(0))?;
+    let (token, phone): (String, String) =
+        conn.query_row("SELECT token, phone FROM bookings WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    crate::whatsapp::forget_window(conn, &phone);
     let title = format!("Booking #{id}");
     // Messages about it: updates to the organiser carry its link; polls to staff name them.
     conn.execute("DELETE FROM whatsapp_outbox WHERE body LIKE '%/booking/' || ?1 || '%'", [&token])?;
@@ -204,7 +206,9 @@ pub fn depersonalise_booking(conn: &Connection, id: Id) -> rusqlite::Result<()> 
 /// Removes everything personal from a loan request, keeping the equipment
 /// record. The status link stops working.
 pub fn depersonalise_loan(conn: &Connection, id: Id) -> rusqlite::Result<()> {
-    let token: String = conn.query_row("SELECT token FROM loans WHERE id = ?1", [id], |r| r.get(0))?;
+    let (token, phone): (String, String) =
+        conn.query_row("SELECT token, phone FROM loans WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    crate::whatsapp::forget_window(conn, &phone);
     // Updates to the organiser carry its link; polls to staff and asks to groups name them.
     conn.execute("DELETE FROM whatsapp_outbox WHERE body LIKE '%/status/' || ?1 || '%'", [&token])?;
     forget_polls(conn, "purpose IN ('loan', 'ask')", id)?;
@@ -562,6 +566,9 @@ pub fn forget_loan(conn: &Connection, id: Id) -> rusqlite::Result<()> {
 
 /// Removes a group contact's details (keeping the group).
 pub fn clear_group_contact(conn: &Connection, id: Id) -> rusqlite::Result<()> {
+    if let Some(phone) = conn.query_row("SELECT contact_phone FROM groups WHERE id = ?1", [id], |r| r.get::<_, String>(0)).optional()? {
+        crate::whatsapp::forget_window(conn, &phone);
+    }
     conn.execute(
         "UPDATE groups SET contact_name = '', contact_phone = '', contact_email = '', contact_informed_at = NULL WHERE id = ?1",
         [id],
@@ -622,6 +629,9 @@ pub fn apply_journal(target: &Connection, source: &Connection) -> rusqlite::Resu
                 target.execute("DELETE FROM loans WHERE id = ?1", [id])?;
             }
             "delete-user" => {
+                if let Some(phone) = target.query_row("SELECT phone FROM users WHERE id = ?1", [id], |r| r.get::<_, String>(0)).optional()? {
+                    crate::whatsapp::forget_window(target, &phone);
+                }
                 target.execute("DELETE FROM whatsapp_outbox WHERE user_id = ?1", [id])?;
                 target.execute("DELETE FROM users WHERE id = ?1", [id])?;
             }
