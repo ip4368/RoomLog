@@ -402,8 +402,10 @@ hosted mode never queues messages. What to fix when it comes back:
   when it drops one (`events.go:234, 274`).
 * Organiser opt-in records no time or wording.
 * The unofficial link can't come with a DPA from Meta, breaks WhatsApp's terms, and sends data
-  to the US. The likely way forward is the official Cloud API under the church's own Meta
-  business account, or email.
+  to the US. A self-hosted church can now use the official Cloud API under its own Meta
+  business account instead (`src/whatsapp/cloud.rs`, `WHATSAPP_PROVIDER=cloud`), with Meta as
+  its processor under Meta's business terms. It is still self-hosted only; the points above
+  apply to both.
 
 Until then, the README's WhatsApp section says it isn't suitable for a church that needs to show
 GDPR compliance. B2/B4 exports and erasure include the `whatsapp_outbox` rows for a person, so

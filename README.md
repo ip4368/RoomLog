@@ -297,15 +297,74 @@ turns two-factor sign-in off).
 
 ### WhatsApp messages (optional, self-hosted only)
 
-RoomLog can tell staff about new requests on WhatsApp and let them **approve or decline with a
-poll**, keep organisers posted, and ask a regular group's contact to manage with less.
+RoomLog can tell staff about new requests on WhatsApp and let them **approve or decline from
+WhatsApp**, keep organisers posted, and ask a regular group's contact to manage with less.
+It's only offered when RoomLog hosts one church; the `WHATSAPP_*` settings are ignored when
+hosting many. Nothing depends on it: everything can still be decided in RoomLog.
+
+There are two ways to connect, and the operator chooses one. Everything else (who gets what,
+retries, what an answer does) is the same.
+
+| | **WhatsApp Business Platform** (official) | **WhatsApp helper** (unofficial) |
+|---|---|---|
+| How | Meta's Cloud API, under the church's own Meta business account | The small service in `whatsapp-helper/` links a number the way WhatsApp Web does |
+| Cost | Meta charges per template message (most messages RoomLog starts); see Meta's pricing | Free |
+| Risk | None: it's how businesses are meant to use WhatsApp | Breaks WhatsApp's terms; the number can be **banned** |
+| Questions | Reply buttons (Approve / Decline) | Polls |
+| Starting a conversation | Only with templates approved in WhatsApp Manager (see below) | Any message |
+| Data protection | Meta processes messages for the church under its business terms | No agreement with Meta: not suitable where a church must show GDPR compliance |
+
+`WHATSAPP_PROVIDER` (`cloud`, `helper` or `off`) chooses; without it, whichever is set up is
+used (setting up both without choosing is refused).
+
+#### The WhatsApp Business Platform
+
+You need a Meta business account, an app with the **WhatsApp** product, and a phone number
+added to it (a number used with the WhatsApp app can't be used for both). RoomLog must be
+reachable over HTTPS from the internet, so Meta can call its webhook.
+
+1. In WhatsApp Manager, create two templates, category **Utility**, in your language. RoomLog
+   fills in `{{1}}` with the message on one line, ending with its link. Template wording is up
+   to you, but Meta refuses templates that start or end with a variable.
+   * `roomlog_message`: body e.g. *"Message from RoomLog: {{1}} (This is an automated message.)"*
+   * `roomlog_question`: body e.g. *"Question from RoomLog: {{1}} Please answer below."*, with
+     two **quick reply** buttons. The first means yes (it's sent as "Approve" or "Yes, that's
+     fine"), the second no; e.g. "Yes" and "No".
+2. Create a **system user** in Business Settings with the app and the WhatsApp account
+   assigned, and generate a token for it with `whatsapp_business_messaging` (a permanent token,
+   not the 24-hour one on the API setup page).
+3. Add to `deploy/.env` and restart RoomLog:
+
+   ```sh
+   WHATSAPP_CLOUD_PHONE_NUMBER_ID=...  # WhatsApp → API setup: the number's id (not the number)
+   WHATSAPP_CLOUD_ACCESS_TOKEN=...     # the system user's token
+   WHATSAPP_CLOUD_APP_SECRET=...       # App settings → Basic → App secret (signs Meta's calls)
+   WHATSAPP_CLOUD_VERIFY_TOKEN=...     # random, at least 16 characters: openssl rand -hex 24
+   # Optional:
+   WHATSAPP_CLOUD_TEMPLATE_MESSAGE=roomlog_message
+   WHATSAPP_CLOUD_TEMPLATE_QUESTION=roomlog_question
+   WHATSAPP_CLOUD_TEMPLATE_LANGUAGE=en  # the templates' language code, e.g. en_GB
+   WHATSAPP_CLOUD_API_VERSION=v23.0     # the Graph API version
+   ```
+
+4. In the app's **WhatsApp → Configuration**, set the callback URL to
+   `https://<your RoomLog address>/api/whatsapp/events` and the verify token to
+   `WHATSAPP_CLOUD_VERIFY_TOKEN`, then subscribe to the **messages** field.
+5. As an admin, open **Settings → WhatsApp**: it shows the business name and the number's
+   quality rating. Tick **Send WhatsApp messages**, set the country code and RoomLog's address,
+   and send yourself a test message (it uses the message template).
+
+WhatsApp only allows free-form messages within 24 hours of the person last writing to the
+number. RoomLog knows that window is open when they answered one of its questions in the last
+day (e.g. the "✅ Approved" confirmation after pressing Approve); everything else goes as a
+template. Meta tells RoomLog when it couldn't deliver a message it had accepted; that message
+then shows as failed in **Settings → WhatsApp**.
+
+#### The WhatsApp helper (unofficial)
 
 > **This is an unofficial connection.** It links a WhatsApp number to RoomLog the way WhatsApp
-> Web does, through the small helper in `whatsapp-helper/` (it costs nothing; the official
-> WhatsApp Business Platform charges per message). It breaks WhatsApp's terms, and WhatsApp can
-> ban the number. Use a **dedicated number** (a cheap SIM), never the office's main one. Nothing
-> depends on it: everything can still be decided in RoomLog. It's only offered when RoomLog
-> hosts one church; `WHATSAPP_HELPER_URL` is ignored when hosting many.
+> Web does. It breaks WhatsApp's terms, and WhatsApp can ban the number. Use a **dedicated
+> number** (a cheap SIM), never the office's main one.
 
 **Setting it up** with Docker: add three lines to `deploy/.env`, start the helper too, then link
 the number from the web page.
@@ -333,24 +392,25 @@ messages**, set the country code (so numbers like 07700 900123 work) and RoomLog
 
 | When | Who | What |
 |------|-----|------|
-| A room booking request comes in | Staff with **Room bookings** who opted in | A summary and link, plus an Approve/Decline poll if no dates clash |
-| A loan request comes in | Staff with **AV & loans** who opted in | A summary and link, plus a poll if everything can be lent as asked |
+| A room booking request comes in | Staff with **Room bookings** who opted in | A summary and link, plus an Approve/Decline question if no dates clash |
+| A loan request comes in | Staff with **AV & loans** who opted in | A summary and link, plus a question if everything can be lent as asked |
 | A request is approved, declined or cancelled by staff | The organiser, if they ticked "send me updates" on the form | The decision, any message to them, and their status link |
-| The AV team clicks **Ask on WhatsApp** under *Who to ask* | The group's contact | The drafted message, then a Yes/No poll. "Yes" records the reductions, as **Agreed** does |
+| The AV team clicks **Ask on WhatsApp** under *Who to ask* | The group's contact | The drafted message, then a Yes/No question. "Yes" records the reductions, as **Agreed** does |
 
 Staff opt in under **Settings → Your account** (their number and "Message me"), or an admin
 does it under **Users**. A vote runs exactly the same checks as the buttons in RoomLog, and is
-recorded as e.g. "Olive Office (WhatsApp)". Each poll goes to one person in a private chat, so
-only they can answer it; if their account has since been disabled or lost the role, the vote is
-refused. Votes on something already decided change nothing (the voter is told who decided).
-Nor do votes on a request that was edited, or decided and moved back to pending, since the poll
+recorded as e.g. "Olive Office (WhatsApp)". A question (a poll, or buttons) goes to one person
+in a private chat, so only they can answer it (with the Business Platform, RoomLog also checks
+the answer came from that number); if their account has since been disabled or lost the role,
+the vote is refused. Votes on something already decided change nothing (the voter is told who decided).
+Nor do votes on a request that was edited, or decided and moved back to pending, since the question
 went out, or on one that was deleted: the voter is asked to decide in RoomLog instead.
-Requests that need judgement (clashes, shortages) only get a link, never a poll.
+Requests that need judgement (clashes, shortages) only get a link, never a question.
 
-Messages wait in the database until the helper has sent them, so nothing is lost while it's
-down; they're retried for up to a day. **Settings → WhatsApp** shows whether the number is linked
-and connected, problems WhatsApp reported (unlinked, temporarily blocked), and recent messages
-with their answers.
+Messages wait in the database until WhatsApp (or the helper) has taken them, so nothing is lost
+while it's down; they're retried for up to a day. **Settings → WhatsApp** shows the connection
+(for the helper, whether the number is linked and connected), problems WhatsApp reported, and
+recent messages with their answers.
 
 Put it behind HTTPS (e.g. Caddy, or a Cloudflare Tunnel) if it's reachable from the internet.
 Browsers only offer to install the PWA, and only enable the service worker, over
@@ -447,7 +507,7 @@ which room to collect each item from. They never see group contact details.
   When they agree, click **Agreed** and the plan recalculates. The agreement is stored
   against that occurrence only, and is released automatically if the loan is
   declined, cancelled or returned. With WhatsApp on, **Ask on WhatsApp** sends the message
-  and a Yes/No poll; their "Yes" is recorded the same way.
+  and a Yes/No question; their "Yes" is recorded the same way.
 * **Models to hand out**: the suggested models and rooms for each item. For "any of a kind"
   requests you can swap models, rooms and quantities; the server checks that every unit is
   owned by that room and matches something requested.

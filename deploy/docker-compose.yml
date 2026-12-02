@@ -7,12 +7,14 @@
 # Point the domain's DNS at this machine first, and open ports 80 and 443.
 # ADMIN_PASSWORD is only used on the very first start; remove it from .env afterwards.
 #
-# Optional WhatsApp messages (unofficial: see whatsapp-helper/README.md). Add to .env:
-#   WHATSAPP_HELPER_URL=http://whatsapp:8090
-#   WHATSAPP_HELPER_TOKEN=<random, e.g. openssl rand -hex 24>
-#   WHATSAPP_WEBHOOK_SECRET=<another random value>
-# then run `docker compose --profile whatsapp up -d` and link the number under
-# Settings → WhatsApp.
+# Optional WhatsApp messages, one of two ways (see "WhatsApp messages" in the README):
+# * The official WhatsApp Business Platform: add the WHATSAPP_CLOUD_* settings to .env.
+# * The unofficial helper (see whatsapp-helper/README.md). Add to .env:
+#     WHATSAPP_HELPER_URL=http://whatsapp:8090
+#     WHATSAPP_HELPER_TOKEN=<random, e.g. openssl rand -hex 24>
+#     WHATSAPP_WEBHOOK_SECRET=<another random value>
+#   then run `docker compose --profile whatsapp up -d` and link the number under
+#   Settings → WhatsApp.
 services:
   roomlog:
     build: ..
@@ -40,9 +42,19 @@ services:
       OPERATOR_DPA_URL: ${OPERATOR_DPA_URL:-}
       OPERATOR_TERMS_VERSION: ${OPERATOR_TERMS_VERSION:-}
       REQUIRE_ADMIN_2FA: ${REQUIRE_ADMIN_2FA:-}
+      # WhatsApp: cloud or helper; without it, whichever is set up below.
+      WHATSAPP_PROVIDER: ${WHATSAPP_PROVIDER:-}
       WHATSAPP_HELPER_URL: ${WHATSAPP_HELPER_URL:-}
       WHATSAPP_HELPER_TOKEN: ${WHATSAPP_HELPER_TOKEN:-}
       WHATSAPP_WEBHOOK_SECRET: ${WHATSAPP_WEBHOOK_SECRET:-}
+      WHATSAPP_CLOUD_PHONE_NUMBER_ID: ${WHATSAPP_CLOUD_PHONE_NUMBER_ID:-}
+      WHATSAPP_CLOUD_ACCESS_TOKEN: ${WHATSAPP_CLOUD_ACCESS_TOKEN:-}
+      WHATSAPP_CLOUD_APP_SECRET: ${WHATSAPP_CLOUD_APP_SECRET:-}
+      WHATSAPP_CLOUD_VERIFY_TOKEN: ${WHATSAPP_CLOUD_VERIFY_TOKEN:-}
+      WHATSAPP_CLOUD_TEMPLATE_MESSAGE: ${WHATSAPP_CLOUD_TEMPLATE_MESSAGE:-}
+      WHATSAPP_CLOUD_TEMPLATE_QUESTION: ${WHATSAPP_CLOUD_TEMPLATE_QUESTION:-}
+      WHATSAPP_CLOUD_TEMPLATE_LANGUAGE: ${WHATSAPP_CLOUD_TEMPLATE_LANGUAGE:-}
+      WHATSAPP_CLOUD_API_VERSION: ${WHATSAPP_CLOUD_API_VERSION:-}
     volumes:
       - roomlog-data:/data
 

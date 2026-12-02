@@ -42,9 +42,10 @@ These are involved in running the service but don't process churches' personal d
   draft messages in their own email or phone.
 * **No analytics, advertising, font or script providers.** RoomLog's pages load nothing from
   anywhere else.
-* **No WhatsApp or Meta.** The unofficial WhatsApp integration only works on a self-hosted
-  server with one church. It is never part of the hosted service, and it isn't suitable where
-  a church must show it complies with GDPR.
+* **No WhatsApp or Meta.** RoomLog's WhatsApp integrations (the unofficial helper, or the
+  church's own WhatsApp Business Platform account) only work on a self-hosted server with one
+  church. They are never part of the hosted service. (The unofficial helper isn't suitable
+  where a church must show it complies with GDPR.)
 
 *Our own email provider ([provider]) handles the messages churches send to [Contact email]. It
 processes them for us as controller, under the platform privacy notice. Ask churches not to

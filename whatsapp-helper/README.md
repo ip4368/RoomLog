@@ -7,7 +7,8 @@ hear back about votes, replies and reactions. It is written in Go on top of
 
 > **This is not an official WhatsApp integration.** Using it breaks WhatsApp's terms, and
 > WhatsApp can ban the number at any time. It's free; the official WhatsApp Business Platform
-> charges per message.
+> charges per message. RoomLog can use the Business Platform directly instead, without this
+> helper: see "WhatsApp messages" in the main README.
 >
 > * Use a **dedicated number** (a cheap SIM is fine), **never the church office's main one**.
 >   A banned number loses its chats and its place in WhatsApp groups.
