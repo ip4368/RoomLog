@@ -18,8 +18,10 @@ hear back about votes, replies and reactions. It is written in Go on top of
 
 ## Status
 
-RoomLog uses it for WhatsApp notifications and approvals: see "WhatsApp messages" in the main
-README for setting it up with RoomLog (`docker compose --profile whatsapp up -d`), and link the
+RoomLog uses it for WhatsApp notifications and approvals, as one of two connections a church
+can choose (the other is Meta's official WhatsApp Business Platform, `docs/whatsapp-business.md`,
+which needs no helper): see "WhatsApp messages" in the main README for setting it up with RoomLog
+(`docker compose --profile whatsapp up -d`), then choose **Unofficial helper** and link the
 number from RoomLog's **Settings → WhatsApp**. You can also run it on its own, as below, to try
 it out: with no `WA_WEBHOOK_URL`, events are printed as `EVENT {...}` lines.
 

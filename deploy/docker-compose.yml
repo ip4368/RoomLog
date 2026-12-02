@@ -7,12 +7,14 @@
 # Point the domain's DNS at this machine first, and open ports 80 and 443.
 # ADMIN_PASSWORD is only used on the very first start; remove it from .env afterwards.
 #
-# Optional WhatsApp messages (unofficial: see whatsapp-helper/README.md). Add to .env:
+# Optional WhatsApp messages. The church chooses under Settings → WhatsApp:
+# the official WhatsApp Business Platform needs nothing here (per-church Meta
+# credentials, see docs/whatsapp-business.md); the unofficial helper
+# (whatsapp-helper/README.md) needs, in .env:
 #   WHATSAPP_HELPER_URL=http://whatsapp:8090
 #   WHATSAPP_HELPER_TOKEN=<random, e.g. openssl rand -hex 24>
 #   WHATSAPP_WEBHOOK_SECRET=<another random value>
-# then run `docker compose --profile whatsapp up -d` and link the number under
-# Settings → WhatsApp.
+# then `docker compose --profile whatsapp up -d` and link the number in Settings.
 services:
   roomlog:
     build: ..
