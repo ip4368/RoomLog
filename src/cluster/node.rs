@@ -168,6 +168,43 @@ impl Node {
         self.lease_until.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| Instant::now() < t)
     }
 
+    /// Churches assigned to this node (active, not moving), as `(id, epoch)`.
+    fn mine(&self) -> Vec<(i64, u64)> {
+        let view = self.view.read().unwrap_or_else(|e| e.into_inner());
+        view.by_id
+            .values()
+            .filter(|c| c.status == "active" && !c.moving && c.node.as_deref() == Some(self.cfg.id.as_str()))
+            .map(|c| (c.id, c.epoch))
+            .collect()
+    }
+
+    /// Already-open databases for churches this node serves. Empty without a
+    /// lease: its churches may already be elsewhere, so background writers
+    /// (the WhatsApp sender) must not touch them.
+    pub fn open_served_churches(&self) -> Vec<Arc<ChurchDb>> {
+        if !self.lease_valid() {
+            return vec![];
+        }
+        self.mine().into_iter().filter_map(|k| self.cache.peek(k)).collect()
+    }
+
+    /// Every church this node serves, opening databases as needed.
+    pub fn served_churches(&self) -> Vec<Arc<ChurchDb>> {
+        if !self.lease_valid() {
+            return vec![];
+        }
+        self.mine()
+            .into_iter()
+            .filter_map(|(id, epoch)| match self.cache.get((id, epoch), &id.to_string(), || self.open_file(id, epoch)) {
+                Ok(db) => Some(db),
+                Err(e) => {
+                    tracing::error!(church = id, "can't open church database: {e}");
+                    None
+                }
+            })
+            .collect()
+    }
+
     fn follow_map(self: &Arc<Self>) {
         loop {
             let since = self.view.read().unwrap_or_else(|e| e.into_inner()).version;

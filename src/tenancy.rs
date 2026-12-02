@@ -173,6 +173,45 @@ impl Store {
         })
     }
 
+    /// Churches whose databases are already open in this process. For
+    /// background work (the WhatsApp sender) that should follow requests
+    /// rather than opening every church: anything queued was queued by a
+    /// request, which opened its church.
+    pub fn open_churches(&self) -> Vec<Arc<ChurchDb>> {
+        match self {
+            Store::Single(db) => vec![db.clone()],
+            Store::Multi(m) => m.open.open_dbs(),
+            Store::Cluster(n) => n.open_served_churches(),
+        }
+    }
+
+    /// Every church this process serves, opening databases as needed. For a
+    /// slow periodic pass (retrying WhatsApp messages of quiet churches);
+    /// errors opening one church are logged there, not returned.
+    pub fn all_churches(&self) -> Vec<Arc<ChurchDb>> {
+        match self {
+            Store::Single(db) => vec![db.clone()],
+            Store::Multi(m) => match m.list() {
+                Ok(rows) => rows
+                    .into_iter()
+                    .filter(|r| r.status == "active")
+                    .filter_map(|r| match m.church(r.id) {
+                        Ok(db) => Some(db),
+                        Err(e) => {
+                            tracing::error!(church = r.id, "can't open church database: {e}");
+                            None
+                        }
+                    })
+                    .collect(),
+                Err(e) => {
+                    tracing::error!("listing churches: {e}");
+                    vec![]
+                }
+            },
+            Store::Cluster(n) => n.served_churches(),
+        }
+    }
+
     /// Before exiting: fold write-ahead logs back into the database files.
     pub fn checkpoint(&self) -> rusqlite::Result<()> {
         const SQL: &str = "PRAGMA wal_checkpoint(TRUNCATE)";
@@ -394,6 +433,17 @@ impl<K: std::hash::Hash + Eq + Copy> OpenCache<K> {
 
     fn open_churches(&self) -> Vec<Arc<ChurchDb>> {
         self.lock().by_key.values().filter_map(|e| e.cell.try_lock().ok().and_then(|s| s.clone())).collect()
+    }
+
+    /// The database for `key` if it is already open, without opening it.
+    pub fn peek(&self, key: K) -> Option<Arc<ChurchDb>> {
+        let cell = self.lock().by_key.get(&key)?.cell.clone();
+        cell.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Every database currently open.
+    pub fn open_dbs(&self) -> Vec<Arc<ChurchDb>> {
+        self.open_churches()
     }
 
     /// Before exiting: fold write-ahead logs back into the database files.
