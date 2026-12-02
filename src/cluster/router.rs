@@ -20,6 +20,7 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use http_body_util::BodyExt;
+use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
@@ -70,8 +71,31 @@ struct Router {
     base_domain: String,
     client: ControlClient,
     map: RwLock<Map>,
-    http: Client<HttpConnector, Body>,
+    http: Client<HttpsConnector<HttpConnector>, Body>,
     next: AtomicUsize,
+}
+
+/// Forwards to http or https nodes. With `CLUSTER_TLS_*` set, presents this
+/// router's certificate and trusts only that CA (mTLS to nodes).
+fn forward_client(config: std::sync::Arc<rustls::ClientConfig>) -> Client<HttpsConnector<HttpConnector>, Body> {
+    let connector = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_tls_config((*config).clone())
+        .https_or_http()
+        .enable_http1()
+        .build();
+    Client::builder(TokioExecutor::new()).pool_idle_timeout(Duration::from_secs(30)).build(connector)
+}
+
+fn forward_client_from_env() -> Client<HttpsConnector<HttpConnector>, Body> {
+    let files = crate::tls::tls_files_from_env().unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    });
+    let config = crate::tls::client_config(files.as_ref()).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    });
+    forward_client(config)
 }
 
 enum Target {
@@ -186,7 +210,7 @@ pub async fn serve(bind: &str, base_domain: &str, client: ControlClient) {
         base_domain: base_domain.trim().trim_matches('.').to_ascii_lowercase(),
         client,
         map: RwLock::default(),
-        http: Client::builder(TokioExecutor::new()).pool_idle_timeout(Duration::from_secs(30)).build_http(),
+        http: forward_client_from_env(),
         next: AtomicUsize::new(0),
     });
     let r = router.clone();
@@ -234,7 +258,7 @@ mod tests {
             base_domain: "rl.test".into(),
             client: ControlClient::new("http://127.0.0.1:9", "x".repeat(24)),
             map: RwLock::default(),
-            http: Client::builder(TokioExecutor::new()).build_http(),
+            http: forward_client(crate::tls::client_config(None).unwrap()),
             next: AtomicUsize::new(0),
         };
         assert!(matches!(r.target("grace.rl.test"), Target::Unavailable(_)), "no map yet");

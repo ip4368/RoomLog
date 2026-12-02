@@ -357,7 +357,7 @@ async fn serve(mode: cli::Mode) {
         (Some(_), None) => tracing::warn!("WHATSAPP_HELPER_URL is ignored when hosting many churches"),
         (None, _) => {}
     }
-    run_app(state, &bind, &serving, replicator).await;
+    run_app(state, &bind, &serving, replicator, false).await;
 }
 
 fn env_or_exit(key: &str, hint: &str) -> String {
@@ -376,7 +376,7 @@ fn or_exit<T>(r: Result<T, String>) -> T {
 
 /// `roomlog control`: the control service for a cluster.
 async fn run_control() {
-    let secret = or_exit(cluster::secret_from_env());
+    let keys = or_exit(cluster::keys_from_env());
     let bind = std::env::var("BIND").unwrap_or_else(|_| "0.0.0.0:7070".into());
     let data_dir = std::path::PathBuf::from(std::env::var("DATA_DIR").unwrap_or_else(|_| ".".into()));
     let replicator = or_exit(cli::replicator_from_env());
@@ -389,7 +389,7 @@ async fn run_control() {
         rep.start(1);
         rep.mark("cluster", &data_dir.join("cluster.db"), 0);
     }
-    cluster::serve_control(&bind, control, secret).await;
+    cluster::serve_control(&bind, control, keys).await;
     if let Some(rep) = &replicator
         && let Err(e) = rep.flush()
     {
@@ -399,7 +399,6 @@ async fn run_control() {
 
 /// `roomlog node`: serves the churches the control service assigns to it.
 async fn run_node() {
-    let client = or_exit(cluster::ControlClient::from_env());
     let replicator = or_exit(cli::replicator_from_env()).unwrap_or_else(|| {
         eprintln!("A cluster node needs REPLICA_URL: it's how churches move between servers");
         std::process::exit(2);
@@ -409,6 +408,8 @@ async fn run_node() {
         .or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|h| h.trim().to_string()))
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| env_or_exit("NODE_ID", "a name for this server, unique in the cluster"));
+    // Sign control calls as this node (per-node secret in CLUSTER_SECRET).
+    let client = or_exit(cluster::ControlClient::from_env_as(&id));
     let cfg = cluster::node::NodeConfig {
         id,
         addr: env_or_exit("NODE_ADDR", "how routers reach this server, e.g. http://10.0.0.5:8080"),
@@ -426,25 +427,50 @@ async fn run_node() {
     let trust_proxy = or_exit(limits::TrustProxy::from_env(std::env::var("TRUST_PROXY").ok().as_deref()));
     let bind = std::env::var("BIND").unwrap_or_else(|_| "0.0.0.0:8080".into());
     let state = api::AppState::with_store(tenancy::Store::Cluster(node), cookie_secure).with_trust_proxy(trust_proxy);
-    run_app(state, &bind, &serving, Some(replicator)).await;
+    run_app(state, &bind, &serving, Some(replicator), true).await;
 }
 
 /// `roomlog router`: sends each request to the node serving its church.
 async fn run_router() {
-    let client = or_exit(cluster::ControlClient::from_env());
+    let router_id = std::env::var("ROUTER_ID").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "router".into());
+    let client = or_exit(cluster::ControlClient::from_env_as(&router_id));
     let base_domain = env_or_exit("BASE_DOMAIN", "e.g. rooms.example.org");
     let bind = std::env::var("BIND").unwrap_or_else(|_| "0.0.0.0:8080".into());
     cluster::router::serve(&bind, &base_domain, client).await;
 }
 
-async fn run_app(state: api::AppState, bind: &str, serving: &str, replicator: Option<Arc<replica::Replicator>>) {
-    let listener = tokio::net::TcpListener::bind(bind).await.unwrap_or_else(|e| {
-        eprintln!("Failed to bind {bind}: {e}");
-        std::process::exit(1);
-    });
-    tracing::info!("RoomLog listening on http://{bind} ({serving})");
+/// `mtls_clients`: require client certificates (cluster nodes, reached only
+/// by routers). Browser-facing serves pass false.
+async fn run_app(state: api::AppState, bind: &str, serving: &str, replicator: Option<Arc<replica::Replicator>>, mtls_clients: bool) {
+    use axum::serve::ListenerExt;
     let service = app(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
-    axum::serve(listener, service).with_graceful_shutdown(shutdown_signal()).await.expect("server error");
+    match tls::tls_files_from_env() {
+        Ok(Some(files)) => {
+            let config = tls::server_config(&files, mtls_clients).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(2);
+            });
+            let listener = tls::TlsListener::bind(bind, config).await.unwrap_or_else(|e| {
+                eprintln!("Failed to bind {bind}: {e}");
+                std::process::exit(1);
+            });
+            tracing::info!("RoomLog listening on https://{bind} ({serving})");
+            // tap_io gives the listener axum's ConnectInfo<SocketAddr> impl.
+            axum::serve(listener.tap_io(|_| {}), service).with_graceful_shutdown(shutdown_signal()).await.expect("server error");
+        }
+        Ok(None) => {
+            let listener = tokio::net::TcpListener::bind(bind).await.unwrap_or_else(|e| {
+                eprintln!("Failed to bind {bind}: {e}");
+                std::process::exit(1);
+            });
+            tracing::info!("RoomLog listening on http://{bind} ({serving})");
+            axum::serve(listener, service).with_graceful_shutdown(shutdown_signal()).await.expect("server error");
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    }
 
     // Fold write-ahead logs back into the database files, so each file on its
     // own is a complete copy (e.g. for a backup taken while stopped).
