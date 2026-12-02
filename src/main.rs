@@ -9,9 +9,12 @@ mod demo;
 mod engine;
 mod limits;
 mod platform;
+mod privacy;
 mod recurrence;
 mod replica;
 mod tenancy;
+mod tls;
+mod totp;
 #[cfg(test)]
 mod tests;
 mod whatsapp;
@@ -100,16 +103,46 @@ async fn readyz(State(st): State<api::AppState>) -> Response {
     }
 }
 
+/// Baseline browser protections on every response (API and app shell).
+/// HSTS only when cookies are Secure (i.e. the deployment is HTTPS): sending
+/// it over plain HTTP would be ignored anyway, and this keeps LAN testing
+/// with COOKIE_SECURE=0 from pinning browsers to a scheme that isn't served.
+async fn security_headers(State(st): State<api::AppState>, req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.insert("X-Content-Type-Options", "nosniff".parse().expect("static header"));
+    h.insert("X-Frame-Options", "DENY".parse().expect("static header"));
+    h.insert("Referrer-Policy", "same-origin".parse().expect("static header"));
+    h.insert(
+        "Content-Security-Policy",
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+         img-src 'self' data:; font-src 'self'; connect-src 'self'; manifest-src 'self'; \
+         worker-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+            .parse()
+            .expect("static header"),
+    );
+    // Browsers ignore HSTS received over plain HTTP, so sending it whenever
+    // secure cookies aren't explicitly off is safe and covers Auto+HTTPS.
+    if st.cookie_secure != auth::CookieSecure::Never {
+        h.insert(
+            "Strict-Transport-Security",
+            "max-age=31536000; includeSubDomains".parse().expect("static header"),
+        );
+    }
+    resp
+}
+
 pub fn app(state: api::AppState) -> axum::Router {
     api::router(state.clone())
         .merge(axum::Router::new().route("/readyz", get(readyz)).with_state(state.clone()))
         // Only matched routes, so static files stay on the async threads.
         .route_layer(middleware::from_fn(on_blocking_pool))
         // Added last, so it runs first: refused requests never wait for a thread.
-        .route_layer(middleware::from_fn_with_state(state, limits::limit))
+        .route_layer(middleware::from_fn_with_state(state.clone(), limits::limit))
         .route("/healthz", get(healthz))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .fallback(static_handler)
+        .layer(middleware::from_fn_with_state(state, security_headers))
 }
 
 fn init_logging() {
@@ -231,7 +264,7 @@ async fn main() {
 }
 
 async fn serve(mode: cli::Mode) {
-    let cookie_secure = matches!(std::env::var("COOKIE_SECURE").as_deref(), Ok("1" | "true" | "yes"));
+    let cookie_secure = auth::cookie_secure_from_env();
     let bind = std::env::var("BIND").unwrap_or_else(|_| "0.0.0.0:8080".into());
     let trust_proxy = limits::TrustProxy::from_env(std::env::var("TRUST_PROXY").ok().as_deref()).unwrap_or_else(|e| {
         eprintln!("{e}");
@@ -290,6 +323,28 @@ async fn serve(mode: cli::Mode) {
         tracing::info!("Copying every change to {}", rep.describe());
     }
     let mut state = api::AppState::with_store(store, cookie_secure).with_trust_proxy(trust_proxy);
+    // Single-church servers apply the retention schedule daily (first run
+    // shortly after start). Hosted operators run it per church instead:
+    // `roomlog privacy retention-run --church <address>` (e.g. from cron).
+    if let Some(db) = whatsapp_db.clone() {
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                let db2 = db.clone();
+                let ran = tokio::task::spawn_blocking(move || {
+                    let mut conn = db2.conn();
+                    privacy::run_retention(&mut conn, false)
+                })
+                .await;
+                match ran {
+                    Ok(Ok(out)) => tracing::info!("retention run: {out}"),
+                    Ok(Err(e)) => tracing::error!("retention run failed: {e}"),
+                    Err(e) => tracing::error!("retention run failed: {e}"),
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(24 * 60 * 60)).await;
+            }
+        });
+    }
     match (whatsapp, whatsapp_db) {
         (Some(helper), Some(db)) => {
             let helper = Arc::new(helper);
@@ -367,7 +422,7 @@ async fn run_node() {
     let serving = format!("cluster node {} for *.{}", cfg.id, cfg.base_domain);
     let node = or_exit(cluster::node::Node::start(cfg, client, replicator.clone()));
     replicator.start(std::env::var("REPLICA_JOBS").ok().and_then(|v| v.parse().ok()).unwrap_or(4));
-    let cookie_secure = matches!(std::env::var("COOKIE_SECURE").as_deref(), Ok("1" | "true" | "yes"));
+    let cookie_secure = auth::cookie_secure_from_env();
     let trust_proxy = or_exit(limits::TrustProxy::from_env(std::env::var("TRUST_PROXY").ok().as_deref()));
     let bind = std::env::var("BIND").unwrap_or_else(|_| "0.0.0.0:8080".into());
     let state = api::AppState::with_store(tenancy::Store::Cluster(node), cookie_secure).with_trust_proxy(trust_proxy);

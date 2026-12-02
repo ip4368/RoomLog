@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::extract::{Path, Query};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
@@ -29,7 +29,7 @@ const MAX_ITEMS: usize = 100;
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<Store>,
-    pub cookie_secure: bool,
+    pub cookie_secure: auth::CookieSecure,
     pub limiter: Arc<RateLimiter>,
     pub trust_proxy: TrustProxy,
     /// The WhatsApp helper, when this server has one (single mode only).
@@ -39,9 +39,12 @@ pub struct AppState {
 impl AppState {
     /// Single mode: one church, in `conn`.
     pub fn new(conn: Connection, cookie_secure: bool) -> Self {
-        Self::with_store(Store::Single(Arc::new(ChurchDb::new("", conn))), cookie_secure)
+        Self::with_store(
+            Store::Single(Arc::new(ChurchDb::new("", conn))),
+            if cookie_secure { auth::CookieSecure::Always } else { auth::CookieSecure::Never },
+        )
     }
-    pub fn with_store(store: Store, cookie_secure: bool) -> Self {
+    pub fn with_store(store: Store, cookie_secure: auth::CookieSecure) -> Self {
         AppState { store: Arc::new(store), cookie_secure, limiter: Arc::default(), trust_proxy: TrustProxy::Auto, whatsapp: None }
     }
     pub fn with_trust_proxy(self, trust_proxy: TrustProxy) -> Self {
@@ -172,6 +175,13 @@ struct SettingsIn {
     /// Left as it is if not sent. "" means the server's local time zone.
     #[serde(default)]
     time_zone: Option<String>,
+    /// Left as they are if not sent (older clients).
+    #[serde(default)]
+    privacy_contact: Option<String>,
+    #[serde(default)]
+    establishment_country: Option<String>,
+    #[serde(default)]
+    retention_months: Option<i64>,
 }
 
 async fn put_settings(staff: Staff, church: Church, Json(b): Json<SettingsIn>) -> ApiResult<db::Settings> {
@@ -182,12 +192,25 @@ async fn put_settings(staff: Staff, church: Church, Json(b): Json<SettingsIn>) -
     if let Some(tz) = &b.time_zone {
         db::parse_time_zone(tz).map_err(ApiError::bad)?;
     }
+    if b.retention_months.is_some_and(|m| !(0..=120).contains(&m)) {
+        return Err(ApiError::bad("Retention must be between 0 (off) and 120 months"));
+    }
     let conn = church.conn();
     db::set_setting(&conn, "church_name", &required(&b.church_name, "Church name")?)?;
     db::set_setting(&conn, "buffer_hours", &b.buffer_hours.to_string())?;
     if let Some(tz) = &b.time_zone {
         db::set_setting(&conn, "time_zone", tz.trim())?;
     }
+    if let Some(v) = &b.privacy_contact {
+        db::set_setting(&conn, "privacy_contact", &clean(v, "Privacy contact")?)?;
+    }
+    if let Some(v) = &b.establishment_country {
+        db::set_setting(&conn, "establishment_country", &clean(v, "Establishment country")?)?;
+    }
+    if let Some(m) = b.retention_months {
+        db::set_setting(&conn, "retention_months", &m.to_string())?;
+    }
+    crate::privacy::audit_best_effort(&conn, Some(&staff), "", "settings.update", "settings", None, "");
     Ok(Json(db::get_settings(&conn)?))
 }
 
@@ -195,11 +218,14 @@ async fn put_settings(staff: Staff, church: Church, Json(b): Json<SettingsIn>) -
 /// way to move to a self-hosted RoomLog (it runs there unchanged). Login
 /// sessions are left out; accounts and passwords come along so staff can log
 /// in wherever it runs.
-async fn export(staff: Staff, church: Church) -> Result<Response, ApiError> {
+async fn export(staff: Staff, church: Church, headers: HeaderMap) -> Result<Response, ApiError> {
     staff.require(Role::Admin)?;
+    // The whole church in one file: always confirm it's still you first.
+    auth::check_step_up(&church.conn(), &headers)?;
     let tmp = std::env::temp_dir().join(format!("roomlog-export-{}.db", random_token(16)));
     let result = (|| -> Result<Vec<u8>, ApiError> {
         church.conn().execute("VACUUM INTO ?1", [tmp.to_string_lossy()])?;
+        db::restrict_file(&tmp);
         let copy = Connection::open(&tmp)?;
         copy.execute("DELETE FROM sessions", [])?;
         copy.execute_batch("VACUUM")?;
@@ -211,6 +237,10 @@ async fn export(staff: Staff, church: Church) -> Result<Response, ApiError> {
     })();
     let _ = std::fs::remove_file(&tmp);
     let bytes = result?;
+    crate::privacy::audit_best_effort(
+        &church.conn(), Some(&staff), "", "church.export", "church", None,
+        &format!("bytes={}", bytes.len()),
+    );
     let name = format!("roomlog-{}.db", now(&church.conn()).format("%Y-%m-%d"));
     Ok((
         [
@@ -331,8 +361,12 @@ struct KindDto {
     requestable: bool,
     #[serde(default)]
     sort_order: i64,
+    /// Staff-only notes. Never sent to public pages.
     #[serde(default)]
     notes: String,
+    /// Shown on public pages. Empty unless staff choose to publish it.
+    #[serde(default)]
+    public_notes: String,
 }
 
 fn yes() -> bool {
@@ -340,8 +374,10 @@ fn yes() -> bool {
 }
 
 fn list_kind_rows(conn: &Connection) -> rusqlite::Result<Vec<KindDto>> {
-    let mut stmt =
-        conn.prepare("SELECT id, name, parent_id, requestable, sort_order, notes FROM equipment_kinds ORDER BY sort_order, name")?;
+    let mut stmt = conn.prepare(
+        "SELECT id, name, parent_id, requestable, sort_order, notes, public_notes \
+         FROM equipment_kinds ORDER BY sort_order, name",
+    )?;
     let rows = stmt.query_map([], |r| {
         Ok(KindDto {
             id: r.get(0)?,
@@ -350,6 +386,7 @@ fn list_kind_rows(conn: &Connection) -> rusqlite::Result<Vec<KindDto>> {
             requestable: r.get(3)?,
             sort_order: r.get(4)?,
             notes: r.get(5)?,
+            public_notes: r.get(6)?,
         })
     })?;
     rows.collect()
@@ -365,9 +402,10 @@ fn kind_exists(conn: &Connection, id: Id) -> rusqlite::Result<bool> {
 
 /// Validates a kind; `id` is set when updating (to refuse moving a kind
 /// under itself or one of its own sub-kinds).
-fn clean_kind(conn: &Connection, id: Option<Id>, b: &KindDto) -> Result<(String, String), ApiError> {
+fn clean_kind(conn: &Connection, id: Option<Id>, b: &KindDto) -> Result<(String, String, String), ApiError> {
     let name = required(&b.name, "Name")?;
     let notes = clean(&b.notes, "Notes")?;
+    let public_notes = clean(&b.public_notes, "Public description")?;
     if let Some(p) = b.parent_id {
         if !kind_exists(conn, p)? {
             return Err(ApiError::bad("The parent kind doesn't exist"));
@@ -379,27 +417,27 @@ fn clean_kind(conn: &Connection, id: Option<Id>, b: &KindDto) -> Result<(String,
             }
         }
     }
-    Ok((name, notes))
+    Ok((name, notes, public_notes))
 }
 
 async fn create_kind(staff: Staff, church: Church, Json(b): Json<KindDto>) -> ApiResult<KindDto> {
     staff.require(Role::Av)?;
     let conn = church.conn();
-    let (name, notes) = clean_kind(&conn, None, &b)?;
+    let (name, notes, public_notes) = clean_kind(&conn, None, &b)?;
     conn.execute(
-        "INSERT INTO equipment_kinds(name, parent_id, requestable, sort_order, notes) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![name, b.parent_id, b.requestable, b.sort_order, notes],
+        "INSERT INTO equipment_kinds(name, parent_id, requestable, sort_order, notes, public_notes) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![name, b.parent_id, b.requestable, b.sort_order, notes, public_notes],
     )?;
-    Ok(Json(KindDto { id: conn.last_insert_rowid(), name, notes, ..b }))
+    Ok(Json(KindDto { id: conn.last_insert_rowid(), name, notes, public_notes, ..b }))
 }
 
 async fn update_kind(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): Json<KindDto>) -> ApiResult<Value> {
     staff.require(Role::Av)?;
     let conn = church.conn();
-    let (name, notes) = clean_kind(&conn, Some(id), &b)?;
+    let (name, notes, public_notes) = clean_kind(&conn, Some(id), &b)?;
     if conn.execute(
-        "UPDATE equipment_kinds SET name = ?1, parent_id = ?2, requestable = ?3, sort_order = ?4, notes = ?5 WHERE id = ?6",
-        params![name, b.parent_id, b.requestable, b.sort_order, notes, id],
+        "UPDATE equipment_kinds SET name = ?1, parent_id = ?2, requestable = ?3, sort_order = ?4, notes = ?5, public_notes = ?6 WHERE id = ?7",
+        params![name, b.parent_id, b.requestable, b.sort_order, notes, public_notes, id],
     )? == 0
     {
         return Err(ApiError::not_found());
@@ -441,8 +479,12 @@ struct EquipmentDto {
     name: String,
     #[serde(default)]
     kind_id: Option<Id>,
+    /// Staff-only notes. Never sent to public pages.
     #[serde(default)]
     notes: String,
+    /// Shown on public pages. Empty unless staff choose to publish it.
+    #[serde(default)]
+    public_notes: String,
     #[serde(default = "yes")]
     lendable: bool,
     #[serde(default)]
@@ -451,7 +493,7 @@ struct EquipmentDto {
 
 fn list_equipment_rows(conn: &Connection) -> rusqlite::Result<Vec<EquipmentDto>> {
     let mut stmt = conn.prepare(
-        "SELECT t.id, t.name, t.kind_id, t.notes, t.lendable, COALESCE(SUM(s.quantity), 0)
+        "SELECT t.id, t.name, t.kind_id, t.notes, t.public_notes, t.lendable, COALESCE(SUM(s.quantity), 0)
          FROM equipment_types t LEFT JOIN stock s ON s.type_id = t.id
          GROUP BY t.id ORDER BY t.name",
     )?;
@@ -461,8 +503,9 @@ fn list_equipment_rows(conn: &Connection) -> rusqlite::Result<Vec<EquipmentDto>>
             name: r.get(1)?,
             kind_id: r.get(2)?,
             notes: r.get(3)?,
-            lendable: r.get(4)?,
-            total: r.get(5)?,
+            public_notes: r.get(4)?,
+            lendable: r.get(5)?,
+            total: r.get(6)?,
         })
     })?;
     rows.collect()
@@ -472,23 +515,23 @@ async fn list_equipment(_: Staff, church: Church) -> ApiResult<Vec<EquipmentDto>
     Ok(Json(list_equipment_rows(&church.conn())?))
 }
 
-fn clean_equipment(conn: &Connection, b: &EquipmentDto) -> Result<(String, String), ApiError> {
+fn clean_equipment(conn: &Connection, b: &EquipmentDto) -> Result<(String, String, String), ApiError> {
     if let Some(k) = b.kind_id
         && !kind_exists(conn, k)? {
             return Err(ApiError::bad("That kind doesn't exist"));
         }
-    Ok((required(&b.name, "Name")?, clean(&b.notes, "Notes")?))
+    Ok((required(&b.name, "Name")?, clean(&b.notes, "Notes")?, clean(&b.public_notes, "Public description")?))
 }
 
 async fn create_equipment(staff: Staff, church: Church, Json(b): Json<EquipmentDto>) -> ApiResult<EquipmentDto> {
     staff.require(Role::Av)?;
     let conn = church.conn();
-    let (name, notes) = clean_equipment(&conn, &b)?;
+    let (name, notes, public_notes) = clean_equipment(&conn, &b)?;
     conn.execute(
-        "INSERT INTO equipment_types(name, kind_id, notes, lendable) VALUES (?1, ?2, ?3, ?4)",
-        params![name, b.kind_id, notes, b.lendable],
+        "INSERT INTO equipment_types(name, kind_id, notes, public_notes, lendable) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![name, b.kind_id, notes, public_notes, b.lendable],
     )?;
-    Ok(Json(EquipmentDto { id: conn.last_insert_rowid(), name, notes, total: 0, ..b }))
+    Ok(Json(EquipmentDto { id: conn.last_insert_rowid(), name, notes, public_notes, total: 0, ..b }))
 }
 
 async fn update_equipment(
@@ -499,10 +542,10 @@ async fn update_equipment(
 ) -> ApiResult<Value> {
     staff.require(Role::Av)?;
     let conn = church.conn();
-    let (name, notes) = clean_equipment(&conn, &b)?;
+    let (name, notes, public_notes) = clean_equipment(&conn, &b)?;
     if conn.execute(
-        "UPDATE equipment_types SET name = ?1, kind_id = ?2, notes = ?3, lendable = ?4 WHERE id = ?5",
-        params![name, b.kind_id, notes, b.lendable, id],
+        "UPDATE equipment_types SET name = ?1, kind_id = ?2, notes = ?3, public_notes = ?4, lendable = ?5 WHERE id = ?6",
+        params![name, b.kind_id, notes, public_notes, b.lendable, id],
     )? == 0
     {
         return Err(ApiError::not_found());
@@ -631,11 +674,22 @@ pub struct GroupDto {
     contact_email: String,
     #[serde(default)]
     notes: String,
+    /// Recorded permission to WhatsApp this contact (see `whatsapp::ask_group`).
+    #[serde(default)]
+    whatsapp_ok: bool,
+    /// When that permission was recorded (output; set by the server).
+    #[serde(default)]
+    consent_at: Option<String>,
+    /// Where this contact came from, e.g. "Created from room booking #3".
+    #[serde(default)]
+    source: String,
 }
 
 fn list_group_rows(conn: &Connection) -> rusqlite::Result<Vec<GroupDto>> {
-    let mut stmt =
-        conn.prepare("SELECT id, name, contact_name, contact_phone, contact_email, notes FROM groups ORDER BY name")?;
+    let mut stmt = conn.prepare(
+        "SELECT id, name, contact_name, contact_phone, contact_email, notes, whatsapp_ok, consent_at, source \
+         FROM groups ORDER BY name",
+    )?;
     let rows = stmt.query_map([], |r| {
         Ok(GroupDto {
             id: r.get(0)?,
@@ -644,6 +698,9 @@ fn list_group_rows(conn: &Connection) -> rusqlite::Result<Vec<GroupDto>> {
             contact_phone: r.get(3)?,
             contact_email: r.get(4)?,
             notes: r.get(5)?,
+            whatsapp_ok: r.get(6)?,
+            consent_at: r.get(7)?,
+            source: r.get(8)?,
         })
     })?;
     rows.collect()
@@ -661,15 +718,22 @@ fn clean_group(b: &GroupDto) -> Result<GroupDto, ApiError> {
         contact_phone: clean(&b.contact_phone, "Phone")?,
         contact_email: clean(&b.contact_email, "Email")?,
         notes: clean(&b.notes, "Notes")?,
+        whatsapp_ok: b.whatsapp_ok,
+        consent_at: b.consent_at.clone(),
+        source: clean(&b.source, "Source")?,
     })
 }
 
 async fn create_group(_: Staff, church: Church, Json(b): Json<GroupDto>) -> ApiResult<GroupDto> {
     let conn = church.conn();
     let mut g = clean_group(&b)?;
+    // Permission needs a number to attach to; stamp when it was recorded.
+    g.whatsapp_ok = g.whatsapp_ok && !g.contact_phone.is_empty();
+    g.consent_at = g.whatsapp_ok.then(|| fmt_dt(now(&conn)));
     conn.execute(
-        "INSERT INTO groups(name, contact_name, contact_phone, contact_email, notes) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![g.name, g.contact_name, g.contact_phone, g.contact_email, g.notes],
+        "INSERT INTO groups(name, contact_name, contact_phone, contact_email, notes, whatsapp_ok, consent_at, source) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![g.name, g.contact_name, g.contact_phone, g.contact_email, g.notes, g.whatsapp_ok, g.consent_at, g.source],
     )?;
     g.id = conn.last_insert_rowid();
     Ok(Json(g))
@@ -679,13 +743,27 @@ async fn update_group(_: Staff, church: Church, Path(id): Path<Id>, Json(b): Jso
     let conn = church.conn();
     let mut g = clean_group(&b)?;
     g.id = id;
-    if conn.execute(
-        "UPDATE groups SET name = ?1, contact_name = ?2, contact_phone = ?3, contact_email = ?4, notes = ?5 WHERE id = ?6",
-        params![g.name, g.contact_name, g.contact_phone, g.contact_email, g.notes, id],
-    )? == 0
-    {
-        return Err(ApiError::not_found());
+    let was_ok: Option<bool> = conn
+        .query_row("SELECT whatsapp_ok FROM groups WHERE id = ?1", [id], |r| r.get(0))
+        .optional()?;
+    let Some(was_ok) = was_ok else { return Err(ApiError::not_found()) };
+    g.whatsapp_ok = g.whatsapp_ok && !g.contact_phone.is_empty();
+    // Keep the original stamp while permission stands; stamp afresh when granted.
+    if g.whatsapp_ok && !was_ok {
+        g.consent_at = Some(fmt_dt(now(&conn)));
+    } else if !g.whatsapp_ok {
+        g.consent_at = None;
+    } else {
+        g.consent_at = conn
+            .query_row("SELECT consent_at FROM groups WHERE id = ?1", [id], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten();
     }
+    conn.execute(
+        "UPDATE groups SET name = ?1, contact_name = ?2, contact_phone = ?3, contact_email = ?4, notes = ?5, \
+         whatsapp_ok = ?6, consent_at = ?7, source = ?8 WHERE id = ?9",
+        params![g.name, g.contact_name, g.contact_phone, g.contact_email, g.notes, g.whatsapp_ok, g.consent_at, g.source, id],
+    )?;
     Ok(Json(g))
 }
 
@@ -714,6 +792,9 @@ struct EventDto {
     until: Option<String>,
     #[serde(default)]
     notes: String,
+    /// Hide the title on public pages (youth/prayer/counselling etc.).
+    #[serde(default)]
+    is_private: bool,
     #[serde(default)]
     needs: Vec<Line>,
     #[serde(default)]
@@ -746,6 +827,7 @@ fn event_to_dto(e: &db::EventRow) -> EventDto {
         nth,
         until: e.rule.until.map(|u| u.format("%Y-%m-%d").to_string()),
         notes: e.notes.clone(),
+        is_private: e.is_private,
         needs: engine::to_lines(&e.needs),
         description: e.rule.describe(),
         booking_id: None,
@@ -804,7 +886,8 @@ fn save_event(conn: &mut Connection, id: Option<Id>, b: &EventDto) -> Result<Id,
         interval,
         nth,
         until,
-        notes
+        notes,
+        b.is_private
     ];
     let id = match id {
         Some(id) => {
@@ -812,8 +895,8 @@ fn save_event(conn: &mut Connection, id: Option<Id>, b: &EventDto) -> Result<Id,
             with_id.push(&id);
             let n = tx.execute(
                 "UPDATE events SET title=?1, room_id=?2, group_id=?3, start_date=?4, start_time=?5,
-                 duration_minutes=?6, recurrence=?7, interval_weeks=?8, nth=?9, until=?10, notes=?11
-                 WHERE id = ?12",
+                 duration_minutes=?6, recurrence=?7, interval_weeks=?8, nth=?9, until=?10, notes=?11, is_private=?12
+                 WHERE id = ?13",
                 with_id.as_slice(),
             )?;
             if n == 0 {
@@ -824,7 +907,7 @@ fn save_event(conn: &mut Connection, id: Option<Id>, b: &EventDto) -> Result<Id,
         None => {
             tx.execute(
                 "INSERT INTO events(title, room_id, group_id, start_date, start_time, duration_minutes,
-                 recurrence, interval_weeks, nth, until, notes) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                 recurrence, interval_weeks, nth, until, notes, is_private) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
                 args,
             )?;
             tx.last_insert_rowid()
@@ -1163,12 +1246,13 @@ struct LoanDto {
     created_at: NaiveDateTime,
     updated_at: NaiveDateTime,
     whatsapp_updates: bool,
+    restricted: bool,
     items: Vec<Line>,
     allocations: Vec<AllocDto>,
 }
 
 const LOAN_COLS: &str = "id, token, status, organiser_name, organisation, email, phone, event_name, event_location,
-    pickup_at, return_at, notes, admin_notes, message_to_organiser, created_at, updated_at, decided_by, whatsapp_updates";
+    pickup_at, return_at, notes, admin_notes, message_to_organiser, created_at, updated_at, decided_by, whatsapp_updates, restricted";
 
 fn row_to_loan(r: &rusqlite::Row) -> rusqlite::Result<LoanDto> {
     let dt = |i: usize| -> rusqlite::Result<NaiveDateTime> { Ok(parse_dt(&r.get::<_, String>(i)?).unwrap_or_default()) };
@@ -1191,6 +1275,7 @@ fn row_to_loan(r: &rusqlite::Row) -> rusqlite::Result<LoanDto> {
         updated_at: dt(15)?,
         decided_by: r.get(16)?,
         whatsapp_updates: r.get(17)?,
+        restricted: r.get(18)?,
         items: vec![],
         allocations: vec![],
     })
@@ -1323,11 +1408,19 @@ fn insert_loan(conn: &mut Connection, b: &LoanIn, public: bool) -> Result<(Id, S
     }
     let token = random_token(32);
     let ts = fmt_dt(now(conn));
+    let whatsapp = b.whatsapp_updates && !phone.is_empty();
+    // Consent provenance: only a public submission is the organiser's own
+    // tick. Staff-created requests record no consent here.
+    let (consent_at, notice_version): (Option<String>, &str) = if public && whatsapp {
+        (Some(ts.clone()), db::NOTICE_VERSION)
+    } else {
+        (None, "")
+    };
     let tx = conn.transaction()?;
     tx.execute(
         "INSERT INTO loans(token, status, organiser_name, organisation, email, phone, event_name, event_location,
-                           pickup_at, return_at, notes, created_at, updated_at, whatsapp_updates)
-         VALUES (?1, 'pending', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)",
+                           pickup_at, return_at, notes, created_at, updated_at, whatsapp_updates, consent_at, notice_version)
+         VALUES (?1, 'pending', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?14)",
         params![
             token,
             organiser_name,
@@ -1340,7 +1433,9 @@ fn insert_loan(conn: &mut Connection, b: &LoanIn, public: bool) -> Result<(Id, S
             fmt_dt(v.ret),
             clean(&b.notes, "Notes")?,
             ts,
-            b.whatsapp_updates && !phone.is_empty(),
+            whatsapp,
+            consent_at,
+            notice_version,
         ],
     )?;
     let id = tx.last_insert_rowid();
@@ -1366,6 +1461,7 @@ pub(crate) struct LoanBrief {
     pub decided_by: String,
     pub phone: String,
     pub whatsapp_updates: bool,
+    pub restricted: bool,
     pub message: String,
 }
 
@@ -1383,6 +1479,7 @@ pub(crate) fn loan_brief(conn: &Connection, id: Id) -> Result<LoanBrief, ApiErro
         decided_by: l.decided_by,
         phone: l.phone,
         whatsapp_updates: l.whatsapp_updates,
+        restricted: l.restricted,
         message: l.message_to_organiser,
     })
 }
@@ -1426,9 +1523,17 @@ async fn create_loan_admin(staff: Staff, church: Church, Json(b): Json<LoanIn>) 
     Ok(Json(json!({ "id": id, "token": token })))
 }
 
-async fn loan_detail(_: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
+async fn loan_detail(staff: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
     let conn = church.conn();
-    let loan = get_loan(&conn, id)?;
+    let mut loan = get_loan(&conn, id)?;
+    // Least privilege: organiser contacts, staff notes and the status-link
+    // token are for the AV team (and admins) who run loans — not every login.
+    if !staff.has(Role::Av) {
+        loan.email.clear();
+        loan.phone.clear();
+        loan.admin_notes.clear();
+        loan.token.clear();
+    }
     let s = db::get_settings(&conn)?;
     let now = now(&conn);
     let window = db::loan_occupancy(loan.pickup_at, loan.return_at, &loan.status, s.buffer_hours, now);
@@ -1468,6 +1573,13 @@ async fn loan_detail(_: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<
     };
     stock.sort_by_key(|a| (a.room_id, a.type_id));
 
+    let mut refs = load_refs(&conn)?;
+    if !staff.has(Role::Av) {
+        for g in refs.groups.values_mut() {
+            g.contact_phone.clear();
+            g.contact_email.clear();
+        }
+    }
     Ok(Json(json!({
         "loan": loan,
         "evaluation": evaluation,
@@ -1477,7 +1589,7 @@ async fn loan_detail(_: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<
         "agreed_overrides": overrides,
         "stock": stock,
         "buffer_hours": s.buffer_hours,
-        "refs": load_refs(&conn)?,
+        "refs": refs,
     })))
 }
 
@@ -1488,6 +1600,13 @@ struct LoanPatch {
     pickup_at: Option<String>,
     return_at: Option<String>,
     items: Option<Vec<Line>>,
+    // Rectification (Article 16): organiser details can be corrected at any
+    // status, unlike dates/items which are pending-only below.
+    organiser_name: Option<String>,
+    organisation: Option<String>,
+    email: Option<String>,
+    phone: Option<String>,
+    whatsapp_updates: Option<bool>,
 }
 
 async fn patch_loan(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): Json<LoanPatch>) -> ApiResult<Value> {
@@ -1504,6 +1623,27 @@ async fn patch_loan(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): J
             "UPDATE loans SET message_to_organiser = ?1, updated_at = ?2 WHERE id = ?3",
             params![clean(m, "Message")?, ts, id],
         )?;
+    }
+    // Rectification: correct organiser details whatever the status.
+    let mut rectified = false;
+    for (col, val, field) in [
+        ("organiser_name", &b.organiser_name, "Your name"),
+        ("organisation", &b.organisation, "Organisation"),
+        ("email", &b.email, "Email"),
+        ("phone", &b.phone, "Phone"),
+    ] {
+        if let Some(v) = val {
+            let v = if col == "organiser_name" { required(v, field)? } else { clean(v, field)? };
+            tx.execute(&format!("UPDATE loans SET {col} = ?1, updated_at = ?2 WHERE id = ?3"), params![v, ts, id])?;
+            rectified = true;
+        }
+    }
+    if let Some(w) = b.whatsapp_updates {
+        tx.execute("UPDATE loans SET whatsapp_updates = ?1, updated_at = ?2 WHERE id = ?3", params![w, ts, id])?;
+        rectified = true;
+    }
+    if rectified {
+        crate::privacy::audit_best_effort(&tx, Some(&staff), "", "loan.rectify", "loan", Some(id), "");
     }
     if b.pickup_at.is_some() || b.return_at.is_some() || b.items.is_some() {
         if loan.status != "pending" {
@@ -1679,6 +1819,7 @@ pub(crate) fn approve_loan_as(conn: &mut Connection, id: Id, b: &ApproveIn, by: 
     if let Some(m) = &b.message {
         tx.execute("UPDATE loans SET message_to_organiser = ?1 WHERE id = ?2", params![clean(m, "Message")?, id])?;
     }
+    crate::privacy::audit_best_effort(&tx, None, by, "loan.approve", "loan", Some(id), "");
     crate::whatsapp::loan_update(&tx, id)?;
     tx.commit()?;
     Ok(())
@@ -1700,6 +1841,7 @@ fn transition_allowed(from: &str, to: &str) -> bool {
 
 /// `by` is who made the decision, shown on the request.
 fn set_status(conn: &mut Connection, loan: &LoanDto, to: &str, message: Option<&str>, by: &str) -> Result<(), ApiError> {
+    let actor = by;
     if !transition_allowed(&loan.status, to) {
         return Err(ApiError::conflict(format!("Can't change a {} request to {to}", loan.status), None));
     }
@@ -1719,6 +1861,7 @@ fn set_status(conn: &mut Connection, loan: &LoanDto, to: &str, message: Option<&
     if let Some(m) = message {
         tx.execute("UPDATE loans SET message_to_organiser = ?1 WHERE id = ?2", params![clean(m, "Message")?, loan.id])?;
     }
+    crate::privacy::audit_best_effort(&tx, None, actor, "loan.status", "loan", Some(loan.id), to);
     // Organisers know when they cancelled; tell them about decisions.
     if by != ORGANISER && matches!(to, "declined" | "cancelled") {
         crate::whatsapp::loan_update(&tx, loan.id)?;
@@ -1752,7 +1895,9 @@ async fn change_status(staff: Staff, church: Church, Path(id): Path<Id>, Json(b)
 
 async fn delete_loan(staff: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
     staff.require(Role::Av)?;
-    church.conn().execute("DELETE FROM loans WHERE id = ?1", [id])?;
+    let conn = church.conn();
+    conn.execute("DELETE FROM loans WHERE id = ?1", [id])?;
+    crate::privacy::audit_best_effort(&conn, Some(&staff), "", "loan.delete", "loan", Some(id), "");
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1790,15 +1935,16 @@ async fn public_catalog(church: Church) -> ApiResult<Value> {
         .flat_map(|m| cat.path(Want::Model(m.id)))
         .filter_map(Want::kind_id)
         .collect();
+    // Only the public descriptions leave the building; staff notes stay private.
     let kinds: Vec<Value> = list_kind_rows(&conn)?
         .into_iter()
         .filter(|k| used.contains(&k.id))
         .map(|k| json!({ "id": k.id, "name": k.name, "parent_id": k.parent_id, "requestable": k.requestable,
-                         "sort_order": k.sort_order, "notes": k.notes }))
+                         "sort_order": k.sort_order, "notes": k.public_notes }))
         .collect();
     let models: Vec<Value> = models
         .into_iter()
-        .map(|e| json!({ "id": e.id, "name": e.name, "kind_id": e.kind_id, "notes": e.notes }))
+        .map(|e| json!({ "id": e.id, "name": e.name, "kind_id": e.kind_id, "notes": e.public_notes }))
         .collect();
     Ok(Json(json!({ "kinds": kinds, "models": models })))
 }
@@ -1817,9 +1963,20 @@ async fn public_create(church: Church, Json(b): Json<LoanIn>) -> ApiResult<Value
     Ok(Json(json!({ "token": token, "check": public_check(&conn, &ev)? })))
 }
 
+/// Closed requests' status links stop working after a year (see
+/// `privacy::organiser_link_expired`); answer as if unknown either way.
+fn check_loan_link(loan: &LoanDto, at: NaiveDateTime) -> Result<(), ApiError> {
+    let closed = matches!(loan.status.as_str(), "returned" | "declined" | "cancelled");
+    if crate::privacy::organiser_link_expired(closed, loan.updated_at, at) {
+        return Err(ApiError::not_found());
+    }
+    Ok(())
+}
+
 async fn public_status(church: Church, Path(token): Path<String>) -> ApiResult<Value> {
     let conn = church.conn();
     let loan = get_loan_by_token(&conn, &token)?;
+    check_loan_link(&loan, now(&conn))?;
     let refs = load_refs(&conn)?;
     // Collection list (which room to collect from) once approved.
     let show_collection = matches!(loan.status.as_str(), "approved" | "collected" | "returned");
@@ -1863,16 +2020,46 @@ async fn public_status(church: Church, Path(token): Path<String>) -> ApiResult<V
         "items": items,
         "collection": collection,
         "message": loan.message_to_organiser,
+        "whatsapp_updates": loan.whatsapp_updates,
     })))
 }
 
 async fn public_cancel(church: Church, Path(token): Path<String>) -> ApiResult<Value> {
     let mut conn = church.conn();
     let loan = get_loan_by_token(&conn, &token)?;
+    check_loan_link(&loan, now(&conn))?;
     if !matches!(loan.status.as_str(), "pending" | "approved") {
         return Err(ApiError::conflict("This request can no longer be cancelled online", None));
     }
     set_status(&mut conn, &loan, "cancelled", None, ORGANISER)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct LoanPreferencesIn {
+    whatsapp_updates: Option<bool>,
+}
+
+/// Withdraw (or re-grant) WhatsApp updates without cancelling the request:
+/// withdrawing consent must be as easy as giving it (Article 7(3)).
+async fn public_loan_preferences(church: Church, Path(token): Path<String>, Json(b): Json<LoanPreferencesIn>) -> ApiResult<Value> {
+    let conn = church.conn();
+    let loan = get_loan_by_token(&conn, &token)?;
+    check_loan_link(&loan, now(&conn))?;
+    if let Some(w) = b.whatsapp_updates {
+        if w && loan.phone.is_empty() {
+            return Err(ApiError::bad("There's no phone number on this request"));
+        }
+        let ts = fmt_dt(now(&conn));
+        if w {
+            conn.execute(
+                "UPDATE loans SET whatsapp_updates = 1, consent_at = ?1, notice_version = ?2, updated_at = ?1 WHERE id = ?3",
+                params![ts, db::NOTICE_VERSION, loan.id],
+            )?;
+        } else {
+            conn.execute("UPDATE loans SET whatsapp_updates = 0, updated_at = ?1 WHERE id = ?2", params![ts, loan.id])?;
+        }
+    }
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1884,6 +2071,7 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::platform::routes())
         .merge(bookings::routes())
         .merge(crate::whatsapp::routes())
+        .merge(crate::privacy::routes())
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/export", get(export))
         .route("/api/rooms", get(list_rooms).post(create_room))
@@ -1912,5 +2100,6 @@ pub fn router(state: AppState) -> Router {
         .route("/api/public/requests", post(public_create))
         .route("/api/public/requests/{token}", get(public_status))
         .route("/api/public/requests/{token}/cancel", post(public_cancel))
+        .route("/api/public/requests/{token}/preferences", post(public_loan_preferences))
         .with_state(state)
 }

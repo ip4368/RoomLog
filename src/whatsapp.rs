@@ -531,6 +531,9 @@ pub fn booking_update(conn: &Connection, id: Id) -> Result<(), ApiError> {
     }
     let s = settings(conn)?;
     let b = bookings::brief(conn, id)?;
+    if b.restricted {
+        return Ok(());
+    }
     let Some(to) = organiser_phone(&s, b.whatsapp_updates, &b.phone) else { return Ok(()) };
     let what = format!("your room booking \"{}\" ({}, {})", b.title, b.room, b.when);
     let text = match b.status.as_str() {
@@ -552,6 +555,9 @@ pub fn loan_update(conn: &Connection, id: Id) -> Result<(), ApiError> {
     }
     let s = settings(conn)?;
     let l = api::loan_brief(conn, id)?;
+    if l.restricted {
+        return Ok(());
+    }
     let Some(to) = organiser_phone(&s, l.whatsapp_updates, &l.phone) else { return Ok(()) };
     let what = format!("your request to borrow equipment ({} → {})", when(l.pickup_at), when(l.return_at));
     let text = match l.status.as_str() {
@@ -1191,12 +1197,22 @@ async fn ask_group(staff: Staff, church: Church, Path(loan_id): Path<Id>, Json(b
             return Err(ApiError::bad("Invalid request line"));
         }
     }
-    let (group, phone): (String, String) = conn
-        .query_row("SELECT name, contact_phone FROM groups WHERE id = ?1", [b.group_id], |r| Ok((r.get(0)?, r.get(1)?)))
+    let (group, phone, whatsapp_ok): (String, String, bool) = conn
+        .query_row("SELECT name, contact_phone, whatsapp_ok FROM groups WHERE id = ?1", [b.group_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
         .optional()?
         .ok_or_else(ApiError::not_found)?;
     if phone.trim().is_empty() {
         return Err(ApiError::bad(format!("{group} has no contact phone number")));
+    }
+    // Group contacts are third parties staff typed in: never WhatsApp them
+    // without recorded permission (Groups → "OK to WhatsApp this contact").
+    if !whatsapp_ok {
+        return Err(ApiError::bad(format!(
+            "No recorded permission to WhatsApp {group}'s contact. Ask them first, then tick \
+             “OK to WhatsApp this contact” under Groups — or use call/text/email instead."
+        )));
     }
     let to = normalize_phone(&phone, &settings(&conn)?.country_code).map_err(ApiError::bad)?;
     let message = clean(&b.message, "Message")?;

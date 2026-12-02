@@ -256,6 +256,7 @@ pub struct BookingDto {
     created_at: NaiveDateTime,
     updated_at: NaiveDateTime,
     whatsapp_updates: bool,
+    restricted: bool,
     needs: Vec<Line>,
     #[serde(skip)]
     rule: Rule,
@@ -263,7 +264,7 @@ pub struct BookingDto {
 
 const BOOKING_COLS: &str = "id, token, status, room_id, title, organiser_name, organisation, email, phone, attendees,
     start_date, start_time, duration_minutes, recurrence, interval_weeks, nth, until, av_support, public_title,
-    notes, admin_notes, message_to_organiser, event_id, decided_by, decided_at, created_at, updated_at, whatsapp_updates";
+    notes, admin_notes, message_to_organiser, event_id, decided_by, decided_at, created_at, updated_at, whatsapp_updates, restricted";
 
 fn row_to_booking(r: &rusqlite::Row) -> rusqlite::Result<BookingDto> {
     let dt = |i: usize| -> rusqlite::Result<NaiveDateTime> { Ok(parse_dt(&r.get::<_, String>(i)?).unwrap_or_default()) };
@@ -309,6 +310,7 @@ fn row_to_booking(r: &rusqlite::Row) -> rusqlite::Result<BookingDto> {
         created_at: dt(25)?,
         updated_at: dt(26)?,
         whatsapp_updates: r.get(27)?,
+        restricted: r.get(28)?,
         needs: vec![],
         rule,
     })
@@ -342,7 +344,14 @@ fn load_bookings(conn: &Connection, where_sql: &str, args: &[&dyn rusqlite::ToSq
     rows.into_iter().map(|b| fill_needs(conn, b)).collect()
 }
 
-fn write_booking(tx: &Connection, id: Option<Id>, slot: &Slot, c: &Contact, b: &BookingIn) -> Result<(Id, String), ApiError> {
+fn write_booking(
+    tx: &Connection,
+    id: Option<Id>,
+    slot: &Slot,
+    c: &Contact,
+    b: &BookingIn,
+    from_public: bool,
+) -> Result<(Id, String), ApiError> {
     let (kind, interval, nth) = recurrence_to_db(slot.rule.recurrence);
     let ts = fmt_dt(now(tx));
     let fields = params![
@@ -382,13 +391,20 @@ fn write_booking(tx: &Connection, id: Option<Id>, slot: &Slot, c: &Contact, b: &
         }
         None => {
             let token = random_token(32);
+            // Consent provenance for the organiser's own opt-ins (public form
+            // only; staff entries record no consent here).
+            let opted_in = from_public && (b.whatsapp_updates && !c.phone.is_empty() || b.public_title);
+            let consent_at: Option<String> = opted_in.then(|| fmt_dt(now(tx)));
+            let notice_version: &str = if opted_in { db::NOTICE_VERSION } else { "" };
             let mut args: Vec<&dyn rusqlite::ToSql> = fields.to_vec();
             args.push(&token);
+            args.push(&consent_at);
+            args.push(&notice_version);
             tx.execute(
                 "INSERT INTO bookings(room_id, title, organiser_name, organisation, email, phone, attendees,
                  start_date, start_time, duration_minutes, recurrence, interval_weeks, nth, until, av_support,
-                 public_title, notes, created_at, updated_at, whatsapp_updates, token, status)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?18,?19,?20,'pending')",
+                 public_title, notes, created_at, updated_at, whatsapp_updates, token, status, consent_at, notice_version)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?18,?19,?20,'pending',?21,?22)",
                 args.as_slice(),
             )?;
             (tx.last_insert_rowid(), token)
@@ -418,17 +434,28 @@ fn check_clashes(conn: &Connection, room_id: Id, rule: &Rule, exclude_event: Opt
     Ok(ClashCheck { clashes: clash::find_clashes(&dates, &busy), dates })
 }
 
-/// Title the public may see for an occupied slot: church events by name;
-/// external bookings only if the organiser chose to show it.
-fn public_title(event_id: Id, title: &str, booked: &HashMap<Id, (Id, bool)>) -> String {
+/// Title the public may see for an occupied slot: church events by name
+/// unless marked private; external bookings only if the organiser chose
+/// to show it.
+fn public_title(event_id: Id, title: &str, booked: &HashMap<Id, (Id, bool)>, private: &BTreeSet<Id>) -> String {
+    if private.contains(&event_id) {
+        return "Booked".into();
+    }
     match booked.get(&event_id) {
         Some((_, false)) => "Booked".into(),
         _ => title.to_string(),
     }
 }
 
+fn private_event_ids(conn: &Connection) -> rusqlite::Result<BTreeSet<Id>> {
+    let mut stmt = conn.prepare("SELECT id FROM events WHERE is_private = 1")?;
+    let rows = stmt.query_map([], |r| r.get::<_, Id>(0))?.collect::<Result<Vec<_>, _>>()?;
+    Ok(rows.into_iter().collect())
+}
+
 fn public_check_json(conn: &Connection, check: &ClashCheck) -> Result<Value, ApiError> {
     let booked = db::booked_events(conn)?;
+    let private = private_event_ids(conn)?;
     let clashes: Vec<Value> = check
         .clashes
         .iter()
@@ -437,7 +464,7 @@ fn public_check_json(conn: &Connection, check: &ClashCheck) -> Result<Value, Api
                 "start": c.start,
                 "end": c.end,
                 "with": c.with.iter().map(|b| json!({
-                    "title": public_title(b.event_id, &b.title, &booked),
+                    "title": public_title(b.event_id, &b.title, &booked, &private),
                     "start": b.start,
                     "end": b.end,
                 })).collect::<Vec<_>>(),
@@ -533,6 +560,7 @@ fn transition_allowed(from: &str, to: &str) -> bool {
 }
 
 fn set_status(conn: &mut Connection, b: &BookingDto, to: &str, message: Option<&str>, by: &str) -> Result<(), ApiError> {
+    let actor = by;
     if !transition_allowed(&b.status, to) {
         return Err(ApiError::conflict(format!("Can't change a {} booking to {to}", b.status), None));
     }
@@ -549,6 +577,7 @@ fn set_status(conn: &mut Connection, b: &BookingDto, to: &str, message: Option<&
     if let Some(m) = message {
         tx.execute("UPDATE bookings SET message_to_organiser = ?1 WHERE id = ?2", params![clean(m, "Message")?, b.id])?;
     }
+    crate::privacy::audit_best_effort(&tx, None, actor, "booking.status", "booking", Some(b.id), to);
     // Organisers know when they cancelled; tell them about everything else.
     if by != ORGANISER {
         whatsapp::booking_update(&tx, b.id)?;
@@ -611,9 +640,12 @@ pub(crate) fn approve_booking(conn: &mut Connection, id: Id, b: &ApproveIn, by: 
         match tx.query_row("SELECT id FROM groups WHERE name = ?1", [&name], |r| r.get::<_, Id>(0)).optional()? {
             Some(g) => Some(g),
             None => {
+                // Provenance without consent inheritance: being copied into the
+                // directory never grants WhatsApp permission (whatsapp_ok = 0).
+                let source = format!("Created from room booking #{id}");
                 tx.execute(
-                    "INSERT INTO groups(name, contact_name, contact_phone, contact_email, notes) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![name, bk.organiser_name, bk.phone, bk.email, format!("Created from room booking #{id}")],
+                    "INSERT INTO groups(name, contact_name, contact_phone, contact_email, notes, source) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![name, bk.organiser_name, bk.phone, bk.email, source, source],
                 )?;
                 Some(tx.last_insert_rowid())
             }
@@ -657,6 +689,7 @@ pub(crate) fn approve_booking(conn: &mut Connection, id: Id, b: &ApproveIn, by: 
     if let Some(m) = &b.message {
         tx.execute("UPDATE bookings SET message_to_organiser = ?1 WHERE id = ?2", params![clean(m, "Message")?, id])?;
     }
+    crate::privacy::audit_best_effort(&tx, None, by, "booking.approve", "booking", Some(id), "");
     whatsapp::booking_update(&tx, id)?;
     tx.commit()?;
     Ok(json!({ "ok": true, "event_id": event_id, "skipped_dates": skipped }))
@@ -683,10 +716,21 @@ struct ListQuery {
     status: Option<String>,
 }
 
-async fn list(_: Staff, church: Church, Query(q): Query<ListQuery>) -> ApiResult<Vec<BookingDto>> {
+/// Organiser contacts, staff notes and status tokens are for the bookings
+/// team (and admins); other logins see the booking without them.
+fn redact_booking(b: &mut BookingDto, staff: &Staff) {
+    if !staff.has(Role::Bookings) {
+        b.email.clear();
+        b.phone.clear();
+        b.admin_notes.clear();
+        b.token.clear();
+    }
+}
+
+async fn list(staff: Staff, church: Church, Query(q): Query<ListQuery>) -> ApiResult<Vec<BookingDto>> {
     let conn = church.conn();
     let today = now(&conn).date().format("%Y-%m-%d").to_string();
-    let rows = match q.status.as_deref().filter(|s| !s.is_empty() && *s != "all") {
+    let mut rows = match q.status.as_deref().filter(|s| !s.is_empty() && *s != "all") {
         // Waiting for a decision, or approved and not over yet.
         Some("open") => load_bookings(
             &conn,
@@ -696,6 +740,9 @@ async fn list(_: Staff, church: Church, Query(q): Query<ListQuery>) -> ApiResult
         Some(s) => load_bookings(&conn, "WHERE status = ?1", &[&s])?,
         None => load_bookings(&conn, "", &[])?,
     };
+    for b in &mut rows {
+        redact_booking(b, &staff);
+    }
     Ok(Json(rows))
 }
 
@@ -705,7 +752,7 @@ async fn create(staff: Staff, church: Church, Json(b): Json<BookingIn>) -> ApiRe
     let slot = validate_slot(&conn, &b, false)?;
     let contact = validate_contact(&b, false)?;
     let tx = conn.transaction()?;
-    let (id, token) = write_booking(&tx, None, &slot, &contact, &b)?;
+    let (id, token) = write_booking(&tx, None, &slot, &contact, &b, false)?;
     tx.commit()?;
     Ok(Json(json!({ "id": id, "token": token })))
 }
@@ -719,7 +766,7 @@ async fn update(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): Json<
     let slot = validate_slot(&conn, &b, false)?;
     let contact = validate_contact(&b, false)?;
     let tx = conn.transaction()?;
-    write_booking(&tx, Some(id), &slot, &contact, &b)?;
+    write_booking(&tx, Some(id), &slot, &contact, &b, false)?;
     tx.commit()?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -754,12 +801,53 @@ async fn delete(staff: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<V
         return Err(ApiError::conflict("Cancel the booking before deleting it", None));
     }
     conn.execute("DELETE FROM bookings WHERE id = ?1", [id])?;
+    crate::privacy::audit_best_effort(&conn, Some(&staff), "", "booking.delete", "booking", Some(id), "");
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn detail(_: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
+#[derive(Deserialize)]
+struct ContactIn {
+    organiser_name: Option<String>,
+    organisation: Option<String>,
+    email: Option<String>,
+    phone: Option<String>,
+    whatsapp_updates: Option<bool>,
+}
+
+/// Rectification (Article 16): correct organiser details at any status,
+/// without the pending-only full edit (which would delete the live event).
+async fn patch_contact(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): Json<ContactIn>) -> ApiResult<Value> {
+    staff.require(Role::Bookings)?;
     let conn = church.conn();
-    let bk = get_booking(&conn, id)?;
+    get_booking(&conn, id)?;
+    let ts = fmt_dt(now(&conn));
+    let mut changed = false;
+    for (col, val, field) in [
+        ("organiser_name", &b.organiser_name, "Your name"),
+        ("organisation", &b.organisation, "Organisation"),
+        ("email", &b.email, "Email"),
+        ("phone", &b.phone, "Phone"),
+    ] {
+        if let Some(v) = val {
+            let v = if col == "organiser_name" { required(v, field)? } else { clean(v, field)? };
+            conn.execute(&format!("UPDATE bookings SET {col} = ?1, updated_at = ?2 WHERE id = ?3"), params![v, ts, id])?;
+            changed = true;
+        }
+    }
+    if let Some(w) = b.whatsapp_updates {
+        conn.execute("UPDATE bookings SET whatsapp_updates = ?1, updated_at = ?2 WHERE id = ?3", params![w, ts, id])?;
+        changed = true;
+    }
+    if changed {
+        crate::privacy::audit_best_effort(&conn, Some(&staff), "", "booking.rectify", "booking", Some(id), "");
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn detail(staff: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
+    let conn = church.conn();
+    let mut bk = get_booking(&conn, id)?;
+    redact_booking(&mut bk, &staff);
     let check = check_clashes(&conn, bk.room_id, &bk.rule, bk.event_id)?;
     let pending = bk.status == "pending";
     let competing = if pending { competing_pending(&conn, id, bk.room_id, &check.dates)? } else { vec![] };
@@ -882,8 +970,14 @@ async fn public_availability(church: Church, Query(q): Query<AvailabilityQuery>)
     let busy: Vec<Value> = db::expand_occurrences(&conn, &window)?
         .into_iter()
         .filter(|o| !o.cancelled && bookable.contains_key(&o.room_id))
-        .map(|o| json!({ "room_id": o.room_id, "start": o.start, "end": o.end,
-                         "title": public_title(o.event_id, &o.title, &booked) }))
+        .map(|o| {
+            let title = if o.is_private {
+                "Booked".to_string()
+            } else {
+                public_title(o.event_id, &o.title, &booked, &BTreeSet::new())
+            };
+            json!({ "room_id": o.room_id, "start": o.start, "end": o.end, "title": title })
+        })
         .collect();
     Ok(Json(json!({ "from": from, "days": days, "now": now(&conn), "busy": busy })))
 }
@@ -901,15 +995,24 @@ async fn public_create(church: Church, Json(b): Json<BookingIn>) -> ApiResult<Va
     let contact = validate_contact(&b, true)?;
     let check = check_clashes(&conn, slot.room_id, &slot.rule, None)?;
     let tx = conn.transaction()?;
-    let (id, token) = write_booking(&tx, None, &slot, &contact, &b)?;
+    let (id, token) = write_booking(&tx, None, &slot, &contact, &b, true)?;
     whatsapp::booking_requested(&tx, id, check.clashes.len())?;
     tx.commit()?;
     Ok(Json(json!({ "token": token, "check": public_check_json(&conn, &check)? })))
 }
 
+fn check_booking_link(bk: &BookingDto, at: NaiveDateTime) -> Result<(), ApiError> {
+    let closed = matches!(bk.status.as_str(), "declined" | "cancelled");
+    if crate::privacy::organiser_link_expired(closed, bk.updated_at, at) {
+        return Err(ApiError::not_found());
+    }
+    Ok(())
+}
+
 async fn public_status(church: Church, Path(token): Path<String>) -> ApiResult<Value> {
     let conn = church.conn();
     let bk = get_booking_by_token(&conn, &token)?;
+    check_booking_link(&bk, now(&conn))?;
     let refs = load_refs(&conn)?;
     // Once approved, staff may have adjusted the live event; show that.
     let live = match bk.event_id {
@@ -943,16 +1046,55 @@ async fn public_status(church: Church, Path(token): Path<String>) -> ApiResult<V
         })).collect::<Vec<_>>(),
         "av_support": bk.av_support,
         "message": bk.message_to_organiser,
+        "whatsapp_updates": bk.whatsapp_updates,
+        "public_title": bk.public_title,
     })))
 }
 
 async fn public_cancel(church: Church, Path(token): Path<String>) -> ApiResult<Value> {
     let mut conn = church.conn();
     let bk = get_booking_by_token(&conn, &token)?;
+    check_booking_link(&bk, now(&conn))?;
     if !matches!(bk.status.as_str(), "pending" | "approved") {
         return Err(ApiError::conflict("This booking can no longer be cancelled online", None));
     }
     set_status(&mut conn, &bk, "cancelled", None, ORGANISER)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct BookingPreferencesIn {
+    whatsapp_updates: Option<bool>,
+    public_title: Option<bool>,
+}
+
+/// Withdraw (or re-grant) WhatsApp updates / public title without cancelling
+/// (Article 7(3): as easy to withdraw as to give).
+async fn public_booking_preferences(
+    church: Church,
+    Path(token): Path<String>,
+    Json(b): Json<BookingPreferencesIn>,
+) -> ApiResult<Value> {
+    let conn = church.conn();
+    let bk = get_booking_by_token(&conn, &token)?;
+    check_booking_link(&bk, now(&conn))?;
+    let ts = fmt_dt(now(&conn));
+    if let Some(w) = b.whatsapp_updates {
+        if w && bk.phone.is_empty() {
+            return Err(ApiError::bad("There's no phone number on this booking"));
+        }
+        if w {
+            conn.execute(
+                "UPDATE bookings SET whatsapp_updates = 1, consent_at = ?1, notice_version = ?2, updated_at = ?1 WHERE id = ?3",
+                params![ts, db::NOTICE_VERSION, bk.id],
+            )?;
+        } else {
+            conn.execute("UPDATE bookings SET whatsapp_updates = 0, updated_at = ?1 WHERE id = ?2", params![ts, bk.id])?;
+        }
+    }
+    if let Some(p) = b.public_title {
+        conn.execute("UPDATE bookings SET public_title = ?1, updated_at = ?2 WHERE id = ?3", params![p, ts, bk.id])?;
+    }
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1028,6 +1170,7 @@ pub(crate) struct Brief {
     pub decided_by: String,
     pub phone: String,
     pub whatsapp_updates: bool,
+    pub restricted: bool,
     pub message: String,
 }
 
@@ -1044,6 +1187,7 @@ pub(crate) fn brief(conn: &Connection, id: Id) -> Result<Brief, ApiError> {
         decided_by: bk.decided_by,
         phone: bk.phone,
         whatsapp_updates: bk.whatsapp_updates,
+        restricted: bk.restricted,
         message: bk.message_to_organiser,
     })
 }
@@ -1057,6 +1201,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/bookings", get(list).post(create))
         .route("/api/bookings/{id}", get(detail).put(update).patch(patch_notes).delete(delete))
+        .route("/api/bookings/{id}/contact", axum::routing::patch(patch_contact))
         .route("/api/bookings/{id}/approve", post(approve))
         .route("/api/bookings/{id}/status", post(change_status))
         .route("/api/public/rooms", get(public_rooms))
@@ -1065,4 +1210,5 @@ pub fn routes() -> Router<AppState> {
         .route("/api/public/bookings", post(public_create))
         .route("/api/public/bookings/{token}", get(public_status))
         .route("/api/public/bookings/{token}/cancel", post(public_cancel))
+        .route("/api/public/bookings/{token}/preferences", post(public_booking_preferences))
 }

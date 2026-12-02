@@ -224,6 +224,7 @@ async function route() {
     if (path.startsWith('/admin') && path !== '/admin/login') await loadMe();
     showNav(path);
     if (path === '/') return await pageHome();
+    if (path === '/privacy') return await pagePrivacy();
     if (path === '/request') return await pageRequestForm();
     if (path === '/rooms') return await pageCalendar(false);
     if (path === '/book') return await pageBookRoom();
@@ -323,6 +324,8 @@ function pagePlatform() {
   const zones = typeof Intl.supportedValuesOf === 'function' ? Intl.supportedValuesOf('timeZone') : [];
   const zone = h('input', { value: Intl.DateTimeFormat().resolvedOptions().timeZone || '', list: 'signup-zones', autocomplete: 'off' });
   const demo = h('input', { type: 'checkbox' });
+  const country = h('input', { autocomplete: 'country', placeholder: 'e.g. GB' });
+  const accept = h('input', { type: 'checkbox', required: true });
   const btn = h('button', { class: 'primary', type: 'submit' }, 'Create our RoomLog');
   const form = h('form', { class: 'card', style: 'max-width:520px;margin:0 auto' },
     h('h2', {}, 'Set up your church'),
@@ -336,12 +339,17 @@ function pagePlatform() {
     field('Email', email),
     field('Username', username, { required: true }),
     field('Password', password, { required: true, hint: 'At least 8 characters.' }),
+    field('Country your church is based in', country, { hint: 'Helps us apply the right data protection rules. You can change it later in Settings.' }),
     h('label', { class: 'check' }, demo, ' Start with sample rooms, equipment and events to try it out'),
+    h('p', { class: 'muted small' }, 'Your church controls the booking and loan details it enters; the operator of this server processes them only to provide RoomLog. '
+      + 'By creating an account you accept the operator\'s terms and data processing agreement. Ask the operator for a copy if you haven\'t seen them.'),
+    h('label', { class: 'check' }, accept, ' I accept the terms and data processing agreement *'),
     btn);
   form.addEventListener('submit', busy(btn, async () => {
     const r = await POST('/api/platform/signup', {
       church_name: churchNameInput.value, address: address.value, your_name: yourName.value, email: email.value,
       username: username.value, password: password.value, time_zone: zone.value.trim(), demo: demo.checked,
+      country: country.value.trim(), accept_privacy: accept.checked,
     });
     const login = `${location.protocol}//${r.host}/admin/login`;
     render(intro, h('div', { class: 'card', style: 'max-width:520px;margin:0 auto' },
@@ -385,7 +393,50 @@ async function pageHome() {
       h('div', { style: 'margin-top:1rem' }, h('a', { class: 'small', href: '/admin/login', 'data-link': true }, 'Staff login'))),
     mine.length ? h('div', { class: 'card' },
       h('h2', {}, 'Your requests on this device'),
-      h('ul', {}, mine.map((r) => h('li', {}, h('a', { href: requestLink(r), 'data-link': true }, r.label))))) : null,
+      h('ul', {}, mine.map((r) => h('li', {}, h('a', { href: requestLink(r), 'data-link': true }, r.label)))),
+      h('p', { class: 'muted small' }, 'These private links are stored only in this browser. On a shared computer, forget them when you leave.'),
+      h('button', { class: 'small', onclick: () => {
+        localStorage.removeItem(MY_REQUESTS_KEY);
+        localStorage.removeItem(LEGACY_MY_REQUESTS_KEY);
+        toast('Forgotten on this device');
+        route();
+      } }, 'Forget on this device')) : null,
+    h('p', { class: 'muted small', style: 'text-align:center' }, h('a', { href: '/privacy', 'data-link': true }, 'Privacy notice')),
+  );
+}
+
+/** Short privacy line for public forms; full text lives on /privacy. */
+const privacyLine = () => h('p', { class: 'muted small' },
+  'We use your details only to handle this request. See our ',
+  h('a', { href: '/privacy', 'data-link': true }, 'privacy notice'),
+  ' for how long we keep them and your rights. Please don\'t include health or safeguarding details in notes.');
+
+async function pagePrivacy() {
+  let n = {};
+  try { n = await GET('/api/privacy/notice'); } catch (_) { /* offline: generic wording still holds */ }
+  const who = n.church_name || churchName;
+  const contact = n.privacy_contact || 'the church office';
+  const retention = n.retention_months > 0
+    ? `We remove organiser contact details from finished requests ${n.retention_months} months after they end.`
+    : 'We keep finished requests until the church removes them; ask us if you want yours removed sooner.';
+  render(
+    h('h1', {}, 'Privacy notice'),
+    h('div', { class: 'card' },
+      h('p', {}, h('strong', {}, who), ' uses RoomLog to manage room bookings and equipment loans.'),
+      h('h2', {}, 'What we collect and why'),
+      h('p', {}, 'When you ask to book a room or borrow equipment we collect your name, organisation (if any), email and/or phone number, the event details and anything you write in notes. We use them to consider your request, run the booking or loan, and contact you about it.'),
+      h('h2', {}, 'Who sees it'),
+      h('p', {}, 'Church staff who manage bookings and equipment. Your event name appears on the public busy-times page only if you choose “show the event name”; otherwise it shows as “Booked”. If you ask for WhatsApp updates, messages about your request go to your number via WhatsApp. You can change those choices any time from your private status link.'),
+      h('h2', {}, 'How long we keep it'),
+      h('p', {}, retention),
+      h('h2', {}, 'Your status link'),
+      h('p', {}, 'The link we give you is a private key to your request: anyone with it can view and cancel the request. Keep it safe and don\'t post it publicly. Links for finished requests stop working after a year. Links you open are remembered only on this device; you can forget them from the home page.'),
+      h('h2', {}, 'Cookies'),
+      h('p', {}, 'Staff logins use one essential cookie. We don\'t use analytics or advertising cookies.'),
+      h('h2', {}, 'Your rights'),
+      h('p', {}, 'You can ask to see your details, correct them, erase them, restrict or object to our use of them. Contact ', h('strong', {}, contact), '. You can also complain to your data protection authority.'),
+      h('p', { class: 'muted small' }, 'Please don\'t include health, safeguarding or other sensitive details in request notes — contact the church directly about those.'),
+    ),
   );
 }
 
@@ -563,8 +614,10 @@ async function pageRequestForm() {
       field('Return to church', f.return_at, { required: true })),
     h('h2', {}, 'Equipment'),
     catalog.models.length ? [h('p', { class: 'muted small' }, ANY_HINT), items.el] : h('p', { class: 'muted' }, 'No equipment is currently listed for loan.'),
-    h('div', { class: 'field', style: 'margin-top:1rem' }, h('label', {}, 'Notes'), f.notes),
+    h('div', { class: 'field', style: 'margin-top:1rem' }, h('label', {}, 'Notes'), f.notes,
+      h('div', { class: 'muted small' }, 'Please don\'t include health, safeguarding or other sensitive details.')),
     result,
+    privacyLine(),
     h('div', { class: 'row' }, checkBtn, submitBtn));
   form.addEventListener('submit', busy(submitBtn, async () => {
     const p = payload();
@@ -599,6 +652,12 @@ const STATUS_TEXT = {
 
 async function pageStatus(token) {
   const s = await GET(`/api/public/requests/${token}`);
+  const waBox = h('input', { type: 'checkbox', checked: !!s.whatsapp_updates });
+  waBox.addEventListener('change', busy(null, async () => {
+    await POST(`/api/public/requests/${token}/preferences`, { whatsapp_updates: waBox.checked });
+    toast(waBox.checked ? 'WhatsApp updates on' : 'WhatsApp updates off');
+  }));
+  const prefs = publicWhatsApp ? h('label', { class: 'check' }, waBox, 'Send me updates about this request on WhatsApp') : null;
   const cancelBtn = ['pending', 'approved'].includes(s.status)
     ? h('button', { class: 'danger' }, 'Cancel this request') : null;
   if (cancelBtn) {
@@ -622,6 +681,8 @@ async function pageStatus(token) {
         i.given && i.given.length ? h('span', { class: 'muted' }, ` → ${i.given.map((g) => `${g.quantity} × ${g.name}`).join(', ')}`) : null)))),
     s.collection.length ? h('div', { class: 'card' }, h('h2', {}, 'Where to collect'),
       s.collection.map((c) => [h('h3', {}, c.room), h('ul', {}, c.items.map((i) => h('li', {}, `${i.quantity} × ${i.name}`)))])) : null,
+    prefs ? h('div', { class: 'card' }, h('h2', {}, 'Your choices'), prefs,
+      h('p', { class: 'muted small' }, 'You can change this any time. See our ', h('a', { href: '/privacy', 'data-link': true }, 'privacy notice'), '.')) : null,
     cancelBtn,
   );
 }
@@ -755,7 +816,7 @@ function bookingForm(rooms, initial = {}, { staff = false } = {}) {
       h('p', { class: 'muted small' }, 'Say what you would like to use, so the AV team keeps it in the room for you.'),
       equipment,
       h('label', { class: 'check', style: 'margin-top:0.6rem' }, f.av_support, 'We would like someone from the AV team to help'),
-      field('Notes', f.notes)),
+      field('Notes', f.notes, { hint: 'Please don\'t include health, safeguarding or other sensitive details.' })),
     h('div', { class: 'card' },
       h('h2', {}, staff ? 'Organiser' : 'About you'),
       h('div', { class: 'grid' },
@@ -806,7 +867,7 @@ async function pageBookRoom() {
   Object.assign(initial, slotFromParams(params));
   const form = bookingForm(rooms, initial);
   const submit = h('button', { type: 'submit', class: 'primary' }, 'Send booking request');
-  const wrap = h('form', {}, form.el, h('div', { class: 'row' }, submit));
+  const wrap = h('form', {}, form.el, privacyLine(), h('div', { class: 'row' }, submit));
   wrap.addEventListener('submit', busy(submit, async () => {
     const p = form.payload();
     const res = await POST('/api/public/bookings', p);
@@ -838,6 +899,12 @@ const BOOKING_STATUS_TEXT = {
 
 async function pageBookingStatus(token) {
   const s = await GET(`/api/public/bookings/${token}`);
+  const savePrefs = busy(null, async () => {
+    await POST(`/api/public/bookings/${token}/preferences`, { whatsapp_updates: waBox.checked, public_title: titleBox.checked });
+    toast('Choices saved');
+  });
+  const waBox = h('input', { type: 'checkbox', checked: !!s.whatsapp_updates, onchange: savePrefs });
+  const titleBox = h('input', { type: 'checkbox', checked: !!s.public_title, onchange: savePrefs });
   const cancelBtn = ['pending', 'approved'].includes(s.status) ? h('button', { class: 'danger' }, 'Cancel this booking') : null;
   if (cancelBtn) {
     cancelBtn.addEventListener('click', busy(cancelBtn, async () => {
@@ -858,6 +925,10 @@ async function pageBookingStatus(token) {
         s.cancelled_dates.length ? [h('dt', {}, 'Except'), h('dd', {}, s.cancelled_dates.map((d) => h('span', { class: 'pill' }, fmtDT(d))))] : null,
         s.needs.length ? [h('dt', {}, 'Equipment'), h('dd', {}, s.needs.map((n) => h('span', { class: 'pill' }, `${n.quantity} × ${n.name}`)))] : null,
         s.av_support ? [h('dt', {}, 'AV help'), h('dd', {}, 'Requested')] : null)),
+    h('div', { class: 'card' }, h('h2', {}, 'Your choices'),
+      publicWhatsApp ? h('label', { class: 'check' }, waBox, 'Send me updates about this booking on WhatsApp') : null,
+      h('label', { class: 'check' }, titleBox, 'Show the event name on the public calendar (otherwise it shows as "Booked")'),
+      h('p', { class: 'muted small' }, 'You can change these any time. See our ', h('a', { href: '/privacy', 'data-link': true }, 'privacy notice'), '.')),
     cancelBtn,
   );
 }
@@ -873,7 +944,23 @@ function pageLogin() {
     h('h1', {}, 'Staff login'), field('Username', user), field('Password', pw), btn,
     h('p', { class: 'muted small' }, 'Forgotten your password? Ask an admin to reset it.'));
   form.addEventListener('submit', busy(btn, async () => {
-    await POST('/api/login', { username: user.value, password: pw.value });
+    const r = await POST('/api/login', { username: user.value, password: pw.value });
+    if (r.mfa_required) {
+      const code = h('input', { inputmode: 'numeric', autocomplete: 'one-time-code', placeholder: '123456 or recovery code' });
+      const verify = h('button', { class: 'primary', type: 'submit' }, 'Verify');
+      const mfaForm = h('form', { class: 'card', style: 'max-width:380px;margin:2rem auto' },
+        h('h1', {}, 'Two-factor authentication'),
+        h('p', { class: 'muted small' }, 'Enter the code from your authenticator app, or a recovery code.'),
+        field('Code', code), verify);
+      mfaForm.addEventListener('submit', busy(verify, async () => {
+        await POST('/api/login/mfa', { mfa_token: r.mfa_token, code: code.value.trim() });
+        await loadMe();
+        navigate(adminHome(), true);
+      }));
+      render(mfaForm);
+      code.focus();
+      return;
+    }
     await loadMe();
     navigate(adminHome(), true);
   }));
@@ -987,9 +1074,17 @@ async function pageBooking(id) {
   message.value = b.message_to_organiser;
   const notes = h('textarea', { placeholder: 'Private notes' });
   notes.value = b.admin_notes;
+  const orgName = h('input', { value: b.organiser_name || '' });
+  const orgEmail = h('input', { type: 'email', value: b.email || '' });
+  const orgPhone = h('input', { type: 'tel', value: b.phone || '' });
   const saveNotes = h('button', { class: 'small' }, 'Save notes');
   saveNotes.addEventListener('click', busy(saveNotes, async () => {
     await PATCH(`/api/bookings/${id}`, { admin_notes: notes.value, message_to_organiser: message.value });
+    const contact = {};
+    if (orgName.value !== (b.organiser_name || '')) contact.organiser_name = orgName.value;
+    if (orgEmail.value !== (b.email || '')) contact.email = orgEmail.value;
+    if (orgPhone.value !== (b.phone || '')) contact.phone = orgPhone.value;
+    if (Object.keys(contact).length) await PATCH(`/api/bookings/${id}/contact`, contact);
     toast('Saved');
   }));
 
@@ -1104,9 +1199,11 @@ async function pageBooking(id) {
       h('p', {}, 'Talk to the AV team before approving, or approve with less equipment.')) : null,
 
     canEdit ? h('div', { class: 'card' },
+      h('h3', {}, 'Organiser details (correct mistakes here)'),
+      h('div', { class: 'grid' }, field('Organiser name', orgName), field('Email', orgEmail), field('Phone', orgPhone)),
       b.status === 'pending' ? field('Regular group for this booking', groupSel, { hint: 'Used to contact them if the AV team needs to borrow equipment they use. Repeat hirers usually get their own group.' }) : null,
       field('Message to organiser', message),
-      field('Private notes', notes),
+      field('Private notes', notes, { hint: 'Don\'t record health, safeguarding or other sensitive details here — use your safeguarding system instead.' }),
       saveNotes) : needsRoleNote('bookings'),
     h('div', { class: 'row' }, actions),
   );
@@ -1380,9 +1477,16 @@ async function pageLoan(id) {
   message.value = loan.message_to_organiser;
   const notes = h('textarea', { placeholder: 'Private notes' });
   notes.value = loan.admin_notes;
+  const orgName = h('input', { value: loan.organiser_name || '' });
+  const orgEmail = h('input', { type: 'email', value: loan.email || '' });
+  const orgPhone = h('input', { type: 'tel', value: loan.phone || '' });
   const saveBtn = h('button', { class: 'small' }, 'Save notes');
   saveBtn.addEventListener('click', busy(saveBtn, async () => {
-    await PATCH(`/api/loans/${id}`, { admin_notes: notes.value, message_to_organiser: message.value });
+    const body = { admin_notes: notes.value, message_to_organiser: message.value };
+    if (orgName.value !== (loan.organiser_name || '')) body.organiser_name = orgName.value;
+    if (orgEmail.value !== (loan.email || '')) body.email = orgEmail.value;
+    if (orgPhone.value !== (loan.phone || '')) body.phone = orgPhone.value;
+    await PATCH(`/api/loans/${id}`, body);
     toast('Saved');
   }));
 
@@ -1491,8 +1595,10 @@ async function pageLoan(id) {
       h('p', { class: 'muted small' }, 'These are released automatically if the loan is declined, cancelled or returned.')) : null,
 
     hasRole('av') ? h('div', { class: 'card no-print' },
+      h('h3', {}, 'Organiser details (correct mistakes here)'),
+      h('div', { class: 'grid' }, field('Organiser name', orgName), field('Email', orgEmail), field('Phone', orgPhone)),
       field('Message to organiser', message),
-      field('Private notes', notes),
+      field('Private notes', notes, { hint: 'Don\'t record health, safeguarding or other sensitive details here — use your safeguarding system instead.' }),
       saveBtn) : needsRoleNote('av'),
     h('div', { class: 'row no-print' }, actions),
   );
@@ -1778,7 +1884,8 @@ async function pageEquipment() {
     fields: [
       { key: 'name', label: 'Name', required: true, hint: 'e.g. "Wireless vocal mic". Names are unique across the whole tree.' },
       { key: 'parent_id', label: 'Inside', type: 'select', options: (k) => kindOptions('— top level —', k.id || null) },
-      { key: 'notes', label: 'Notes for people asking', type: 'textarea', hint: 'e.g. "Dynamic, with clip"' },
+      { key: 'public_notes', label: 'Notes for people asking (public)', type: 'textarea', hint: 'e.g. "Dynamic, with clip". Shown on public pages.' },
+      { key: 'notes', label: 'Staff notes', type: 'textarea', hint: 'Only staff see this.' },
       { key: 'requestable', label: 'People can ask for "any" of these (untick for headings like Cables, where models aren\'t interchangeable)', type: 'checkbox' }],
   });
   const editModel = crudEditor(editor, {
@@ -1786,11 +1893,12 @@ async function pageEquipment() {
     fields: [
       { key: 'name', label: 'Name', required: true, hint: 'e.g. "Shure SM58 vocal mic"' },
       { key: 'kind_id', label: 'Kind', type: 'select', options: () => kindOptions('— none —') },
-      { key: 'notes', label: 'Notes', type: 'textarea' },
+      { key: 'public_notes', label: 'Description for people asking (public)', type: 'textarea', hint: 'Shown on public pages. Leave blank to show nothing.' },
+      { key: 'notes', label: 'Staff notes', type: 'textarea', hint: 'Only staff see this.' },
       { key: 'lendable', label: 'Can be lent out (untick for installed equipment)', type: 'checkbox' }],
   });
-  const newKind = (parent_id = null) => editKind({ name: '', parent_id, requestable: true, sort_order: 0, notes: '' });
-  const newModel = (kind_id = null) => editModel({ name: '', kind_id, notes: '', lendable: true });
+  const newKind = (parent_id = null) => editKind({ name: '', parent_id, requestable: true, sort_order: 0, notes: '', public_notes: '' });
+  const newModel = (kind_id = null) => editModel({ name: '', kind_id, notes: '', public_notes: '', lendable: true });
 
   // Units owned below each kind.
   const totals = new Map();
@@ -1838,16 +1946,19 @@ async function pageGroups() {
   simpleCrud({
     title: 'Regular groups', rowLabel: 'group', endpoint: '/api/groups', items: await GET('/api/groups'),
     intro: 'Groups that use the church regularly, and who to contact if they need to make do with less.',
-    blank: { name: '', contact_name: '', contact_phone: '', contact_email: '', notes: '' },
+    blank: { name: '', contact_name: '', contact_phone: '', contact_email: '', notes: '', whatsapp_ok: false, source: '' },
     columns: [
       { label: 'Group', key: 'name' }, { label: 'Point of contact', key: 'contact_name' },
-      { label: 'Phone', key: 'contact_phone' }, { label: 'Email', key: 'contact_email' }],
+      { label: 'Phone', key: 'contact_phone' }, { label: 'Email', key: 'contact_email' },
+      { label: 'WhatsApp OK', render: (g) => (g.whatsapp_ok ? 'Yes' : '—') }],
     fields: [
       { key: 'name', label: 'Group name', required: true },
       { key: 'contact_name', label: 'Point of contact' },
       { key: 'contact_phone', label: 'Phone', type: 'tel' },
       { key: 'contact_email', label: 'Email', type: 'email' },
-      { key: 'notes', label: 'Notes', type: 'textarea' }],
+      { key: 'whatsapp_ok', label: 'OK to WhatsApp this contact (only tick with their agreement)', type: 'checkbox' },
+      { key: 'source', label: 'Where this contact came from', hint: 'e.g. "Given by group leader, Jan 2026". Auto-filled for contacts created from a booking.' },
+      { key: 'notes', label: 'Notes', type: 'textarea', hint: 'Please don\'t record health, safeguarding or other sensitive details here.' }],
   });
 }
 
@@ -1885,6 +1996,7 @@ async function pageEvents() {
     const nth = h('select', {}, [[1, '1st'], [2, '2nd'], [3, '3rd'], [4, '4th'], [5, '5th'], [-1, 'last']].map(([v, l]) => h('option', { value: v }, `${l} of the month`)));
     nth.value = ev.nth;
     const until = h('input', { type: 'date', value: ev.until || '' });
+    const isPrivate = h('input', { type: 'checkbox', checked: !!ev.is_private });
     const notes = h('textarea');
     notes.value = ev.notes || '';
     const needs = itemsEditor({ kinds, models: equipment }, ev.needs.length ? ev.needs : []);
@@ -1917,7 +2029,10 @@ async function pageEvents() {
       h('h3', {}, 'Minimum equipment that must stay in the room'),
       h('p', { class: 'muted small' }, 'Only equipment from this room counts for this event. Choose a kind marked "(any)" when any model will do, so the AV team can lend whichever is spare.'),
       needs.el,
-      h('div', { class: 'field', style: 'margin-top:1rem' }, h('label', {}, 'Notes'), notes),
+      h('label', { class: 'check', style: 'margin-top:1rem' }, isPrivate,
+        'Private: show as “Booked” on public pages (for youth, prayer and other sensitive activities)'),
+      h('div', { class: 'field', style: 'margin-top:1rem' }, h('label', {}, 'Notes'), notes,
+        h('div', { class: 'muted small' }, 'Please don\'t record health, safeguarding or other sensitive details here.')),
       h('div', { class: 'row' }, save, h('button', { type: 'button', onclick: () => editor.replaceChildren() }, 'Cancel'),
         isNew || ev.booking_id ? null : h('span', { class: 'spacer' }),
         isNew || ev.booking_id ? null : h('button', { type: 'button', class: 'danger', onclick: busy(null, async () => {
@@ -1935,7 +2050,7 @@ async function pageEvents() {
         title: title.value, room_id: +room.value, group_id: group.value ? +group.value : null,
         start_date: date.value, start_time: time.value, duration_minutes: duration,
         recurrence: rec.value, interval_weeks: +interval.value, nth: +nth.value,
-        until: rec.value === 'none' ? null : until.value || null, notes: notes.value, needs: needs.get(),
+        until: rec.value === 'none' ? null : until.value || null, notes: notes.value, is_private: isPrivate.checked, needs: needs.get(),
       };
       const res = isNew ? await POST('/api/events', body) : await PUT(`/api/events/${ev.id}`, body);
       toast('Saved');
@@ -1987,28 +2102,53 @@ async function pageSettings() {
     ? h('button', { type: 'button', class: 'small', onclick: () => { zone.value = browserZone; } }, `Use ${browserZone}`)
     : null;
   const save = h('button', { class: 'primary', type: 'submit' }, 'Save');
+  const privacyContact = h('input', { value: s.privacy_contact || '', disabled: !isAdmin, placeholder: 'privacy@your-church.example.org' });
+  const country = h('input', { value: s.establishment_country || '', disabled: !isAdmin, placeholder: 'e.g. GB' });
+  const retention = h('input', { type: 'number', min: 0, max: 120, value: s.retention_months ?? 24, disabled: !isAdmin });
   const form = h('form', { class: 'card' },
     h('h2', {}, 'Church'),
     field('Church name', name),
     field('Time zone', zone, { hint: h('span', {}, 'All dates and times are in this zone, e.g. Europe/London. ', useBrowserZone) }),
     zoneList,
     field('Equipment turnaround buffer (hours)', buffer, { hint: 'How long after a loan is due back before the equipment counts as available again (checking, setting back up).' }),
+    h('h2', {}, 'Privacy'),
+    field('Privacy contact', privacyContact, { hint: 'Shown in the privacy notice for questions and rights requests.' }),
+    field('Country your church is based in', country),
+    field('Remove organiser details after (months)', retention, { hint: 'Finished loans/bookings older than this are anonymised by “Run retention” below. 0 = never automatically.' }),
+    h('p', { class: 'muted small' }, 'Your public ', h('a', { href: '/privacy', 'data-link': true }, 'privacy notice'), ' uses these details.'),
     isAdmin ? save : needsRoleNote('admin'));
   form.addEventListener('submit', busy(save, async () => {
-    await PUT('/api/settings', { church_name: name.value, buffer_hours: +buffer.value, time_zone: zone.value.trim() });
+    await PUT('/api/settings', {
+      church_name: name.value, buffer_hours: +buffer.value, time_zone: zone.value.trim(),
+      privacy_contact: privacyContact.value, establishment_country: country.value, retention_months: +retention.value,
+    });
     await loadInfo();
     toast('Saved');
   }));
 
   const links = [['Book a room', '/book'], ['Room availability', '/rooms'], ['Borrow equipment', '/request']];
+  const exportBtn = h('button', { type: 'button', class: 'btn' }, 'Download a copy');
+  exportBtn.addEventListener('click', busy(exportBtn, async () => {
+    let res = await fetch('/api/export', { credentials: 'same-origin' });
+    if (res.status === 403) {
+      await stepUpPrompt();
+      res = await fetch('/api/export', { credentials: 'same-origin' });
+    }
+    if (!res.ok) throw new Error(`Download failed (${res.status})`);
+    const a = h('a', { href: URL.createObjectURL(await res.blob()), download: 'roomlog.db' });
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  }));
   const dataCard = isAdmin ? h('div', { class: 'card' }, h('h2', {}, 'Your data'),
-    h('p', {}, "Download everything (rooms, equipment, bookings, loans and staff accounts) as one RoomLog database file. Keep it as a backup, or run it with your own copy of RoomLog."),
-    h('a', { class: 'btn', href: '/api/export', download: '' }, 'Download a copy')) : null;
+    h('p', {}, "Download everything (rooms, equipment, bookings, loans and staff accounts) as one RoomLog database file. Keep it as a backup, or run it with your own copy of RoomLog. "
+      + "This file contains everyone's details and password hashes: store it securely and never send it as a reply to one person's data request — use Privacy → Export for that. You will be asked to confirm your password first."),
+    exportBtn) : null;
   render(
     h('h1', {}, 'Settings'),
     accountCard(),
     form,
     isAdmin ? whatsappCard() : null,
+    isAdmin ? privacyCard() : null,
     dataCard,
     h('div', { class: 'card' }, h('h2', {}, 'Links for organisers'),
       links.map(([label, path]) => {
@@ -2017,6 +2157,119 @@ async function pageSettings() {
           h('button', { class: 'small', onclick: () => copyText(link) }, 'Copy'));
       })),
   );
+}
+
+/** Settings → Privacy tools (admins): find a person, export/erase, retention, requests, audit. */
+function privacyCard() {
+  const q = h('input', { placeholder: 'Name, email or phone (3+ characters)' });
+  const results = h('div');
+  const output = h('pre', { class: 'small', style: 'white-space:pre-wrap' });
+  let found = []; // {kind, id, email, phone, box}
+  const selector = () => {
+    const sel = { loan_ids: [], booking_ids: [], group_ids: [], user_ids: [], email: '', phone: '' };
+    const key = { loan: 'loan_ids', booking: 'booking_ids', group: 'group_ids', user: 'user_ids' };
+    for (const f of found.filter((x) => x.box.checked)) {
+      sel[key[f.kind]].push(f.id);
+      if (!sel.email && f.email) sel.email = f.email;
+      if (!sel.phone && f.phone) sel.phone = f.phone;
+    }
+    return sel;
+  };
+  const needSelection = () => {
+    const sel = selector();
+    if (!sel.loan_ids.length && !sel.booking_ids.length && !sel.group_ids.length && !sel.user_ids.length) {
+      throw new Error('Tick at least one record first');
+    }
+    return sel;
+  };
+  const searchBtn = h('button', { type: 'button' }, 'Search');
+  searchBtn.addEventListener('click', busy(searchBtn, async () => {
+    const r = await GET(`/api/privacy/persons?q=${encodeURIComponent(q.value.trim())}`);
+    found = [];
+    const rows = [];
+    const add = (kind, list, label) => {
+      for (const it of list) {
+        const box = h('input', { type: 'checkbox', checked: true });
+        found.push({ kind, id: it.id, email: it.email, phone: it.phone, box });
+        rows.push(h('label', { class: 'check' }, box, ` ${label} #${it.id}: ${it.name || ''} ${it.email || ''} ${it.phone || ''} (${it.status || ''} ${it.when || ''})`));
+      }
+    };
+    add('loan', r.loans, 'Loan');
+    add('booking', r.bookings, 'Booking');
+    add('group', r.groups, 'Group');
+    add('user', r.staff_accounts, 'Staff');
+    results.replaceChildren(...(rows.length ? rows : [h('p', { class: 'muted' }, 'Nothing found.')]));
+  }));
+  const act = (label, fn, confirmMsg) => {
+    const b = h('button', { type: 'button', class: 'small' }, label);
+    b.addEventListener('click', busy(b, async () => {
+      if (confirmMsg && !confirm(confirmMsg)) return;
+      output.textContent = JSON.stringify(await fn(needSelection()), null, 2);
+    }));
+    return b;
+  };
+  const exportBtn = h('button', { type: 'button', class: 'small' }, 'Export (DSAR copy)');
+  exportBtn.addEventListener('click', busy(exportBtn, async () => {
+    const sel = needSelection();
+    if (!sel.email && !sel.phone) throw new Error('Export needs a record with an email or phone to match on');
+    const data = await GET(`/api/privacy/persons/export?email=${encodeURIComponent(sel.email)}&phone=${encodeURIComponent(sel.phone)}`);
+    const a = h('a', { href: URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })), download: 'person-export.json' });
+    a.click();
+    URL.revokeObjectURL(a.href);
+    output.textContent = 'Export downloaded. Review and redact other people\'s data before sending it on.';
+  }));
+  const mode = h('select', {}, h('option', { value: 'anonymise' }, 'Anonymise (keep counts)'), h('option', { value: 'delete' }, 'Delete finished records'));
+  const previewBtn = h('button', { type: 'button', class: 'small' }, 'Preview retention');
+  previewBtn.addEventListener('click', busy(previewBtn, async () => {
+    output.textContent = JSON.stringify(await POST('/api/privacy/retention/run', { dry_run: true }), null, 2);
+  }));
+  const runBtn = h('button', { type: 'button', class: 'small' }, 'Run retention');
+  runBtn.addEventListener('click', busy(runBtn, async () => {
+    if (!confirm('Apply the retention schedule now? Finished requests older than the retention period will have organiser details removed.')) return;
+    output.textContent = JSON.stringify(await POST('/api/privacy/retention/run', { dry_run: false }), null, 2);
+  }));
+  const reqKind = h('select', {}, ['access', 'rectification', 'erasure', 'restriction', 'objection', 'portability', 'other'].map((k) => h('option', { value: k }, k)));
+  const reqSubject = h('input', { placeholder: 'Who is it about? (short label)' });
+  const reqList = h('div');
+  const loadRequests = async () => {
+    const list = await GET('/api/privacy/requests');
+    reqList.replaceChildren(...(list.length ? list.map((r) => {
+      const doneBtn = r.status === 'open' ? h('button', { class: 'small' }, 'Mark done') : null;
+      if (doneBtn) doneBtn.addEventListener('click', busy(doneBtn, async () => { await PATCH(`/api/privacy/requests/${r.id}`, { status: 'done' }); loadRequests(); }));
+      return h('div', { class: 'row' }, h('span', {}, `#${r.id} ${r.kind} — ${r.subject_label || '(no label)'} · ${r.status} · due ${r.due_at}`), doneBtn);
+    }) : [h('p', { class: 'muted small' }, 'No rights requests logged.')]));
+  };
+  const addReq = h('button', { type: 'button', class: 'small' }, 'Log request');
+  addReq.addEventListener('click', busy(addReq, async () => {
+    await POST('/api/privacy/requests', { kind: reqKind.value, subject_label: reqSubject.value });
+    reqSubject.value = '';
+    loadRequests();
+  }));
+  loadRequests().catch(() => {});
+  const auditBtn = h('button', { type: 'button', class: 'small' }, 'Show recent audit log');
+  auditBtn.addEventListener('click', busy(auditBtn, async () => {
+    const rows = await GET('/api/privacy/audit?limit=50');
+    output.textContent = rows.map((r) => `${r.at} ${r.actor || '—'} ${r.action} ${r.object_type}#${r.object_id ?? ''} ${r.detail}`).join('\n') || 'No audit entries yet.';
+  }));
+  return h('div', { class: 'card' },
+    h('h2', {}, 'Privacy: people, retention and audit'),
+    h('p', { class: 'muted small' }, 'Find everything held about one person, export it, restrict it, or erase it. Erasure needs ticked records (never a name alone). Backups age out separately — see docs/privacy.'),
+    h('div', { class: 'row' }, q, searchBtn),
+    results,
+    h('div', { class: 'row' }, exportBtn,
+      act('Restrict', (sel) => POST('/api/privacy/persons/restrict', { ...sel, restricted: true })),
+      act('Unrestrict', (sel) => POST('/api/privacy/persons/restrict', { ...sel, restricted: false })),
+      mode,
+      act('Erase selected person', (sel) => POST('/api/privacy/persons/erase', { ...sel, mode: mode.value }),
+        'Erase/anonymise the ticked person\'s records? This cannot be undone.')),
+    h('h3', {}, 'Retention'),
+    h('div', { class: 'row' }, previewBtn, runBtn),
+    h('h3', {}, 'Rights requests'),
+    h('div', { class: 'row' }, reqKind, reqSubject, addReq),
+    reqList,
+    h('h3', {}, 'Audit'),
+    auditBtn,
+    output);
 }
 
 /** Settings → WhatsApp: link the number, choose what's sent, see what went out. */
@@ -2145,7 +2398,75 @@ function accountCard() {
     h('div', { class: 'row' }, h('h2', { style: 'margin:0' }, 'Your account'), h('span', { class: 'spacer' }), logout),
     h('p', {}, `${me.display_name} (${me.username}) · `, me.roles.map((r) => h('span', { class: 'pill' }, ROLE_LABELS[r] || r))),
     form,
+    myStepUp(),
+    myTotp(),
     me.whatsapp_on ? myWhatsApp() : null);
+}
+
+/** Ask for password (+ authenticator code when enrolled) and step up. */
+async function stepUpPrompt() {
+  const password = prompt("Confirm it's you: enter your password");
+  if (password === null) throw new Error('Cancelled');
+  const body = { password };
+  if (me && me.totp_enabled) {
+    const code = prompt('Enter your authenticator code');
+    if (code === null) throw new Error('Cancelled');
+    body.code = code.trim();
+  }
+  await POST('/api/me/step-up', body);
+}
+
+function myStepUp() {
+  const btn = h('button', { type: 'button' }, "Confirm it's you");
+  btn.addEventListener('click', busy(btn, async () => { await stepUpPrompt(); toast('Confirmed for 10 minutes'); }));
+  return h('div', { style: 'margin-top:1rem' },
+    h('h3', {}, 'Sensitive actions'),
+    h('p', { class: 'muted small' }, 'Downloading a full copy and changing staff accounts ask you to confirm your password again'
+      + (me.totp_enabled ? ' and an authenticator code' : '') + '. It lasts 10 minutes.'),
+    btn);
+}
+
+function myTotp() {
+  const wrap = h('div', { style: 'margin-top:1rem' }, h('h3', {}, 'Two-factor authentication'));
+  if (me.totp_enabled) {
+    const password = h('input', { type: 'password', autocomplete: 'current-password' });
+    const code = h('input', { inputmode: 'numeric', autocomplete: 'one-time-code' });
+    const off = h('button', { type: 'submit' }, 'Turn off');
+    const form = h('form', {},
+      h('p', {}, h('span', { class: 'badge approved' }, 'On'), ' Login asks for an authenticator code as well as your password.'),
+      h('div', { class: 'grid' }, field('Password', password), field('Current code', code)), off);
+    form.addEventListener('submit', busy(off, async () => {
+      if (!confirm('Turn off two-factor authentication for your account?')) return;
+      await POST('/api/me/totp/disable', { password: password.value, code: code.value.trim() });
+      await loadMe();
+      toast('Two-factor authentication off');
+      route();
+    }));
+    wrap.append(form);
+    return wrap;
+  }
+  const start = h('button', { type: 'button' }, 'Set up two-factor authentication');
+  start.addEventListener('click', busy(start, async () => {
+    const s = await POST('/api/me/totp/setup');
+    const code = h('input', { inputmode: 'numeric', autocomplete: 'one-time-code', placeholder: '123456' });
+    const confirmBtn = h('button', { type: 'submit', class: 'primary' }, 'Confirm code');
+    const form = h('form', {},
+      h('p', {}, 'Add this secret to your authenticator app (type it in, or open the link on your phone), then enter the code it shows:'),
+      h('p', {}, h('code', {}, s.secret)),
+      h('p', { class: 'small' }, h('a', { href: s.otpauth_url }, 'Open in authenticator app')),
+      field('Code from the app', code), confirmBtn);
+    form.addEventListener('submit', busy(confirmBtn, async () => {
+      const r = await POST('/api/me/totp/confirm', { code: code.value.trim() });
+      await loadMe();
+      wrap.replaceChildren(h('h3', {}, 'Two-factor authentication'),
+        h('div', { class: 'banner ok' }, 'On. Save these recovery codes somewhere safe — each works once if you lose your phone. They are not shown again.'),
+        h('ul', {}, r.recovery_codes.map((c) => h('li', {}, h('code', {}, c)))),
+        h('button', { onclick: () => route() }, 'Done'));
+    }));
+    wrap.replaceChildren(h('h3', {}, 'Two-factor authentication'), form);
+  }));
+  wrap.append(h('p', { class: 'muted small' }, 'Adds an authenticator-app code to your login. Strongly recommended for admins.'), start);
+  return wrap;
 }
 
 /** Staff choose whether to get WhatsApp messages about requests they can decide. */
@@ -2183,6 +2504,7 @@ async function pageUsers() {
     const whatsapp = me.whatsapp_on ? h('input', { type: 'checkbox', checked: u.whatsapp }) : null;
     const password = h('input', { type: 'password', autocomplete: 'new-password' });
     const active = h('input', { type: 'checkbox', checked: u.active });
+    const resetTotp = (!isNew && u.totp_enabled) ? h('input', { type: 'checkbox' }) : null;
     const roleBoxes = Object.keys(ROLE_LABELS).map((r) => [r, h('input', { type: 'checkbox', checked: u.roles.includes(r) })]);
     const save = h('button', { class: 'primary', type: 'submit' }, isNew ? 'Add user' : 'Save');
     const form = h('form', { class: 'card' },
@@ -2200,15 +2522,23 @@ async function pageUsers() {
             bookings: ' (approve and manage room bookings)',
             av: ' (equipment, stock and loans)',
           }[r]))),
-        h('p', { class: 'muted small' }, 'Everyone can see the whole console and edit rooms, groups and church events.')),
+        h('p', { class: 'muted small' }, 'Everyone can see bookings and loans, but organiser contacts and private notes only show to the team that manages them. Rooms, groups and church events are shared.')),
       whatsapp ? h('div', { class: 'field' }, h('label', { class: 'check' }, whatsapp,
-        'Message them on WhatsApp about new requests their roles can decide')) : null,
+        'Message them on WhatsApp about new requests their roles can decide (only with their agreement)')) : null,
+      resetTotp ? h('div', { class: 'field' }, h('label', { class: 'check' }, resetTotp,
+        'Reset two-factor authentication (they lost their authenticator; audited)')) : null,
       h('div', { class: 'field' }, h('label', { class: 'check' }, active, 'Account active (untick to block login)')),
       h('div', { class: 'row' }, save, h('button', { type: 'button', onclick: () => editor.replaceChildren() }, 'Cancel'),
         isNew || u.id === me.id ? null : h('span', { class: 'spacer' }),
         isNew || u.id === me.id ? null : h('button', { type: 'button', class: 'danger', onclick: busy(null, async () => {
           if (!confirm(`Delete ${u.display_name}'s account? (Untick "active" instead to keep their name on past decisions.)`)) return;
-          await DEL(`/api/users/${u.id}`);
+          try {
+            await DEL(`/api/users/${u.id}`);
+          } catch (e) {
+            if (e.status !== 403 || !/Step-up/.test(e.message)) throw e;
+            await stepUpPrompt();
+            await DEL(`/api/users/${u.id}`);
+          }
           toast('Deleted');
           route();
         }) }, 'Delete')));
@@ -2218,8 +2548,16 @@ async function pageUsers() {
         active: active.checked, roles: roleBoxes.filter(([, b]) => b.checked).map(([r]) => r),
         // Kept as they are when WhatsApp is off and the fields aren't shown.
         phone: phone ? phone.value : (u.phone || ''), whatsapp: whatsapp ? whatsapp.checked : !!u.whatsapp,
+        reset_totp: !!(resetTotp && resetTotp.checked),
       };
-      if (isNew) await POST('/api/users', body); else await PUT(`/api/users/${u.id}`, body);
+      const saveCall = () => (isNew ? POST('/api/users', body) : PUT(`/api/users/${u.id}`, body));
+      try {
+        await saveCall();
+      } catch (e) {
+        if (e.status !== 403 || !/Step-up/.test(e.message)) throw e;
+        await stepUpPrompt();
+        await saveCall();
+      }
       toast('Saved');
       route();
     }));

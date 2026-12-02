@@ -148,6 +148,16 @@ With no command, runs the server.
   reset-password <username>      Set a staff member's password (read from stdin)
   check-database <file>          Check a database file is undamaged and usable by this
                                  RoomLog (e.g. before importing it); changes nothing
+  privacy retention-run [--dry-run]
+                                 Apply the retention schedule to one church
+                                 (see docs/privacy/retention-schedule.md)
+  privacy purge-trash [--days <n>]
+                                 Delete DATA_DIR/trash copies older than <n> days (default 30)
+  privacy purge-church-copies [--id <n>]
+                                 Delete every replica copy of a church (church exit/erasure);
+                                 use --church <address>, or --id if it was already deleted
+  privacy evidence               Print a deployment evidence report (Markdown, no secrets)
+                                 for docs/privacy/evidence-pack.md; changes nothing
 
 With REPLICA_URL set (continuous copies; also with --church):
 
@@ -251,6 +261,7 @@ pub fn run(mode: &Mode, mut args: Vec<String>) {
             let (db, label) = church_db(mode, church.as_deref(), rep.clone());
             church_command(&cmd, &args[1..], &db, &label);
         }
+        "privacy" => privacy_admin(mode, args.split_off(1), church.as_deref(), rep.clone()),
         "replicate-all" | "snapshots" | "restore" | "restore-drill" => {
             let rep = rep.clone().unwrap_or_else(|| fail(format!("`{cmd}` needs REPLICA_URL")));
             replica_command(mode, &cmd, &args[1..], church.as_deref(), at.as_deref(), &rep);
@@ -452,6 +463,163 @@ fn restore_drills_check_a_copy_without_touching_the_live_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `roomlog privacy …`: retention and copy-purge jobs (docs/privacy/).
+fn privacy_admin(mode: &Mode, mut args: Vec<String>, church: Option<&str>, rep: Option<Arc<Replicator>>) {
+    let dry_run = take_flag(&mut args, "--dry-run");
+    let days = take_opt(&mut args, "--days");
+    let id = take_opt(&mut args, "--id");
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    match sub {
+        "evidence" => print_evidence(mode),
+        "retention-run" => {
+            let (db, label) = church_db(mode, church, rep);
+            let mut conn = db.conn();
+            let out = crate::privacy::run_retention(&mut conn, dry_run).unwrap_or_else(|e| fail(e.to_string()));
+            if !dry_run {
+                crate::privacy::audit_best_effort(&conn, None, "cli", "privacy.retention", "church", None, &out.to_string());
+            }
+            println!("Retention {} for {label}:\n{}", if dry_run { "preview (dry run)" } else { "applied" },
+                     serde_json::to_string_pretty(&out).unwrap_or_default());
+        }
+        "purge-trash" => {
+            let Mode::Multi { data_dir, .. } = mode else {
+                fail("`privacy purge-trash` is for hosting many churches: trash/ only exists with DATA_DIR");
+            };
+            let days: i64 = days.map(|v| v.parse().unwrap_or_else(|_| usage_error("--days needs a number"))).unwrap_or(30);
+            let trash = data_dir.join("trash");
+            let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(u64::try_from(days.max(0)).unwrap_or(30) * 86_400);
+            let mut deleted = 0;
+            if let Ok(entries) = std::fs::read_dir(&trash) {
+                for e in entries.flatten() {
+                    let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t < cutoff);
+                    if old && e.path().extension().is_some_and(|x| x == "db") {
+                        match std::fs::remove_file(e.path()) {
+                            Ok(()) => deleted += 1,
+                            Err(err) => eprintln!("Couldn't delete {}: {err}", e.path().display()),
+                        }
+                    }
+                }
+            }
+            println!("Deleted {deleted} trash {} older than {days} days in {}", if deleted == 1 { "copy" } else { "copies" }, trash.display());
+        }
+        "purge-church-copies" => {
+            let rep = rep.unwrap_or_else(|| fail("`privacy purge-church-copies` needs REPLICA_URL"));
+            let name = match (mode, church, id.as_deref()) {
+                (_, _, Some(n)) => {
+                    let n: i64 = n.parse().unwrap_or_else(|_| usage_error("--id needs a church id number (see church list)"));
+                    crate::tenancy::replica_name(n)
+                }
+                (Mode::Single { .. }, None, None) => SINGLE.to_string(),
+                (Mode::Multi { data_dir, base_domain, max_open, .. }, Some(slug), None) => {
+                    let m = open_multi(data_dir, base_domain, *max_open, None);
+                    let row = m.find(slug).unwrap_or_else(|e| fail(e)).unwrap_or_else(|| {
+                        fail(format!("No church called {slug} (already deleted? use --id <n> with its old id)"))
+                    });
+                    crate::tenancy::replica_name(row.id)
+                }
+                _ => usage_error("Which church? Add --church <address> or --id <n>"),
+            };
+            let n = rep.purge(&name).unwrap_or_else(|e| fail(e));
+            println!("Deleted {n} stored {} of {name} from {}", if n == 1 { "copy" } else { "copies" }, rep.describe());
+        }
+        _ => usage_error("Usage: roomlog privacy retention-run|purge-trash|purge-church-copies|evidence ..."),
+    }
+}
+
+/// Deployment facts for the Phase 4 evidence pack. Environment *presence*
+/// only — never secret values. Read-only: opens no database.
+fn print_evidence(mode: &Mode) {
+    let set = |k: &str| std::env::var(k).is_ok_and(|v| !v.trim().is_empty());
+    let val = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    let mut warnings: Vec<String> = Vec::new();
+    let mut out = String::from("# RoomLog deployment evidence (generated)\n\n");
+    out.push_str(&format!("Generated: {} UTC by `roomlog privacy evidence`. Review before filing; complete `docs/privacy/evidence-pack.md` around it.\n\n", chrono::Utc::now().format("%Y-%m-%d %H:%M")));
+    out.push_str("## Mode and exposure\n\n");
+    match mode {
+        Mode::Single { db_path } => out.push_str(&format!("- Mode: single church, database `{db_path}`\n")),
+        Mode::Multi { data_dir, base_domain, signup, .. } => {
+            out.push_str(&format!("- Mode: many churches, data in `{}`, base domain `{base_domain}`, sign-up {}\n", data_dir.display(), if *signup { "open" } else { "closed" }));
+            if *signup {
+                warnings.push("SIGNUP=open: confirm operator notice + DPA are published (Phase 0 decision 1).".into());
+            }
+        }
+    }
+    out.push_str(&format!("- BIND: {}\n", val("BIND").unwrap_or_else(|| "(default)".into())));
+    out.push_str(&format!("- Session cookie Secure mode: {:?}\n", crate::auth::cookie_secure_from_env()));
+    if crate::auth::cookie_secure_from_env() == crate::auth::CookieSecure::Never {
+        warnings.push("COOKIE_SECURE=never: only acceptable for plain-HTTP LAN testing.".into());
+    }
+    out.push_str("\n## Replication and transfers\n\n");
+    match val("REPLICA_URL") {
+        None => out.push_str("- REPLICA_URL: not set (no continuous copies)\n"),
+        Some(u) if u.starts_with("file://") => out.push_str("- REPLICA_URL: file:// (local/mounted directory — record where it physically lives)\n"),
+        Some(u) if u.starts_with("s3://") => {
+            let region = val("S3_REGION");
+            out.push_str(&format!("- REPLICA_URL: s3:// (bucket/prefix withheld), S3_REGION: {}\n", region.as_deref().unwrap_or("NOT SET — code default us-east-1")));
+            if region.is_none() {
+                warnings.push("S3_REGION unset: copies default to us-east-1 (USA). Pin the region and record the transfer basis.".into());
+            }
+            match val("S3_ENDPOINT") {
+                Some(e) => out.push_str(&format!("- S3_ENDPOINT scheme: {}\n", e.split("://").next().unwrap_or("?"))),
+                None => out.push_str("- S3_ENDPOINT: default AWS endpoint (https)\n"),
+            }
+            out.push_str("- Bucket encryption/SSE, lifecycle, DPA, transfer mechanism: [operator to evidence — not visible from here]\n");
+        }
+        Some(_) => out.push_str("- REPLICA_URL: set (unrecognised scheme — check configuration)\n"),
+    }
+    out.push_str(&format!("- WhatsApp helper configured: {}\n", set("WHATSAPP_HELPER_URL")));
+    if set("WHATSAPP_HELPER_URL") {
+        warnings.push("WhatsApp helper configured: confirm DPIA + Meta transfer position before enabling in church settings.".into());
+    }
+    out.push_str("\n## Cluster and TLS\n\n");
+    out.push_str(&format!("- CLUSTER_KEYS_FILE set (per-node keys): {}\n", set("CLUSTER_KEYS_FILE")));
+    out.push_str(&format!("- CLUSTER_TLS_CERT set: {}, CLUSTER_TLS_CA set (mTLS): {}, CLUSTER_REQUIRE_TLS: {}\n", set("CLUSTER_TLS_CERT"), set("CLUSTER_TLS_CA"), crate::tls::require_tls()));
+    out.push_str(&format!("- CONTROL_URL scheme: {}\n", val("CONTROL_URL").map_or("(not set)".into(), |u| u.split("://").next().unwrap_or("?").to_string())));
+    if val("CONTROL_URL").is_some_and(|u| u.starts_with("http://")) {
+        warnings.push("CONTROL_URL is http://: evidence the private network/VPN, or move to https+mTLS.".into());
+    }
+    if let Ok(Some(files)) = crate::tls::tls_files_from_env() {
+        match crate::tls::load_certs(&files.cert) {
+            Ok(certs) => out.push_str(&format!("- TLS certificate file: {} ({} cert(s) parse OK; expiry: check with openssl)\n", files.cert.display(), certs.len())),
+            Err(e) => warnings.push(format!("TLS certificate does not parse: {e}")),
+        }
+    }
+    out.push_str("\n## Files at rest (observed)\n\n");
+    let mut stat_line = |label: &str, p: &Path| {
+        match std::fs::metadata(p) {
+            Ok(m) => {
+                #[cfg(unix)]
+                let mode_bits = {
+                    use std::os::unix::fs::PermissionsExt;
+                    format!(" mode {:o}", m.permissions().mode() & 0o777)
+                };
+                #[cfg(not(unix))]
+                let mode_bits = String::new();
+                out.push_str(&format!("- {label} `{}`: {} bytes{mode_bits}\n", p.display(), m.len()));
+            }
+            Err(_) => out.push_str(&format!("- {label} `{}`: not present\n", p.display())),
+        }
+    };
+    match mode {
+        Mode::Single { db_path } => stat_line("Database", Path::new(db_path)),
+        Mode::Multi { data_dir, .. } => {
+            stat_line("Data dir", data_dir);
+            stat_line("Control DB", &data_dir.join("control.db"));
+        }
+    }
+    out.push_str("- Code facts: SQLite `secure_delete=ON` on open; DB/backup/export files restricted to 0600, data dirs 0700 (Unix); session tokens hashed; organiser details anonymised by the retention job. Whole-DB encryption is by disk/bucket — evidence it below.\n");
+    out.push_str("- Disk/volume encryption: [operator: attach host evidence, e.g. LUKS/cloud volume encryption screenshot or config]\n");
+    out.push_str("\n## Warnings from this run\n\n");
+    if warnings.is_empty() {
+        out.push_str("- None from automated checks. Manual checklist in evidence-pack.md still applies.\n");
+    } else {
+        for w in &warnings {
+            out.push_str(&format!("- {w}\n"));
+        }
+    }
+    print!("{out}");
+}
+
 /// The database a per-church command acts on.
 fn church_db(mode: &Mode, church: Option<&str>, rep: Option<Arc<Replicator>>) -> (Arc<ChurchDb>, String) {
     match (mode, church) {
@@ -480,6 +648,7 @@ fn church_command(cmd: &str, args: &[String], db: &ChurchDb, label: &str) {
             }
             // A consistent, compacted copy, even while the server is writing.
             conn.execute("VACUUM INTO ?1", [dest]).unwrap_or_else(|e| fail(format!("Backup failed: {e}")));
+            db::restrict_file(Path::new(dest));
             println!("Backed up {label} to {dest}");
         }
         "seed-demo" => match demo::seed(&conn) {

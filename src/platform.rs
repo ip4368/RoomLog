@@ -49,6 +49,14 @@ struct SignupIn {
     time_zone: String,
     #[serde(default)]
     demo: bool,
+    /// Establishment country for the Article 3 record (free text, e.g. "GB").
+    #[serde(default)]
+    country: String,
+    /// The person signing up has read the privacy notice and accepts the
+    /// operator's terms/DPA. Required: hosted sign-up is a contracting step,
+    /// not just a form (see docs/privacy/).
+    #[serde(default)]
+    accept_privacy: bool,
 }
 
 async fn signup(
@@ -62,12 +70,18 @@ async fn signup(
     if !signup_open {
         return Err(ApiError::forbidden("New churches are set up by the administrator of this server"));
     }
+    if !b.accept_privacy {
+        return Err(ApiError::bad(
+            "Please read the privacy notice and tick to accept the terms and data processing agreement",
+        ));
+    }
     // Check everything a person can fix before creating anything.
     let church_name = required(&b.church_name, "Church name")?;
     let address = b.address.trim().to_ascii_lowercase();
     check_slug(&address).map_err(ApiError::bad)?;
     let your_name = required(&b.your_name, "Your name")?;
     let email = clean(&b.email, "Email")?;
+    let country = clean(&b.country, "Country")?;
     db::parse_time_zone(&b.time_zone).map_err(ApiError::bad)?;
     auth::check_new_account(&b.username, &b.password)?;
     if st.store.address_taken(&address)? {
@@ -83,6 +97,8 @@ async fn signup(
     let created = st.store.create_church(&address, &church_name, |conn| {
         auth::insert_user(conn, &b.username, &your_name, &email, &password_hash, &[Role::Admin]).map_err(|e| e.to_string())?;
         db::set_setting(conn, "time_zone", b.time_zone.trim()).map_err(|e| e.to_string())?;
+        db::set_setting(conn, "establishment_country", &country).map_err(|e| e.to_string())?;
+        db::set_setting(conn, "privacy_contact", email.trim()).map_err(|e| e.to_string())?;
         if b.demo {
             demo::seed(conn).map_err(|e| e.to_string())?;
         }

@@ -33,6 +33,9 @@ impl Client {
 
     async fn login(&mut self, username: &str, password: &str) {
         self.ok("POST", "/api/login", Some(json!({"username": username, "password": password}))).await;
+        // Export and staff-account changes need a recent step-up; test
+        // accounts have no second factor, so the password alone confirms.
+        self.call("POST", "/api/me/step-up", Some(json!({"password": password}))).await;
     }
 
     async fn login_admin(&mut self) {
@@ -1082,7 +1085,7 @@ fn multi_server_with_signup(name: &str, signup: bool) -> (Router, std::sync::Arc
         })
         .unwrap();
     }
-    let state = api::AppState::with_store(crate::tenancy::Store::Multi(m), false);
+    let state = api::AppState::with_store(crate::tenancy::Store::Multi(m), crate::auth::CookieSecure::Never);
     let store = state.store.clone();
     (app(state), store, dir)
 }
@@ -1145,6 +1148,7 @@ async fn churches_can_sign_up_on_the_main_domain() {
         json!({
             "church_name": "St Peter's", "address": address, "your_name": "Pat Vicar", "username": "pat",
             "email": "pat@example.org", "password": password, "time_zone": "Europe/London", "demo": true,
+            "country": "GB", "accept_privacy": true,
         })
     };
 
@@ -1428,7 +1432,7 @@ mod whatsapp_flows {
             auth::create_user(&conn, "admin", "Admin", "correct horse", &[Role::Admin]).unwrap();
             let db = Arc::new(ChurchDb::new("", conn));
             let helper = Arc::new(Helper::new(&url, "token", SECRET));
-            let state = api::AppState::with_store(Store::Single(db.clone()), false).with_whatsapp(helper.clone());
+            let state = api::AppState::with_store(Store::Single(db.clone()), crate::auth::CookieSecure::Never).with_whatsapp(helper.clone());
             let mut admin = Client { app: app(state), cookie: None, host: None };
             admin.login_admin().await;
             admin
@@ -1701,7 +1705,7 @@ mod whatsapp_flows {
         let mic = a.ok("POST", "/api/equipment", Some(json!({"name": "SM58"}))).await["id"].as_i64().unwrap();
         a.ok("PUT", "/api/stock", Some(json!({"room_id": hall, "type_id": mic, "quantity": 6}))).await;
         let group = a
-            .ok("POST", "/api/groups", Some(json!({"name": "Sunday Team", "contact_name": "Sam", "contact_phone": "07700 900222"})))
+            .ok("POST", "/api/groups", Some(json!({"name": "Sunday Team", "contact_name": "Sam", "contact_phone": "07700 900222", "whatsapp_ok": true})))
             .await["id"]
             .as_i64()
             .unwrap();
@@ -1832,3 +1836,236 @@ mod whatsapp_flows {
         assert_eq!(s, StatusCode::NOT_FOUND);
     }
 }
+
+// --------------------------------------------------------------- privacy
+
+#[tokio::test]
+async fn privacy_search_export_erase_and_audit() {
+    let mut c = Client::new();
+    c.login_admin().await;
+    let hall = c.ok("POST", "/api/rooms", Some(json!({"name": "Main Hall"}))).await["id"].as_i64().unwrap();
+    let mic = c.ok("POST", "/api/equipment", Some(json!({"name": "SM58"}))).await["id"].as_i64().unwrap();
+    c.ok("PUT", "/api/stock", Some(json!({"room_id": hall, "type_id": mic, "quantity": 2}))).await;
+    // Two different people, one shared first name fragment.
+    let pat = c.ok("POST", "/api/public/requests", Some(json!({
+        "organiser_name": "Pat Example", "email": "pat@example.org", "phone": "07700 900111",
+        "event_name": "Camp", "pickup_at": "2030-01-05T10:00", "return_at": "2030-01-06T10:00",
+        "items": [{"type_id": mic, "quantity": 1}]}))).await;
+    let pat_token = pat["token"].as_str().unwrap().to_string();
+    c.ok("POST", "/api/public/requests", Some(json!({
+        "organiser_name": "Patrick Other", "email": "patrick@example.org",
+        "event_name": "Fete", "pickup_at": "2030-01-05T10:00", "return_at": "2030-01-06T10:00",
+        "items": [{"type_id": mic, "quantity": 1}]}))).await;
+
+    // Privacy tools are admin-only.
+    let mut anon = c.same_system();
+    assert_eq!(anon.call("GET", "/api/privacy/persons?q=pat", None).await.0, StatusCode::UNAUTHORIZED);
+
+    // Search finds both; erasure by email touches only Pat.
+    let found = c.ok("GET", "/api/privacy/persons?q=pat", None).await;
+    assert_eq!(found["loans"].as_array().unwrap().len(), 2);
+    let export = c.ok("GET", "/api/privacy/persons/export?email=pat%40example.org", None).await;
+    assert_eq!(export["counts"]["loans"], 1);
+    assert_eq!(export["loans"][0]["organiser_name"], "Pat Example");
+    assert!(export.to_string().contains("admin_notes"), "export schema includes staff notes for review");
+
+    let erased = c.ok("POST", "/api/privacy/persons/erase", Some(json!({"email": "pat@example.org", "mode": "anonymise"}))).await;
+    assert_eq!(erased["loans_anonymised"], 1);
+    // Old status link is dead (token rotated); Patrick is untouched.
+    assert_eq!(c.call("GET", &format!("/api/public/requests/{pat_token}"), None).await.0, StatusCode::NOT_FOUND);
+    let after = c.ok("GET", "/api/privacy/persons/export?email=patrick%40example.org", None).await;
+    assert_eq!(after["loans"][0]["organiser_name"], "Patrick Other");
+    let loans = c.ok("GET", "/api/loans?status=all", None).await;
+    assert!(loans.as_array().unwrap().iter().any(|l| l["organiser_name"] == "[erased]"));
+
+    // Rights-request log + audit trail recorded the privacy actions.
+    let req = c.ok("POST", "/api/privacy/requests", Some(json!({"kind": "erasure", "subject_label": "Pat (email on file)"}))).await;
+    c.ok("PATCH", &format!("/api/privacy/requests/{}", req["id"]), Some(json!({"status": "done"}))).await;
+    let audit = c.ok("GET", "/api/privacy/audit?limit=50", None).await;
+    let actions: Vec<&str> = audit.as_array().unwrap().iter().filter_map(|r| r["action"].as_str()).collect();
+    assert!(actions.contains(&"privacy.erase"), "{actions:?}");
+    assert!(actions.contains(&"privacy.export"), "{actions:?}");
+    assert!(actions.contains(&"auth.login"), "{actions:?}");
+    // Audit details never carry the person's email.
+    assert!(!audit.to_string().contains("pat@example.org"));
+}
+
+#[tokio::test]
+async fn privacy_rectify_restrict_withdraw_and_retention() {
+    let mut c = Client::new();
+    c.login_admin().await;
+    let hall = c.ok("POST", "/api/rooms", Some(json!({"name": "Hall"}))).await["id"].as_i64().unwrap();
+    let mic = c.ok("POST", "/api/equipment", Some(json!({"name": "Mic"}))).await["id"].as_i64().unwrap();
+    c.ok("PUT", "/api/stock", Some(json!({"room_id": hall, "type_id": mic, "quantity": 2}))).await;
+    let created = c.ok("POST", "/api/public/requests", Some(json!({
+        "organiser_name": "Pat", "email": "wrong@example.org", "phone": "07700 900111",
+        "event_name": "Camp", "pickup_at": "2030-01-05T10:00", "return_at": "2030-01-06T10:00",
+        "items": [{"type_id": mic, "quantity": 1}]}))).await;
+    let token = created["token"].as_str().unwrap().to_string();
+    let loan_id = c.ok("GET", "/api/loans?status=pending", None).await[0]["id"].as_i64().unwrap();
+
+    // Rectify the wrong email (Article 16) at any status.
+    c.ok("PATCH", &format!("/api/loans/{loan_id}"), Some(json!({"email": "right@example.org"}))).await;
+    assert_eq!(c.ok("GET", &format!("/api/loans/{loan_id}"), None).await["loan"]["email"], "right@example.org");
+
+    // Restrict, then lift.
+    let r = c.ok("POST", "/api/privacy/persons/restrict", Some(json!({"email": "right@example.org", "restricted": true}))).await;
+    assert_eq!(r["restricted_records"], 1);
+    assert_eq!(c.ok("GET", &format!("/api/loans/{loan_id}"), None).await["loan"]["restricted"], true);
+    c.ok("POST", "/api/privacy/persons/restrict", Some(json!({"email": "right@example.org", "restricted": false}))).await;
+
+    // Organiser withdraws WhatsApp consent without cancelling.
+    c.ok("POST", &format!("/api/public/requests/{token}/preferences"), Some(json!({"whatsapp_updates": true}))).await;
+    assert_eq!(c.ok("GET", &format!("/api/loans/{loan_id}"), None).await["loan"]["whatsapp_updates"], true);
+    c.ok("POST", &format!("/api/public/requests/{token}/preferences"), Some(json!({"whatsapp_updates": false}))).await;
+    let status = c.ok("GET", &format!("/api/public/requests/{token}"), None).await;
+    assert_eq!(status["status"], "pending", "withdrawal did not cancel");
+    assert_eq!(status["whatsapp_updates"], false);
+
+    // Retention dry-run changes nothing; a real run still leaves open requests alone.
+    let dry = c.ok("POST", "/api/privacy/retention/run", Some(json!({"dry_run": true}))).await;
+    assert_eq!(dry["loans_anonymised"], 0);
+    let run = c.ok("POST", "/api/privacy/retention/run", Some(json!({"dry_run": false}))).await;
+    assert_eq!(run["loans_anonymised"], 0, "open loans are never auto-anonymised");
+}
+
+#[tokio::test]
+async fn privacy_private_events_and_equipment_notes() {
+    let mut c = Client::new();
+    c.login_admin().await;
+    let hall = c.ok("POST", "/api/rooms", Some(json!({"name": "Main Hall"}))).await["id"].as_i64().unwrap();
+    let sunday = next_sunday();
+    // A youth event marked private must not leak its title publicly.
+    c.ok("POST", "/api/events", Some(json!({
+        "title": "Youth Group", "room_id": hall, "group_id": null,
+        "start_date": sunday.format("%Y-%m-%d").to_string(), "start_time": "18:00",
+        "duration_minutes": 120, "recurrence": "weekly", "is_private": true, "needs": []}))).await;
+    c.ok("POST", "/api/events", Some(json!({
+        "title": "Morning Service", "room_id": hall, "group_id": null,
+        "start_date": sunday.format("%Y-%m-%d").to_string(), "start_time": "09:00",
+        "duration_minutes": 120, "recurrence": "weekly", "needs": []}))).await;
+    let avail = c.ok("GET", &format!("/api/public/availability?from={}&days=7", sunday.format("%Y-%m-%d")), None).await;
+    let titles: Vec<&str> = avail["busy"].as_array().unwrap().iter().filter_map(|b| b["title"].as_str()).collect();
+    assert!(titles.contains(&"Morning Service"), "{titles:?}");
+    assert!(!titles.contains(&"Youth Group"), "private event leaked: {titles:?}");
+    assert!(titles.contains(&"Booked"), "{titles:?}");
+
+    // Staff equipment notes stay private; only the public description shows.
+    c.ok("POST", "/api/equipment", Some(json!({
+        "name": "Secret Mic", "notes": "door code 1234", "public_notes": "Dynamic, with clip", "lendable": true}))).await;
+    let mic_id = c.ok("GET", "/api/equipment", None).await.as_array().unwrap()[0]["id"].as_i64().unwrap();
+    c.ok("PUT", "/api/stock", Some(json!({"room_id": hall, "type_id": mic_id, "quantity": 1}))).await;
+    let catalog = c.ok("GET", "/api/public/catalog", None).await;
+    assert!(catalog.to_string().contains("Dynamic, with clip"));
+    assert!(!catalog.to_string().contains("door code"), "staff notes leaked publicly");
+}
+
+#[tokio::test]
+async fn privacy_cross_role_contacts_are_redacted() {
+    let mut admin = Client::new();
+    admin.login_admin().await;
+    let hall = admin.ok("POST", "/api/rooms", Some(json!({"name": "Hall"}))).await["id"].as_i64().unwrap();
+    let mic = admin.ok("POST", "/api/equipment", Some(json!({"name": "Mic"}))).await["id"].as_i64().unwrap();
+    admin.ok("PUT", "/api/stock", Some(json!({"room_id": hall, "type_id": mic, "quantity": 2}))).await;
+    admin.ok("POST", "/api/users", Some(json!({"username": "office", "display_name": "Olive", "roles": ["bookings"], "password": "office-pass"}))).await;
+    admin.ok("POST", "/api/public/requests", Some(json!({
+        "organiser_name": "Pat", "email": "pat@example.org", "phone": "07700 900111",
+        "event_name": "Camp", "pickup_at": "2030-01-05T10:00", "return_at": "2030-01-06T10:00",
+        "items": [{"type_id": mic, "quantity": 1}]}))).await;
+    let loan_id = admin.ok("GET", "/api/loans?status=pending", None).await[0]["id"].as_i64().unwrap();
+    // Admin (implies AV) sees contacts; bookings-only staff do not.
+    assert_eq!(admin.ok("GET", &format!("/api/loans/{loan_id}"), None).await["loan"]["email"], "pat@example.org");
+    let mut office = admin.same_system();
+    office.login("office", "office-pass").await;
+    let seen = office.ok("GET", &format!("/api/loans/{loan_id}"), None).await;
+    assert_eq!(seen["loan"]["email"], "", "bookings staff must not see loan organiser email");
+    assert_eq!(seen["loan"]["phone"], "");
+    assert_eq!(seen["loan"]["token"], "");
+}
+
+#[tokio::test]
+async fn mfa_totp_login_step_up_and_recovery() {
+    let mut c = Client::new();
+    c.login_admin().await;
+
+    // Export needs a fresh step-up: a bare login (no helper step-up) is refused.
+    let mut bare = c.same_system();
+    bare.ok("POST", "/api/login", Some(json!({"username": "admin", "password": "correct horse"}))).await;
+    assert_eq!(bare.call("GET", "/api/export", None).await.0, StatusCode::FORBIDDEN);
+    bare.ok("POST", "/api/me/step-up", Some(json!({"password": "correct horse"}))).await;
+    assert_eq!(bare.call("GET", "/api/export", None).await.0, StatusCode::OK);
+    assert_eq!(
+        bare.call("POST", "/api/me/step-up", Some(json!({"password": "wrong"}))).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Enrol: setup, confirm with a real TOTP code, keep the recovery codes.
+    let setup = c.ok("POST", "/api/me/totp/setup", Some(json!({}))).await;
+    let secret = setup["secret"].as_str().unwrap().to_string();
+    assert!(setup["otpauth_url"].as_str().unwrap().starts_with("otpauth://totp/"));
+    let code_now = |secret: &str| {
+        let raw = crate::totp::base32_decode(secret).unwrap();
+        crate::totp::totp(&raw, chrono::Utc::now().timestamp())
+    };
+    let confirmed = c.ok("POST", "/api/me/totp/confirm", Some(json!({"code": code_now(&secret)}))).await;
+    let recovery: Vec<String> =
+        confirmed["recovery_codes"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    assert_eq!(recovery.len(), 8);
+    assert_eq!(c.ok("GET", "/api/me", None).await["totp_enabled"], true);
+
+    // Login now stops at the challenge; wrong code fails, right code logs in
+    // (and counts as stepped up, so export works immediately).
+    c.ok("POST", "/api/logout", None).await;
+    let mut fresh = c.same_system();
+    let challenge = fresh.ok("POST", "/api/login", Some(json!({"username": "admin", "password": "correct horse"}))).await;
+    assert_eq!(challenge["mfa_required"], true);
+    let mfa_token = challenge["mfa_token"].as_str().unwrap().to_string();
+    assert_eq!(
+        fresh.call("POST", "/api/login/mfa", Some(json!({"mfa_token": mfa_token, "code": "000000"}))).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    fresh.ok("POST", "/api/login/mfa", Some(json!({"mfa_token": mfa_token, "code": code_now(&secret)}))).await;
+    assert_eq!(fresh.call("GET", "/api/export", None).await.0, StatusCode::OK, "fresh MFA login is stepped up");
+
+    // A recovery code works once, then never again.
+    fresh.ok("POST", "/api/logout", None).await;
+    let mut again = c.same_system();
+    let ch2 = again.ok("POST", "/api/login", Some(json!({"username": "admin", "password": "correct horse"}))).await;
+    again.ok("POST", "/api/login/mfa", Some(json!({"mfa_token": ch2["mfa_token"], "code": recovery[0]}))).await;
+    again.ok("POST", "/api/logout", None).await;
+    let mut third = c.same_system();
+    let ch3 = third.ok("POST", "/api/login", Some(json!({"username": "admin", "password": "correct horse"}))).await;
+    assert_eq!(
+        third.call("POST", "/api/login/mfa", Some(json!({"mfa_token": ch3["mfa_token"], "code": recovery[0]}))).await.0,
+        StatusCode::UNAUTHORIZED,
+        "recovery codes are single-use"
+    );
+    // Step-up for an enrolled account needs the code too (recovery won't do).
+    third.ok("POST", "/api/login/mfa", Some(json!({"mfa_token": ch3["mfa_token"], "code": code_now(&secret)}))).await;
+    assert_eq!(
+        third.call("POST", "/api/me/step-up", Some(json!({"password": "correct horse"}))).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    third.ok("POST", "/api/me/step-up", Some(json!({"password": "correct horse", "code": code_now(&secret)}))).await;
+}
+
+#[test]
+fn at_rest_secure_delete_and_owner_only_files() {
+    let conn = db::open(":memory:").unwrap();
+    let secure_delete: i64 = conn.query_row("PRAGMA secure_delete", [], |r| r.get(0)).unwrap();
+    assert_eq!(secure_delete, 1, "deleted content is zeroed, not just unlinked");
+    drop(conn);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("roomlog-atrest-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let conn = db::open(path.to_str().unwrap()).unwrap();
+        conn.execute("INSERT INTO rooms(name) VALUES ('Hall')", []).unwrap();
+        drop(conn);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "database files are owner-only, got {mode:o}");
+        remove_db(&path);
+    }
+}
+
