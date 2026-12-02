@@ -2637,3 +2637,272 @@ mod whatsapp_flows {
         assert_eq!(s, StatusCode::NOT_FOUND);
     }
 }
+
+// ------------------------------------------------- WhatsApp Business Platform
+
+mod whatsapp_cloud_flows {
+    use std::sync::{Arc, Mutex};
+
+    use axum::Json;
+    use axum::extract::State;
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+    use hmac::{Hmac, KeyInit, Mac};
+    use serde_json::{Value, json};
+    use sha2::Sha256;
+
+    use super::{Client, at, next_sunday};
+    use crate::auth::{self, Role};
+    use crate::tenancy::{ChurchDb, Store};
+    use crate::whatsapp::{self, Provider};
+    use crate::{api, app, db};
+
+    const PHONE_NUMBER_ID: &str = "106540352242922";
+    const APP_SECRET: &str = "test-app-secret-0123456789";
+    const VERIFY_TOKEN: &str = "test-verify-token-123";
+
+    /// Stands in for Meta's Graph API: records the messages RoomLog sends.
+    #[derive(Clone, Default)]
+    struct FakeGraph {
+        sent: Arc<Mutex<Vec<Value>>>,
+        /// Answer every send with this instead.
+        fail_with: Arc<Mutex<Option<(u16, Value)>>>,
+    }
+
+    async fn fake_send(State(f): State<FakeGraph>, Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
+        if let Some((code, err)) = f.fail_with.lock().unwrap().clone() {
+            return (StatusCode::from_u16(code).unwrap(), Json(err));
+        }
+        let mut sent = f.sent.lock().unwrap();
+        let id = format!("wamid.{}", sent.len() + 1);
+        let to = body["to"].clone();
+        let mut body = body;
+        body["id"] = json!(id);
+        sent.push(body);
+        (StatusCode::OK, Json(json!({ "messaging_product": "whatsapp", "contacts": [{ "input": to, "wa_id": to }], "messages": [{ "id": id }] })))
+    }
+
+    async fn fake_number() -> Json<Value> {
+        Json(json!({ "display_phone_number": "+44 7700 900000", "verified_name": "St Mary's", "quality_rating": "GREEN", "id": PHONE_NUMBER_ID }))
+    }
+
+    struct System {
+        admin: Client,
+        db: Arc<ChurchDb>,
+        provider: Arc<dyn Provider>,
+        fake: FakeGraph,
+    }
+
+    impl System {
+        async fn new() -> System {
+            whatsapp::ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+            let fake = FakeGraph::default();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let router = axum::Router::new()
+                .route(&format!("/v23.0/{PHONE_NUMBER_ID}/messages"), post(fake_send))
+                .route(&format!("/v23.0/{PHONE_NUMBER_ID}"), get(fake_number))
+                .with_state(fake.clone());
+            tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+            // Set up as an operator would, through the environment's settings.
+            let vars = [
+                ("WHATSAPP_PROVIDER", "cloud"),
+                ("WHATSAPP_CLOUD_PHONE_NUMBER_ID", PHONE_NUMBER_ID),
+                ("WHATSAPP_CLOUD_ACCESS_TOKEN", "EAAG-test-token"),
+                ("WHATSAPP_CLOUD_APP_SECRET", APP_SECRET),
+                ("WHATSAPP_CLOUD_VERIFY_TOKEN", VERIFY_TOKEN),
+                ("WHATSAPP_CLOUD_API_URL", url.as_str()),
+            ];
+            let provider = whatsapp::provider::from_vars(|k| vars.iter().find(|(name, _)| *name == k).map(|(_, v)| v.to_string()))
+                .unwrap()
+                .unwrap();
+
+            let conn = db::open(":memory:").unwrap();
+            auth::create_user(&conn, "admin", "Admin", "correct horse", &[Role::Admin]).unwrap();
+            let db = Arc::new(ChurchDb::new("", conn));
+            let state = api::AppState::with_store(Store::Single(db.clone()), false).with_whatsapp(provider.clone());
+            let mut admin = Client { app: app(state), cookie: None, host: None };
+            admin.login_admin().await;
+            admin
+                .ok(
+                    "PUT",
+                    "/api/whatsapp/settings",
+                    Some(json!({"enabled": true, "notify_bookings": true, "notify_loans": true, "organiser_updates": true,
+                                "country_code": "44", "public_url": "https://rooms.example.org"})),
+                )
+                .await;
+            System { admin, db, provider, fake }
+        }
+
+        async fn deliver(&self) -> Vec<Value> {
+            let before = self.fake.sent.lock().unwrap().len();
+            let (db, provider) = (self.db.clone(), self.provider.clone());
+            tokio::task::spawn_blocking(move || whatsapp::send_due(&db, provider.as_ref())).await.unwrap();
+            self.fake.sent.lock().unwrap()[before..].to_vec()
+        }
+
+        /// Meta calling the webhook, signed with the app secret.
+        async fn webhook(&mut self, value: Value, secret: &str) -> StatusCode {
+            let body = json!({ "object": "whatsapp_business_account",
+                               "entry": [{ "id": "WABA-ID", "changes": [{ "field": "messages", "value": value }] }] });
+            let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+            mac.update(body.to_string().as_bytes());
+            let sig: String = mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect();
+            let mut anon = self.admin.same_system();
+            let (s, _, _) = anon.call_with("POST", "/api/whatsapp/events", Some(body), &[("x-hub-signature-256", &format!("sha256={sig}"))]).await;
+            s
+        }
+
+        /// Someone pressing a button under the question `question_id`.
+        async fn press(&mut self, from: &str, question_id: &str, payload: &str) -> StatusCode {
+            self.webhook(
+                json!({
+                    "messaging_product": "whatsapp",
+                    "metadata": { "display_phone_number": "447700900000", "phone_number_id": PHONE_NUMBER_ID },
+                    "contacts": [{ "profile": { "name": "Olive" }, "wa_id": from }],
+                    "messages": [{ "from": from, "id": format!("wamid.in.{payload}"), "timestamp": "1800000000", "type": "button",
+                                   "context": { "from": "447700900000", "id": question_id },
+                                   "button": { "payload": payload, "text": "Yes" } }]
+                }),
+                APP_SECRET,
+            )
+            .await
+        }
+
+        async fn booking_status(&mut self) -> Value {
+            self.admin.ok("GET", "/api/bookings/1", None).await["booking"]["status"].clone()
+        }
+    }
+
+    fn template_text(m: &Value) -> &str {
+        m["template"]["components"][0]["parameters"][0]["text"].as_str().unwrap()
+    }
+
+    #[tokio::test]
+    async fn templates_start_conversations_and_buttons_decide() {
+        let mut sys = System::new().await;
+        sys.admin
+            .ok("POST", "/api/users", Some(json!({"username": "office", "display_name": "Olive Office", "roles": ["bookings"],
+                                                  "password": "password1", "phone": "07700 900111", "whatsapp": true})))
+            .await;
+        let hall = sys.admin.ok("POST", "/api/rooms", Some(json!({"name": "Main Hall"}))).await["id"].as_i64().unwrap();
+        let tuesday = next_sunday() + chrono::Duration::days(2);
+        let mut public = sys.admin.same_system();
+        public
+            .ok(
+                "POST",
+                "/api/public/bookings",
+                Some(json!({"room_id": hall, "title": "Choir practice", "organiser_name": "Casey", "phone": "07700 900999",
+                            "whatsapp_updates": true, "start_at": at(tuesday, "19:00"), "end_at": at(tuesday, "21:00")})),
+            )
+            .await;
+
+        // Olive hasn't written to the number: both messages are templates.
+        let sent = sys.deliver().await;
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(sent.iter().all(|m| m["to"] == "447700900111" && m["type"] == "template"), "{sent:?}");
+        assert_eq!(sent[0]["template"]["name"], "roomlog_message");
+        let summary = template_text(&sent[0]);
+        assert!(summary.contains("New room booking request #1") && !summary.contains('\n'), "{summary}");
+        assert!(summary.ends_with("https://rooms.example.org/admin/bookings/1"), "{summary}");
+        let question = &sent[1];
+        assert_eq!(question["template"]["name"], "roomlog_question");
+        assert_eq!(question["template"]["components"][1]["parameters"][0]["payload"], "outbox:2|Approve");
+        assert_eq!(question["template"]["components"][2]["parameters"][0]["payload"], "outbox:2|Decline");
+        let question_id = question["id"].as_str().unwrap().to_string();
+
+        // Not signed with the app secret; pressed by someone else; an answer the question
+        // didn't offer: none of them decide anything.
+        let value = json!({ "metadata": { "phone_number_id": PHONE_NUMBER_ID },
+                            "messages": [{ "from": "447700900111", "type": "button", "context": { "id": question_id },
+                                           "button": { "payload": "outbox:2|Approve" } }] });
+        assert_eq!(sys.webhook(value, "not-the-app-secret-at-all").await, StatusCode::UNAUTHORIZED);
+        assert_eq!(sys.press("447700900555", &question_id, "outbox:2|Approve").await, StatusCode::OK);
+        assert_eq!(sys.press("447700900111", &question_id, "outbox:2|Yes, that's fine").await, StatusCode::OK);
+        assert_eq!(sys.booking_status().await, "pending");
+
+        assert_eq!(sys.press("447700900111", &question_id, "outbox:2|Approve").await, StatusCode::OK);
+        let b = sys.admin.ok("GET", "/api/bookings/1", None).await;
+        assert_eq!(b["booking"]["status"], "approved");
+        assert_eq!(b["booking"]["decided_by"], "Olive Office (WhatsApp)");
+
+        // Olive just wrote (by pressing), so her confirmation is a plain message; the organiser
+        // hasn't, so theirs is a template.
+        let sent = sys.deliver().await;
+        let to_olive: Vec<_> = sent.iter().filter(|m| m["to"] == "447700900111").collect();
+        assert_eq!(to_olive.len(), 1, "{sent:?}");
+        assert_eq!(to_olive[0]["type"], "text");
+        assert!(to_olive[0]["text"]["body"].as_str().unwrap().starts_with("✅ Approved booking #1"));
+        let to_casey: Vec<_> = sent.iter().filter(|m| m["to"] == "447700900999").collect();
+        assert_eq!(to_casey[0]["template"]["name"], "roomlog_message");
+        assert!(template_text(to_casey[0]).contains("is approved"));
+
+        // Meta delivers each call until RoomLog confirms it: a repeat changes nothing.
+        assert_eq!(sys.press("447700900111", &question_id, "outbox:2|Approve").await, StatusCode::OK);
+        assert!(sys.deliver().await.is_empty());
+
+        // WhatsApp couldn't deliver the organiser's update after all.
+        let casey_id = to_casey[0]["id"].as_str().unwrap().to_string();
+        let failed = json!({ "metadata": { "phone_number_id": PHONE_NUMBER_ID },
+                             "statuses": [{ "id": casey_id, "status": "failed", "recipient_id": "447700900999",
+                                            "errors": [{ "code": 131026, "title": "Message undeliverable" }] }] });
+        assert_eq!(sys.webhook(failed, APP_SECRET).await, StatusCode::OK);
+        let o = sys.admin.ok("GET", "/api/whatsapp", None).await;
+        assert_eq!(o["failed"], 1, "{o}");
+        let row = o["recent"].as_array().unwrap().iter().find(|m| m["to_phone"] == "+447700900999").unwrap();
+        assert_eq!(row["status"], "failed");
+        assert!(row["last_error"].as_str().unwrap().starts_with("Not delivered"), "{row}");
+    }
+
+    #[tokio::test]
+    async fn settings_show_the_business_number_and_meta_can_check_the_webhook() {
+        let mut sys = System::new().await;
+        let o = sys.admin.ok("GET", "/api/whatsapp", None).await;
+        assert_eq!(o["provider"]["kind"], "cloud");
+        assert_eq!(o["provider"]["can_link"], false);
+        assert_eq!(o["provider"]["details"]["question_template"], "roomlog_question");
+        assert_eq!(o["connection"]["ok"], true, "{o}");
+        assert_eq!(o["connection"]["verified_name"], "St Mary's");
+        assert_eq!(o["connection"]["phone"], "447700900000");
+        // There's no number to link by scanning a code.
+        let (s, _) = sys.admin.call("GET", "/api/whatsapp/qr", None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+
+        let mut meta = sys.admin.same_system();
+        let check = |token: &str| format!("/api/whatsapp/events?hub.mode=subscribe&hub.verify_token={token}&hub.challenge=1158201444");
+        let (s, challenge) = meta.call("GET", &check(VERIFY_TOKEN), None).await;
+        assert_eq!((s, challenge), (StatusCode::OK, json!(1158201444)));
+        let (s, _) = meta.call("GET", &check("a-guess"), None).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn a_missing_template_fails_at_once_and_rate_limits_wait() {
+        let mut sys = System::new().await;
+        sys.admin.ok("PUT", "/api/me/whatsapp", Some(json!({"phone": "07700 900555", "whatsapp": true}))).await;
+
+        *sys.fake.fail_with.lock().unwrap() =
+            Some((400, json!({ "error": { "message": "(#130429) Rate limit hit", "code": 130429 } })));
+        sys.admin.ok("POST", "/api/whatsapp/test", None).await;
+        assert!(sys.deliver().await.is_empty());
+        let o = sys.admin.ok("GET", "/api/whatsapp", None).await;
+        assert_eq!((o["pending"].as_i64(), o["failed"].as_i64()), (Some(1), Some(0)), "kept for later: {o}");
+
+        *sys.fake.fail_with.lock().unwrap() = Some((
+            404,
+            json!({ "error": { "message": "(#132001) Template name does not exist in the translation", "code": 132001 } }),
+        ));
+        sys.db.conn().execute("UPDATE whatsapp_outbox SET next_attempt_at = '2000-01-01T00:00:00'", []).unwrap();
+        sys.deliver().await;
+        let o = sys.admin.ok("GET", "/api/whatsapp", None).await;
+        assert_eq!(o["failed"], 1, "{o}");
+        assert!(o["recent"][0]["last_error"].as_str().unwrap().contains("WHATSAPP_CLOUD_TEMPLATE"), "{o}");
+
+        *sys.fake.fail_with.lock().unwrap() = None;
+        sys.admin.ok("POST", "/api/whatsapp/retry", Some(json!({}))).await;
+        let sent = sys.deliver().await;
+        assert_eq!(sent[0]["to"], "447700900555");
+        assert!(template_text(&sent[0]).contains("WhatsApp messages are working"));
+    }
+}

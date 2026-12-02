@@ -94,6 +94,9 @@ pub fn parse_event(ev: &Value) -> Event {
             sender_phone: text("sender_phone"),
             sender_name: text("sender_name"),
             in_group: ev["is_group"].as_bool().unwrap_or(false),
+            // The helper may not know the number (WhatsApp hides it behind an anonymous id),
+            // but a poll goes to one person's private chat, so only they can vote.
+            sender_checked: false,
         }),
         "connected" => Event::Connected,
         "logged_out" => Event::LoggedOut,
@@ -197,6 +200,7 @@ mod tests {
                 sender_phone: "447700900111".into(),
                 sender_name: "Olive".into(),
                 in_group: false,
+                sender_checked: false,
             })
         );
         let withdrawn = parse_event(&json!({"type": "poll_vote", "poll_id": "P1", "options": []}));

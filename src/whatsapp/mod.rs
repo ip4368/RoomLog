@@ -1,8 +1,10 @@
 //! WhatsApp notifications and approvals.
 //!
-//! RoomLog reaches WhatsApp through a [`Provider`] (see `provider.rs`): today the unofficial
-//! helper (`whatsapp-helper/`), which can get the number banned. This module doesn't depend
-//! on the provider. Nothing here is essential: every decision can still be made in the app. The feature is only offered when RoomLog hosts a single church:
+//! RoomLog reaches WhatsApp through a [`Provider`], chosen by the server's operator (see
+//! `provider.rs`): the unofficial helper (`whatsapp-helper/`, free, but the number can be
+//! banned) or Meta's official WhatsApp Business Platform (Cloud API, paid per template
+//! message). This module is the same for both. Nothing here is essential: every decision can
+//! still be made in the app. The feature is only offered when RoomLog hosts a single church:
 //! messages would otherwise come from one number for every church (and one banned number
 //! would silence them all), and church admins must not be able to point the server at
 //! arbitrary addresses.
@@ -10,8 +12,8 @@
 //! What it does:
 //! * New requests from the public forms go to staff who opted in: those with
 //!   the bookings role for rooms, the AV role for loans. When the request can
-//!   simply be approved, they get a question ("Approve" / "Decline" poll);
-//!   otherwise a message with a link. A vote runs exactly the same
+//!   simply be approved, they get a question ("Approve" / "Decline": a poll, or
+//!   buttons); otherwise a message with a link. A vote runs exactly the same
 //!   checks as the app.
 //! * Organisers who ask for it hear when their request is decided.
 //! * AV staff can ask a regular group's contact, with a Yes/No question, to manage
@@ -20,8 +22,9 @@
 //! Messages are written to `whatsapp_outbox` in the same transaction as the
 //! change that caused them, and a background task hands them to the provider,
 //! retrying while it's down. Answers come back to `POST /api/whatsapp/events`,
-//! signed by the helper.
+//! signed by the helper or by Meta.
 
+mod cloud;
 mod helper;
 pub mod provider;
 
@@ -30,7 +33,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration as StdDuration;
 
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -71,6 +74,9 @@ const GIVE_UP_AFTER_HOURS: i64 = 24;
 /// Sent and failed messages are kept this long (for the list in Settings, and
 /// so late votes on old polls are still recognised).
 const KEEP_DAYS: i64 = 90;
+/// Someone who answered a question this recently can get free-form messages from the Cloud
+/// API: WhatsApp's customer service window is 24 hours, less a margin for a slow queue.
+const WINDOW_HOURS: i64 = 23;
 
 pub(crate) fn from_hex(s: &str) -> Option<Vec<u8>> {
     if !s.len().is_multiple_of(2) {
@@ -447,6 +453,7 @@ struct Queued {
     options: Option<Vec<String>>,
     attempts: i64,
     created_at: NaiveDateTime,
+    recently_heard_from: bool,
 }
 
 /// Sends everything that's due. Blocking: the database lock is only held
@@ -473,6 +480,7 @@ pub fn send_due(db: &ChurchDb, provider: &dyn Provider) {
                 body: &m.body,
                 options: m.options.as_deref(),
                 reference: &reference,
+                recently_heard_from: m.recently_heard_from,
             });
             let conn = db.conn();
             if let Err(e) = record(&conn, &m, result) {
@@ -492,11 +500,16 @@ fn due(conn: &Connection) -> rusqlite::Result<Vec<Queued>> {
     if !flag(conn, "whatsapp_enabled", false)? {
         return Ok(vec![]);
     }
+    // An answer to one of our questions is a message from them: it opens WhatsApp's
+    // customer service window (which only the Cloud API cares about).
     let mut stmt = conn.prepare(
-        "SELECT id, to_phone, body, options, attempts, created_at FROM whatsapp_outbox
+        "SELECT id, to_phone, body, options, attempts, created_at,
+                EXISTS (SELECT 1 FROM whatsapp_outbox a WHERE a.to_phone = o.to_phone AND a.answered_at > ?2)
+         FROM whatsapp_outbox o
          WHERE status = 'pending' AND next_attempt_at <= ?1 ORDER BY id LIMIT 20",
     )?;
-    let rows = stmt.query_map([fmt_dt(utc_now())], |r| {
+    let now = utc_now();
+    let rows = stmt.query_map(params![fmt_dt(now), fmt_dt(now - Duration::hours(WINDOW_HOURS))], |r| {
         Ok(Queued {
             id: r.get(0)?,
             to: r.get(1)?,
@@ -504,6 +517,7 @@ fn due(conn: &Connection) -> rusqlite::Result<Vec<Queued>> {
             options: r.get::<_, Option<String>>(3)?.and_then(|o| serde_json::from_str(&o).ok()),
             attempts: r.get(4)?,
             created_at: parse_dt(&r.get::<_, String>(5)?).unwrap_or_default(),
+            recently_heard_from: r.get(6)?,
         })
     })?;
     rows.collect()
@@ -548,7 +562,7 @@ fn record(conn: &Connection, m: &Queued, result: Result<Sent, SendError>) -> rus
 
 // ------------------------------------------------------------------ events
 
-/// `POST /api/whatsapp/events`: what the helper heard back.
+/// `POST /api/whatsapp/events`: what WhatsApp (or the helper) heard back.
 async fn events(State(st): State<AppState>, church: Church, headers: HeaderMap, body: Bytes) -> Response {
     let Some(provider) = &st.whatsapp else {
         return ApiError::not_found().into_response();
@@ -563,8 +577,8 @@ async fn events(State(st): State<AppState>, church: Church, headers: HeaderMap, 
     };
     let mut conn = church.conn();
     for ev in &evs {
-        // Only our own failures: the helper will try again, and handling an event
-        // twice is harmless.
+        // Only our own failures: the helper or Meta will try again, and handling an
+        // event twice is harmless.
         if let Err(e) = handle_event(&mut conn, ev) {
             tracing::error!("handling a WhatsApp event: {e}");
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response();
@@ -573,8 +587,32 @@ async fn events(State(st): State<AppState>, church: Church, headers: HeaderMap, 
     Json(json!({ "ok": true })).into_response()
 }
 
-/// Acts on one event. Each can arrive more than once (the helper delivers until RoomLog
-/// confirms), so handling it again must change nothing.
+#[derive(Deserialize)]
+struct Subscribe {
+    #[serde(rename = "hub.mode", default)]
+    mode: String,
+    #[serde(rename = "hub.verify_token", default)]
+    verify_token: String,
+    #[serde(rename = "hub.challenge", default)]
+    challenge: String,
+}
+
+/// `GET /api/whatsapp/events`: Meta checking the webhook before it sends anything.
+async fn subscribe(State(st): State<AppState>, Query(q): Query<Subscribe>) -> Response {
+    let Some(provider) = &st.whatsapp else {
+        return ApiError::not_found().into_response();
+    };
+    match provider.confirm_subscription(&q.mode, &q.verify_token, &q.challenge) {
+        Some(challenge) => ([(header::CONTENT_TYPE, "text/plain")], challenge).into_response(),
+        None => {
+            tracing::warn!("refused a WhatsApp webhook check: wrong verify token");
+            ApiError::forbidden("Wrong verify token").into_response()
+        }
+    }
+}
+
+/// Acts on one event. Each can arrive more than once (the helper and Meta both deliver until
+/// RoomLog confirms), so handling it again must change nothing.
 pub fn handle_event(conn: &mut Connection, ev: &Event) -> Result<(), ApiError> {
     let at = fmt_dt(utc_now());
     match ev {
@@ -595,6 +633,16 @@ pub fn handle_event(conn: &mut Connection, ev: &Event) -> Result<(), ApiError> {
                 if mins > 0 { format!(" for about {mins} minutes") } else { String::new() }
             );
             db::set_setting(conn, "whatsapp_problem", &problem)?;
+            Ok(())
+        }
+        // Accepted, then not delivered: show it as failed (it can be retried from Settings).
+        // An answered question was clearly delivered.
+        Event::NotDelivered { message_id, error } => {
+            conn.execute(
+                "UPDATE whatsapp_outbox SET status = 'failed', last_error = ?1
+                 WHERE message_id = ?2 AND status = 'sent' AND answer = ''",
+                params![truncate(error, 500), message_id],
+            )?;
             Ok(())
         }
         // Text replies and reactions: nothing to act on yet.
@@ -651,26 +699,41 @@ fn handle_vote(conn: &mut Connection, v: &Vote) -> Result<(), ApiError> {
     let Some(choice) = v.choice.as_deref() else { return Ok(()) };
     let poll = conn
         .query_row(
-            "SELECT id, to_phone, purpose, target_id, user_id, group_id, payload, answer, target_version FROM whatsapp_outbox
+            "SELECT id, to_phone, purpose, target_id, user_id, group_id, payload, answer, target_version, options
+             FROM whatsapp_outbox
              WHERE (message_id = ?1 OR id = ?2) AND options IS NOT NULL
              ORDER BY message_id = ?1 DESC LIMIT 1",
             params![v.message_id, row],
             |r| {
-                Ok(Poll {
-                    id: r.get(0)?,
-                    to: r.get(1)?,
-                    purpose: r.get(2)?,
-                    target_id: r.get::<_, Option<Id>>(3)?.unwrap_or(0),
-                    user_id: r.get(4)?,
-                    group_id: r.get(5)?,
-                    payload: r.get(6)?,
-                    answer: r.get(7)?,
-                    target_version: r.get(8)?,
-                })
+                Ok((
+                    Poll {
+                        id: r.get(0)?,
+                        to: r.get(1)?,
+                        purpose: r.get(2)?,
+                        target_id: r.get::<_, Option<Id>>(3)?.unwrap_or(0),
+                        user_id: r.get(4)?,
+                        group_id: r.get(5)?,
+                        payload: r.get(6)?,
+                        answer: r.get(7)?,
+                        target_version: r.get(8)?,
+                    },
+                    r.get::<_, String>(9)?,
+                ))
             },
         )
         .optional()?;
-    let Some(poll) = poll else { return Ok(()) };
+    let Some((poll, options)) = poll else { return Ok(()) };
+    // Only the answers the question offered.
+    if !serde_json::from_str::<Vec<String>>(&options).unwrap_or_default().iter().any(|o| o == choice) {
+        tracing::info!("ignored a WhatsApp answer the question didn't offer");
+        return Ok(());
+    }
+    // When the provider knows who answered for certain, it must be who we asked.
+    let digits = |p: &str| p.chars().filter(char::is_ascii_digit).collect::<String>();
+    if v.sender_checked && digits(&v.sender_phone) != digits(&poll.to) {
+        tracing::warn!("ignored a WhatsApp answer from a number the question didn't go to");
+        return Ok(());
+    }
     match poll.purpose.as_str() {
         "booking" | "loan" => staff_vote(conn, &poll, choice),
         "ask" => group_answer(conn, &poll, choice, &v.sender_name),
@@ -851,7 +914,7 @@ fn provider_or_404(st: &AppState) -> Result<&Arc<dyn Provider>, ApiError> {
 fn linked_device_or_404(st: &AppState) -> Result<Arc<dyn Provider>, ApiError> {
     let provider = provider_or_404(st)?;
     if provider.linked_device().is_none() {
-        return Err(ApiError::not_found_msg("There's no number to link on this server"));
+        return Err(ApiError::not_found_msg("This server uses the WhatsApp Business Platform: there's no number to link here"));
     }
     Ok(provider.clone())
 }
@@ -921,7 +984,7 @@ async fn overview(State(st): State<AppState>, staff: Staff, church: Church) -> A
                 Ok(Err(e)) => json!({ "ok": false, "error": e }),
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
             };
-            (json!({ "kind": p.kind(), "can_link": p.linked_device().is_some() }), connection)
+            (json!({ "kind": p.kind(), "can_link": p.linked_device().is_some(), "details": p.details() }), connection)
         }
         None => (Value::Null, Value::Null),
     };
@@ -1124,7 +1187,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/whatsapp/unlink", post(unlink))
         .route("/api/whatsapp/test", post(test_message))
         .route("/api/whatsapp/retry", post(retry))
-        .route("/api/whatsapp/events", post(events))
+        .route("/api/whatsapp/events", get(subscribe).post(events))
         .route("/api/me/whatsapp", put(put_mine))
         .route("/api/loans/{id}/whatsapp-ask", get(asks_for_loan).post(ask_group))
 }
