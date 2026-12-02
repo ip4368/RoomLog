@@ -2354,7 +2354,7 @@ async function dataProtectionCard(isAdmin) {
   return form;
 }
 
-/** Settings → WhatsApp: link the number, choose what's sent, see what went out. */
+/** Settings → WhatsApp: link the number (helper), choose what's sent, see what went out. */
 function whatsappCard() {
   const card = h('div', { class: 'card' }, h('h2', {}, 'WhatsApp'), h('p', { class: 'muted' }, 'Loading…'));
   let timer;
@@ -2374,11 +2374,25 @@ function whatsappCardBody(o, reload) {
   const title = h('h2', {}, 'WhatsApp');
   if (!o.available) {
     return [title, h('p', {}, 'RoomLog can send staff a WhatsApp message about each new request, so they can approve or decline it there, and keep organisers posted.'),
-      h('p', { class: 'muted small' }, "This isn't set up on this server. It needs the WhatsApp helper running next to a self-hosted RoomLog: see whatsapp-helper/README.md. It isn't offered when one server hosts many churches.")];
+      h('p', { class: 'muted small' }, "This isn't set up on this server. A self-hosted RoomLog can use the official WhatsApp Business Platform, or the free but unofficial WhatsApp helper: see \"WhatsApp messages\" in the README. It isn't offered when one server hosts many churches.")];
   }
   const s = o.settings;
+  const cloud = o.provider && o.provider.kind === 'cloud';
   const hp = o.connection || {};
   let status;
+  if (cloud) {
+    const d = o.provider.details || {};
+    const quality = { GREEN: 'high', YELLOW: 'medium', RED: 'low' }[hp.quality_rating];
+    status = !hp.ok
+      ? h('div', { class: 'banner bad' }, `Can't reach the WhatsApp Business Platform: ${hp.error || 'no answer'}`)
+      : h('div', { class: quality === 'low' ? 'banner warn' : 'banner ok' },
+        `Sending as ${hp.verified_name || 'your business'}${hp.phone ? ` (+${hp.phone})` : ''}.`,
+        quality ? ` WhatsApp rates the number's quality ${quality}${quality === 'low' ? ': people may be blocking or reporting its messages' : ''}.` : '');
+    return whatsappCardRest(o, reload, status, [
+      h('p', { class: 'muted small' }, 'This uses the official WhatsApp Business Platform, under the church\'s own Meta business account. Everything can always be decided here as well.'),
+      h('p', { class: 'muted small' }, `To start a conversation WhatsApp only allows approved templates, so people who haven't written in the last day get the "${d.message_template}" and "${d.question_template}" templates (${d.template_language}), set up in WhatsApp Manager; Meta charges for these. Answers within a day get ordinary messages.`),
+    ]);
+  }
   if (!hp.ok) {
     status = h('div', { class: 'banner bad' }, `Can't reach the WhatsApp helper: ${hp.error || 'no answer'}`);
   } else if (hp.logged_in) {
@@ -2394,7 +2408,15 @@ function whatsappCardBody(o, reload) {
   } else {
     status = h('div', { class: 'banner info' }, 'The helper is starting…');
   }
+  return whatsappCardRest(o, reload, status, [
+    h('p', { class: 'muted small' }, 'This uses an unofficial WhatsApp connection, so WhatsApp could block the number. Use a number just for RoomLog, never the office\'s main one. Everything can always be decided here as well.'),
+  ]);
+}
 
+/** The parts of Settings → WhatsApp that are the same whichever way messages go. */
+function whatsappCardRest(o, reload, status, intro) {
+  const s = o.settings;
+  const hp = o.connection || {};
   const box = (checked) => h('input', { type: 'checkbox', checked });
   const f = {
     enabled: box(s.enabled), notify_bookings: box(s.notify_bookings), notify_loans: box(s.notify_loans),
@@ -2413,7 +2435,7 @@ function whatsappCardBody(o, reload) {
       field('Country code', f.country_code, { hint: 'Used for numbers written without one, e.g. 44 turns 07700 900123 into +44 7700 900123' }),
       field("RoomLog's address", f.public_url, { hint: 'For links in messages' })),
     h('p', { class: 'muted small' }, 'Staff get messages once they add their number and tick "Message me" under Your account (or an admin does, under Users). ',
-      'When a request can simply be approved they get a poll to approve or decline it; otherwise a link to decide here.'),
+      `When a request can simply be approved they get ${o.provider && o.provider.kind === 'cloud' ? 'buttons' : 'a poll'} to approve or decline it; otherwise a link to decide here.`),
     save);
   form.addEventListener('submit', busy(save, async () => {
     await PUT('/api/whatsapp/settings', Object.fromEntries(Object.entries(f).map(([k, el]) => [k, el.type === 'checkbox' ? el.checked : el.value.trim()])));
@@ -2448,14 +2470,14 @@ function whatsappCardBody(o, reload) {
         return h('tr', {},
           h('td', { class: 'small' }, fmtDT(`${m.sent_at || m.created_at}Z`)),
           h('td', { class: 'small' }, m.to_phone),
-          h('td', { class: 'small' }, m.poll ? h('span', { class: 'pill' }, 'poll') : null, m.body.length > 120 ? `${m.body.slice(0, 120)}…` : m.body,
+          h('td', { class: 'small' }, m.poll ? h('span', { class: 'pill' }, 'question') : null, m.body.length > 120 ? `${m.body.slice(0, 120)}…` : m.body,
             m.answer ? h('div', {}, h('strong', {}, `Answer: ${m.answer}`)) : null),
           h('td', {}, h('span', { class: `badge ${cls}` }, label),
             m.last_error ? h('div', { class: 'muted small' }, m.last_error) : null));
       })))) : null;
 
-  return [title,
-    h('p', { class: 'muted small' }, 'This uses an unofficial WhatsApp connection, so WhatsApp could block the number. Use a number just for RoomLog, never the office\'s main one. Everything can always be decided here as well.'),
+  return [h('h2', {}, 'WhatsApp'),
+    ...intro,
     status,
     o.problem ? h('div', { class: 'banner warn' }, o.problem, o.problem_at ? h('div', { class: 'small' }, `Reported ${fmtDT(`${o.problem_at}Z`)}`) : null) : null,
     o.pending ? h('p', { class: 'small' }, `${o.pending} message${o.pending > 1 ? 's' : ''} waiting to be sent.`) : null,
