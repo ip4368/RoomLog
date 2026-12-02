@@ -397,12 +397,109 @@ async function downloadAllMine(mine) {
   else if (gone) toast(`${gone} of these requests aren't held any more, so they're not included.`);
 }
 
-/** On a request's status page: what's held, and a copy to keep. */
-function yourDetailsCard(r) {
-  return h('div', { class: 'card' },
-    h('h2', {}, 'Your details'),
-    h('p', { class: 'muted' }, `Download a copy of everything ${churchName} holds about you for this request: your contact details, what you asked for, its status and any messages, with who sees them and why.`),
-    h('a', { class: 'btn', href: requestDataPath(r), download: '' }, 'Download my details'));
+/** Forget a request's status link on this device. */
+function forgetRequest(token) {
+  localStorage.setItem(MY_REQUESTS_KEY, JSON.stringify(myRequests().filter((r) => r.token !== token)));
+  localStorage.removeItem(LEGACY_MY_REQUESTS_KEY);
+}
+
+/**
+ * On a request's status page: the organiser's details as held, and what they
+ * can do with them: correct, download, pause and delete (docs/gdpr-plan.md, B2).
+ * r: { kind: 'booking' | 'loan', token }; s: the status response.
+ */
+function yourDetailsCard(r, s) {
+  const base = r.kind === 'booking' ? `/api/public/bookings/${r.token}` : `/api/public/requests/${r.token}`;
+  const noun = r.kind === 'booking' ? 'booking' : 'request';
+  const rights = s.rights;
+  const card = h('div', { class: 'card' });
+
+  const show = () => {
+    const buttons = [];
+    const btn = (label, cls, fn) => {
+      const b = h('button', { class: cls }, label);
+      b.addEventListener('click', busy(b, fn));
+      buttons.push(b);
+    };
+    btn('Correct my details', '', async () => edit());
+    buttons.push(h('a', { class: 'btn', href: `${base}/data`, download: '' }, 'Download my details'));
+    if (rights.paused) {
+      btn('Resume', 'primary', async () => {
+        await POST(`${base}/pause`, { paused: false });
+        toast('Resumed');
+        route();
+      });
+    } else if (rights.can_pause) {
+      btn('Pause', '', async () => {
+        if (!confirm(`Pause this ${noun}? ${churchName} won't see your details, and it won't be decided, until you resume it.`)) return;
+        await POST(`${base}/pause`, { paused: true });
+        toast('Paused');
+        route();
+      });
+    }
+    if (rights.delete !== 'no') {
+      btn('Delete my details', 'danger', async () => {
+        const text = rights.delete === 'cancel'
+          ? `${churchName} needs your details while it's holding this for you, so deleting them cancels this ${noun}. Cancel it and delete your details?`
+          : s.status === 'pending'
+            ? `This cancels your ${noun} and deletes your details. Go ahead?`
+            : `Delete your details from this ${noun}? This link will stop working.`;
+        if (!confirm(text)) return;
+        await POST(`${base}/delete`, { cancel: rights.delete === 'cancel' });
+        forgetRequest(r.token);
+        render(h('h1', {}, 'Your details have been deleted'),
+          h('div', { class: 'card' },
+            h('p', {}, `${churchName} no longer holds your name, contact details or notes for this ${noun}, and this link no longer works. A record that the room or equipment was asked for, without anything about you, is kept.`),
+            h('a', { class: 'btn', href: '/', 'data-link': true }, 'Home')));
+      });
+    }
+    if (myRequests().some((m) => m.token === r.token)) {
+      btn('Forget on this device', '', async () => {
+        forgetRequest(r.token);
+        toast('Forgotten on this device. Keep the link if you want to come back.');
+      });
+    }
+    card.replaceChildren(...[
+      h('h2', {}, 'Your details'),
+      rights.paused ? h('div', { class: 'banner warn' }, `You've paused this ${noun}.`,
+        h('p', {}, `${churchName} can't see your details, and won't decide it or change it, until you resume it.`)) : null,
+      h('dl', { class: 'kv' },
+        h('dt', {}, 'Name'), h('dd', {}, s.organiser_name),
+        s.organisation ? [h('dt', {}, 'Organisation'), h('dd', {}, s.organisation)] : null,
+        h('dt', {}, 'Email'), h('dd', {}, s.email || '—'),
+        h('dt', {}, 'Phone'), h('dd', {}, s.phone || '—')),
+      h('div', { class: 'row' }, buttons),
+      rights.delete === 'no' ? h('p', { class: 'muted small' }, 'Your details can be deleted once the equipment is back.') : null,
+      h('p', { class: 'muted small' }, `Download a copy of everything ${churchName} holds about you for this ${noun}, with who sees it and why.`),
+    ].filter(Boolean));
+  };
+
+  const edit = () => {
+    const f = {
+      organiser_name: h('input', { autocomplete: 'name', value: s.organiser_name }),
+      organisation: h('input', { autocomplete: 'organization', value: s.organisation }),
+      email: h('input', { type: 'email', autocomplete: 'email', value: s.email }),
+      phone: h('input', { type: 'tel', autocomplete: 'tel', value: s.phone }),
+    };
+    const save = h('button', { class: 'primary', type: 'submit' }, 'Save');
+    const form = h('form', {},
+      h('h2', {}, 'Correct your details'),
+      h('div', { class: 'grid' },
+        field('Your name', f.organiser_name, { required: true }),
+        field('Organisation', f.organisation),
+        field('Email', f.email),
+        field('Phone', f.phone)),
+      h('div', { class: 'row' }, save, h('button', { type: 'button', onclick: show }, 'Back')));
+    form.addEventListener('submit', busy(save, async () => {
+      await PUT(`${base}/contact`, Object.fromEntries(Object.entries(f).map(([k, el]) => [k, el.value])));
+      toast('Saved');
+      route();
+    }));
+    card.replaceChildren(form);
+  };
+
+  show();
+  return card;
 }
 
 async function pageHome() {
@@ -421,10 +518,17 @@ async function pageHome() {
     mine.length ? (() => {
       const all = h('button', {}, 'Download all my details');
       all.addEventListener('click', busy(all, () => downloadAllMine(mine)));
+      const forget = h('button', {}, 'Forget them on this device');
+      forget.addEventListener('click', busy(forget, async () => {
+        if (!confirm('Forget these requests on this device? They stay with the church; keep your links if you want to come back to them.')) return;
+        localStorage.removeItem(MY_REQUESTS_KEY);
+        localStorage.removeItem(LEGACY_MY_REQUESTS_KEY);
+        pageHome();
+      }));
       return h('div', { class: 'card' },
         h('h2', {}, 'Your requests on this device'),
         h('ul', {}, mine.map((r) => h('li', {}, h('a', { href: requestLink(r), 'data-link': true }, r.label)))),
-        all);
+        h('div', { class: 'row' }, all, forget));
     })() : null,
   );
 }
@@ -662,7 +766,7 @@ async function pageStatus(token) {
         i.given && i.given.length ? h('span', { class: 'muted' }, ` → ${i.given.map((g) => `${g.quantity} × ${g.name}`).join(', ')}`) : null)))),
     s.collection.length ? h('div', { class: 'card' }, h('h2', {}, 'Where to collect'),
       s.collection.map((c) => [h('h3', {}, c.room), h('ul', {}, c.items.map((i) => h('li', {}, `${i.quantity} × ${i.name}`)))])) : null,
-    yourDetailsCard({ kind: 'loan', token }),
+    yourDetailsCard({ kind: 'loan', token }, s),
     cancelBtn,
   );
 }
@@ -899,7 +1003,7 @@ async function pageBookingStatus(token) {
         s.cancelled_dates.length ? [h('dt', {}, 'Except'), h('dd', {}, s.cancelled_dates.map((d) => h('span', { class: 'pill' }, fmtDT(d))))] : null,
         s.needs.length ? [h('dt', {}, 'Equipment'), h('dd', {}, s.needs.map((n) => h('span', { class: 'pill' }, `${n.quantity} × ${n.name}`)))] : null,
         s.av_support ? [h('dt', {}, 'AV help'), h('dd', {}, 'Requested')] : null)),
-    yourDetailsCard({ kind: 'booking', token }),
+    yourDetailsCard({ kind: 'booking', token }, s),
     cancelBtn,
   );
 }
@@ -1018,11 +1122,25 @@ async function pageBookingEdit(id) {
   );
 }
 
+/** On a staff page: the organiser paused the request, or deleted their details. */
+function privacyBanner(x) {
+  if (x.paused) {
+    return h('div', { class: 'banner warn' }, 'The organiser has paused this request.',
+      h('p', {}, "Their details are hidden, and it can't be decided or changed until they resume it."));
+  }
+  if (x.anonymised) {
+    return h('div', { class: 'banner info' }, "The organiser's details have been deleted.",
+      h('p', {}, 'What was asked for and when is kept, without anything about who asked.'));
+  }
+  return null;
+}
+
 async function pageBooking(id) {
   const d = await GET(`/api/bookings/${id}`);
   const { booking: b, refs } = d;
   const reload = () => pageBooking(id);
-  const canEdit = hasRole('bookings');
+  // A paused request can't be decided or changed (privacyBanner says why).
+  const canEdit = hasRole('bookings') && !b.paused;
   const groups = Object.values(refs.groups);
 
   const message = h('textarea', { placeholder: 'Shown to the organiser on their status page' });
@@ -1106,6 +1224,7 @@ async function pageBooking(id) {
   render(
     h('div', { class: 'row' }, h('a', { href: '/admin/bookings', 'data-link': true }, '← Room bookings')),
     h('div', { class: 'row' }, h('h1', {}, b.title), statusBadge(b.status)),
+    privacyBanner(b),
     h('div', { class: 'card' },
       h('dl', { class: 'kv' },
         h('dt', {}, 'Room'), h('dd', {}, roomName(refs, b.room_id)),
@@ -1122,9 +1241,10 @@ async function pageBooking(id) {
         b.notes ? [h('dt', {}, 'Notes'), h('dd', {}, b.notes)] : null,
         b.decided_by ? [h('dt', {}, 'Decided by'), h('dd', {}, b.decided_by, b.decided_at ? h('span', { class: 'muted small' }, ` · ${fmtDT(b.decided_at)}`) : null)] : null),
       h('div', { class: 'row', style: 'margin-top:0.8rem' },
-        h('span', { class: 'muted small' }, 'Organiser status link:'),
-        h('a', { href: `/booking/${b.token}`, target: '_blank', class: 'small' }, 'open'),
-        h('button', { class: 'small', onclick: () => copyText(statusLink) }, 'Copy'),
+        b.token ? [
+          h('span', { class: 'muted small' }, 'Organiser status link:'),
+          h('a', { href: `/booking/${b.token}`, target: '_blank', class: 'small' }, 'open'),
+          h('button', { class: 'small', onclick: () => copyText(statusLink) }, 'Copy')] : null,
         canEdit && b.status === 'pending' ? h('a', { class: 'btn small', href: `/admin/bookings/${id}/edit`, 'data-link': true }, 'Edit request') : null,
         ['pending', 'approved'].includes(b.status) ? h('a', { class: 'btn small', href: `/admin/calendar?view=day&date=${b.start_at.slice(0, 10)}`, 'data-link': true }, 'See on calendar') : null)),
 
@@ -1428,6 +1548,8 @@ async function pageLoan(id) {
     toast('Saved');
   }));
 
+  // A paused request can't be decided or changed (privacyBanner says why).
+  const canAct = hasRole('av') && !loan.paused;
   const statusLink = `${location.origin}/status/${loan.token}`;
   const actions = [];
   const act = (label, cls, fn) => {
@@ -1442,7 +1564,7 @@ async function pageLoan(id) {
   };
 
   let editor = null;
-  if (loan.status === 'pending' && hasRole('av')) {
+  if (loan.status === 'pending' && canAct) {
     const approveBtn = h('button', { class: 'primary' });
     const updateApprove = () => {
       approveBtn.textContent = editor.short() ? 'Approve partial loan' : 'Approve & reserve';
@@ -1470,13 +1592,13 @@ async function pageLoan(id) {
     updateApprove();
     act('Decline', 'danger', setStatus('declined', 'Decline this request? Put a reason in the message to the organiser first.'));
   }
-  if (!hasRole('av')) { /* read-only view */ } else if (loan.status === 'approved') {
+  if (!canAct) { /* read-only view */ } else if (loan.status === 'approved') {
     act('Mark collected', 'primary', setStatus('collected'));
     act('Back to pending', '', setStatus('pending', 'Release the reserved equipment and return to pending?'));
     act('Cancel loan', 'danger', setStatus('cancelled', 'Cancel this loan? Any agreements with groups for it are released.'));
   }
-  if (loan.status === 'collected' && hasRole('av')) act('Mark returned', 'primary', setStatus('returned'));
-  if (['declined', 'cancelled'].includes(loan.status) && hasRole('av')) {
+  if (loan.status === 'collected' && canAct) act('Mark returned', 'primary', setStatus('returned'));
+  if (['declined', 'cancelled'].includes(loan.status) && canAct) {
     act('Reopen', '', setStatus('pending'));
     act('Delete', 'danger', async () => {
       if (!confirm('Delete this request permanently?')) return false;
@@ -1491,6 +1613,7 @@ async function pageLoan(id) {
     h('div', { class: 'row' }, h('a', { href: '/admin/loans', 'data-link': true, class: 'no-print' }, '← Loan requests')),
     h('div', { class: 'row' }, h('h1', {}, loan.event_name || `Request #${loan.id}`), statusBadge(loan.status),
       overdue ? h('span', { class: 'badge declined' }, 'overdue') : null),
+    privacyBanner(loan),
     h('div', { class: 'card' },
       h('dl', { class: 'kv' },
         h('dt', {}, 'Organiser'), h('dd', {}, loan.organiser_name, loan.organisation ? ` (${loan.organisation})` : ''),
@@ -1509,10 +1632,11 @@ async function pageLoan(id) {
         loan.notes ? [h('dt', {}, 'Notes'), h('dd', {}, loan.notes)] : null,
         loan.decided_by ? [h('dt', {}, 'Decided by'), h('dd', {}, loan.decided_by)] : null),
       h('div', { class: 'row no-print', style: 'margin-top:0.8rem' },
-        h('span', { class: 'muted small' }, 'Organiser status link:'),
-        h('a', { href: `/status/${loan.token}`, target: '_blank', class: 'small' }, 'open'),
-        h('button', { class: 'small', onclick: () => copyText(statusLink) }, 'Copy'),
-        loan.status === 'pending' && hasRole('av') ? h('button', { class: 'small', onclick: () => editLoanDialog(loan, refs, reload) }, 'Edit dates / items') : null)),
+        loan.token ? [
+          h('span', { class: 'muted small' }, 'Organiser status link:'),
+          h('a', { href: `/status/${loan.token}`, target: '_blank', class: 'small' }, 'open'),
+          h('button', { class: 'small', onclick: () => copyText(statusLink) }, 'Copy')] : null,
+        loan.status === 'pending' && canAct ? h('button', { class: 'small', onclick: () => editLoanDialog(loan, refs, reload) }, 'Edit dates / items') : null)),
 
     d.competing_pending.length ? h('div', { class: 'banner info' }, 'Other pending requests want the same equipment around these dates: ',
       d.competing_pending.map((c, k) => [k ? ', ' : '', h('a', { href: `/admin/loans/${c.id}`, 'data-link': true }, `#${c.id} ${c.event_name || c.organiser_name}`)]),
@@ -2187,11 +2311,53 @@ function accountCard() {
     h('div', { class: 'row' }, h('h2', { style: 'margin:0' }, 'Your account'), h('span', { class: 'spacer' }), logout),
     h('p', {}, `${me.display_name} (${me.username}) · `, me.roles.map((r) => h('span', { class: 'pill' }, ROLE_LABELS[r] || r))),
     form,
+    myDetails(),
     me.whatsapp_on ? myWhatsApp() : null,
-    h('div', { style: 'margin-top:1rem' },
-      h('h3', {}, 'Your information'),
-      h('p', { class: 'muted' }, 'Download a copy of everything RoomLog holds about you: your account, the devices you\'re logged in on, and the requests you approved or declined.'),
-      h('a', { class: 'btn', href: '/api/me/data', download: '' }, 'Download my data')));
+    myInformation());
+}
+
+/** Staff correct their own name and email. */
+function myDetails() {
+  const name = h('input', { autocomplete: 'name', value: me.display_name });
+  const email = h('input', { type: 'email', autocomplete: 'email', value: me.email || '' });
+  const save = h('button', { type: 'submit' }, 'Save');
+  const form = h('form', { style: 'margin-top:1rem' },
+    h('h3', {}, 'Your details'),
+    h('div', { class: 'grid' }, field('Your name', name, { required: true }), field('Email', email)),
+    save);
+  form.addEventListener('submit', busy(save, async () => {
+    Object.assign(me, await PUT('/api/me', { display_name: name.value, email: email.value }));
+    toast('Saved');
+  }));
+  return form;
+}
+
+/** Download, pause or delete your own account (docs/gdpr-plan.md, B3). */
+function myInformation() {
+  const password = h('input', { type: 'password', autocomplete: 'current-password' });
+  const leave = (label, path, text, done) => {
+    const b = h('button', { class: 'danger', type: 'button' }, label);
+    b.addEventListener('click', busy(b, async () => {
+      if (!password.value) throw new Error('Enter your password first');
+      if (!confirm(text)) return;
+      await POST(path, { password: password.value });
+      me = null;
+      alert(done);
+      navigate('/', true);
+    }));
+    return b;
+  };
+  return h('div', { style: 'margin-top:1rem' },
+    h('h3', {}, 'Your information'),
+    h('p', { class: 'muted' }, "Download a copy of everything RoomLog holds about you: your account, the devices you're logged in on, and the requests you approved or declined."),
+    h('a', { class: 'btn', href: '/api/me/data', download: '' }, 'Download my data'),
+    h('details', { style: 'margin-top:1rem' },
+      h('summary', {}, 'Pause or delete your account'),
+      h('p', { class: 'muted' }, 'Pausing logs you out everywhere and turns your login off until an admin turns it back on. Deleting removes your account; requests you decided then show "Former staff member".'),
+      h('div', { class: 'grid' }, field('Your password', password)),
+      h('div', { class: 'row' },
+        leave('Pause my account', '/api/me/pause', 'Pause your account? You will be logged out, and an admin will have to turn it back on.', 'Your account is paused.'),
+        leave('Delete my account', '/api/me/delete', 'Delete your account for good? This can\'t be undone.', 'Your account has been deleted.'))));
 }
 
 /** Staff choose whether to get WhatsApp messages about requests they can decide. */

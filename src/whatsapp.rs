@@ -1183,6 +1183,8 @@ async fn ask_group(staff: Staff, church: Church, Path(loan_id): Path<Id>, Json(b
     if !matches!(loan.status.as_str(), "pending" | "approved") {
         return Err(ApiError::conflict("This request is closed", None));
     }
+    let paused: bool = conn.query_row("SELECT paused_at IS NOT NULL FROM loans WHERE id = ?1", [loan_id], |r| r.get(0))?;
+    crate::privacy::refuse_if_paused(paused)?;
     if b.asks.is_empty() || b.asks.len() > 100 {
         return Err(ApiError::bad("Nothing to ask"));
     }

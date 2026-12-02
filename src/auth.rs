@@ -318,9 +318,10 @@ async fn logout(State(st): State<AppState>, church: Church, headers: HeaderMap) 
 async fn me(staff: Staff, church: Church) -> ApiResult<Value> {
     let conn = church.conn();
     let count = |sql: &str| -> rusqlite::Result<i64> { conn.query_row(sql, [], |r| r.get(0)) };
-    let (phone, whatsapp): (String, bool) =
-        conn.query_row("SELECT phone, whatsapp FROM users WHERE id = ?1", [staff.id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let (phone, whatsapp, email): (String, bool, String) = conn
+        .query_row("SELECT phone, whatsapp, email FROM users WHERE id = ?1", [staff.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
     Ok(Json(json!({
+        "email": email,
         "phone": phone,
         "whatsapp": whatsapp,
         "whatsapp_on": crate::whatsapp::is_on(&conn)?,
@@ -474,21 +475,115 @@ async fn update_user(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): 
 async fn delete_user(staff: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
     staff.require(Role::Admin)?;
     if id == staff.id {
-        return Err(ApiError::bad("You can't delete your own account"));
+        return Err(ApiError::bad("You can't delete your own account here. Use Settings → Your account."));
     }
     let mut conn = church.conn();
     let tx = conn.transaction()?;
-    tx.execute("DELETE FROM users WHERE id = ?1", [id])?;
+    remove_user(&tx, id)?;
     ensure_an_admin_remains(&tx)?;
     tx.commit()?;
     Ok(Json(json!({ "ok": true })))
+}
+
+/// Shown on requests a deleted account decided.
+pub const FORMER_STAFF: &str = "Former staff member";
+
+/// Deletes an account and what's kept only because of it: the WhatsApp
+/// messages sent to it, and its name on the requests it decided (which
+/// becomes "Former staff member", unless someone else has the same name,
+/// since names are all that's recorded there).
+fn remove_user(conn: &Connection, id: Id) -> Result<(), ApiError> {
+    let name: String = conn
+        .query_row("SELECT display_name FROM users WHERE id = ?1", [id], |r| r.get(0))
+        .optional()?
+        .ok_or_else(ApiError::not_found)?;
+    let shared: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM users WHERE display_name = ?1 AND id <> ?2)", params![name, id], |r| {
+        r.get(0)
+    })?;
+    if !shared {
+        let by_whatsapp = format!("{name} (WhatsApp)");
+        for table in ["bookings", "loans"] {
+            conn.execute(
+                &format!("UPDATE {table} SET decided_by = ?1 WHERE decided_by IN (?2, ?3)"),
+                params![FORMER_STAFF, name, by_whatsapp],
+            )?;
+        }
+    }
+    conn.execute("DELETE FROM whatsapp_outbox WHERE user_id = ?1", [id])?;
+    conn.execute("DELETE FROM users WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+// ------------------------------------------------- your own account (B3)
+
+#[derive(Deserialize)]
+struct MyDetailsIn {
+    display_name: String,
+    #[serde(default)]
+    email: String,
+}
+
+/// Staff correct their own name and email.
+async fn put_me(staff: Staff, church: Church, Json(b): Json<MyDetailsIn>) -> ApiResult<Value> {
+    let display_name = required(&b.display_name, "Name")?;
+    let email = clean(&b.email, "Email")?;
+    church
+        .conn()
+        .execute("UPDATE users SET display_name = ?1, email = ?2 WHERE id = ?3", params![display_name, email, staff.id])?;
+    Ok(Json(json!({ "display_name": display_name, "email": email })))
+}
+
+#[derive(Deserialize)]
+struct ConfirmIn {
+    password: String,
+}
+
+async fn confirm_password(church: &Church, staff: &Staff, password: String) -> Result<(), ApiError> {
+    let hash: String = church.conn().query_row("SELECT password_hash FROM users WHERE id = ?1", [staff.id], |r| r.get(0))?;
+    if !verify_async(password, hash).await {
+        return Err(ApiError::bad("Your password is wrong"));
+    }
+    Ok(())
+}
+
+/// A response that also logs this device out.
+fn logged_out(st: &AppState) -> Response {
+    let mut resp = Json(json!({ "ok": true })).into_response();
+    resp.headers_mut().insert(header::SET_COOKIE, session_cookie("", 0, st.cookie_secure));
+    resp
+}
+
+/// "Pause my account": logs out everywhere and disables the login until an
+/// admin turns it back on.
+async fn pause_me(State(st): State<AppState>, staff: Staff, church: Church, Json(b): Json<ConfirmIn>) -> Result<Response, ApiError> {
+    confirm_password(&church, &staff, b.password).await?;
+    let mut conn = church.conn();
+    let tx = conn.transaction()?;
+    tx.execute("UPDATE users SET active = 0 WHERE id = ?1", [staff.id])?;
+    tx.execute("DELETE FROM sessions WHERE user_id = ?1", [staff.id])?;
+    ensure_an_admin_remains(&tx).map_err(|_| ApiError::conflict("You're the only admin. Make someone else an admin first.", None))?;
+    tx.commit()?;
+    Ok(logged_out(&st))
+}
+
+/// "Delete my account".
+async fn delete_me(State(st): State<AppState>, staff: Staff, church: Church, Json(b): Json<ConfirmIn>) -> Result<Response, ApiError> {
+    confirm_password(&church, &staff, b.password).await?;
+    let mut conn = church.conn();
+    let tx = conn.transaction()?;
+    remove_user(&tx, staff.id)?;
+    ensure_an_admin_remains(&tx).map_err(|_| ApiError::conflict("You're the only admin. Make someone else an admin first.", None))?;
+    tx.commit()?;
+    Ok(logged_out(&st))
 }
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
-        .route("/api/me", get(me))
+        .route("/api/me", get(me).put(put_me))
+        .route("/api/me/pause", post(pause_me))
+        .route("/api/me/delete", post(delete_me))
         .route("/api/me/password", post(change_own_password))
         .route("/api/users", get(list_users).post(create_user_handler))
         .route("/api/users/{id}", put(update_user).delete(delete_user))

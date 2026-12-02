@@ -296,6 +296,15 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE whatsapp_outbox ADD COLUMN target_version TEXT NOT NULL DEFAULT '';
     "#,
+    // 6: people's control over their details (docs/gdpr-plan.md, src/privacy.rs). An organiser
+    // can pause a request (staff then don't see their details) or have it depersonalised.
+    // Unreleased: other schema changes from the GDPR plan join this entry until it ships.
+    r#"
+    ALTER TABLE bookings ADD COLUMN paused_at TEXT;
+    ALTER TABLE bookings ADD COLUMN anonymised_at TEXT;
+    ALTER TABLE loans ADD COLUMN paused_at TEXT;
+    ALTER TABLE loans ADD COLUMN anonymised_at TEXT;
+    "#,
 ];
 
 /// Turns a `(kind_id, type_id)` pair read from a line table into a [`Want`].

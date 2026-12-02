@@ -1340,6 +1340,194 @@ async fn people_can_download_what_is_held_about_them() {
     assert_eq!(mine["requests_you_decided"].as_array().unwrap().len(), 0);
 }
 
+#[tokio::test]
+async fn organisers_correct_pause_and_delete_their_details() {
+    let mut office = Client::new();
+    office.login_admin().await;
+    let hall = office.ok("POST", "/api/rooms", Some(json!({"name": "Main Hall"}))).await["id"].as_i64().unwrap();
+    let mic = office.ok("POST", "/api/equipment", Some(json!({"name": "SM58"}))).await["id"].as_i64().unwrap();
+    office.ok("PUT", "/api/stock", Some(json!({"room_id": hall, "type_id": mic, "quantity": 4}))).await;
+    let mut public = office.same_system();
+    let day = next_sunday() + Duration::days(2);
+    let book = |title: &str, start: String, end: String| {
+        json!({"room_id": hall, "title": title, "organiser_name": "Casey", "email": "casey@example.org",
+               "notes": "Bringing a piano", "start_at": start, "end_at": end})
+    };
+    let token = public.ok("POST", "/api/public/bookings", Some(book("Smith wedding", at(day, "10:00"), at(day, "12:00")))).await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = format!("/api/public/bookings/{token}");
+    let id = office.ok("GET", "/api/bookings", None).await[0]["id"].as_i64().unwrap();
+    let staff_view = |v: &Value| v["booking"].clone();
+
+    // See: the status page shows the contact details held, and what can be done.
+    let s = public.ok("GET", &base, None).await;
+    assert_eq!((s["email"].as_str(), s["phone"].as_str()), (Some("casey@example.org"), Some("")));
+    assert_eq!(s["rights"], json!({"paused": false, "can_pause": true, "delete": "now"}));
+
+    // Correct.
+    let (st, _) = public.call("PUT", &format!("{base}/contact"), Some(json!({"organiser_name": "Casey", "email": "", "phone": ""}))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "still needs a way to reach them");
+    public
+        .ok("PUT", &format!("{base}/contact"), Some(json!({"organiser_name": "Casey Jones", "organisation": "Choir", "phone": "07700 900123"})))
+        .await;
+    let b = staff_view(&office.ok("GET", &format!("/api/bookings/{id}"), None).await);
+    assert_eq!((b["organiser_name"].as_str(), b["email"].as_str(), b["phone"].as_str()), (Some("Casey Jones"), Some(""), Some("07700 900123")));
+
+    // Pause: staff see the request but not who it's from, and can't decide it.
+    public.ok("POST", &format!("{base}/pause"), Some(json!({"paused": true}))).await;
+    let b = staff_view(&office.ok("GET", &format!("/api/bookings/{id}"), None).await);
+    assert_eq!(b["paused"], true);
+    assert_eq!(b["organiser_name"], "Paused by the organiser");
+    assert_eq!(b["title"], "Paused request");
+    assert_eq!((b["phone"].as_str(), b["notes"].as_str()), (Some(""), Some("")));
+    assert_eq!(b["token"], "", "nor the status link, which would show them");
+    let listed = office.ok("GET", "/api/bookings", None).await;
+    assert!(!listed.to_string().contains("Casey"), "{listed}");
+    for (method, path, body) in [
+        ("POST", format!("/api/bookings/{id}/approve"), json!({})),
+        ("POST", format!("/api/bookings/{id}/status"), json!({"status": "declined"})),
+        ("PUT", format!("/api/bookings/{id}"), book("X", at(day, "10:00"), at(day, "12:00"))),
+    ] {
+        let (st, v) = office.call(method, &path, Some(body)).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{method} {path}: {v}");
+        assert!(v["error"].as_str().unwrap().contains("paused"));
+    }
+    // The organiser still sees everything, and resumes.
+    assert_eq!(public.ok("GET", &base, None).await["organiser_name"], "Casey Jones");
+    public.ok("POST", &format!("{base}/pause"), Some(json!({"paused": false}))).await;
+    assert_eq!(staff_view(&office.ok("GET", &format!("/api/bookings/{id}"), None).await)["title"], "Smith wedding");
+
+    // Once approved and still to happen, it can't be paused, and deleting means cancelling.
+    office.ok("POST", &format!("/api/bookings/{id}/approve"), Some(json!({}))).await;
+    assert_eq!(public.ok("GET", &base, None).await["rights"], json!({"paused": false, "can_pause": false, "delete": "cancel"}));
+    let (st, _) = public.call("POST", &format!("{base}/pause"), Some(json!({"paused": true}))).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let (st, v) = public.call("POST", &format!("{base}/delete"), Some(json!({}))).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(v["detail"]["needs_cancel"], true);
+
+    // Cancel and delete: the room record stays, the person is gone, and so is the link.
+    public.ok("POST", &format!("{base}/delete"), Some(json!({"cancel": true}))).await;
+    assert_eq!(public.call("GET", &base, None).await.0, StatusCode::NOT_FOUND);
+    let b = staff_view(&office.ok("GET", &format!("/api/bookings/{id}"), None).await);
+    assert_eq!(b["status"], "cancelled");
+    assert_eq!(b["anonymised"], true);
+    assert_eq!(b["organiser_name"], "Removed");
+    assert_eq!(b["title"], format!("Booking #{id}"));
+    assert_eq!(b["decided_by"], "");
+    assert_eq!((b["room_id"].as_i64(), b["start_at"].as_str()), (Some(hall), Some(format!("{}:00", at(day, "10:00")).as_str())));
+    let text = office.ok("GET", "/api/bookings", None).await.to_string();
+    for gone in ["Casey", "Choir", "07700", "piano", "Smith"] {
+        assert!(!text.contains(gone), "{gone} in {text}");
+    }
+
+    // A pending request is cancelled as it's deleted.
+    let t2 = public.ok("POST", "/api/public/bookings", Some(book("Party", at(day, "14:00"), at(day, "15:00")))).await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    public.ok("POST", &format!("/api/public/bookings/{t2}/delete"), Some(json!({}))).await;
+    let all = office.ok("GET", "/api/bookings", None).await;
+    let party = all.as_array().unwrap().iter().find(|b| b["start_at"] == format!("{}:00", at(day, "14:00"))).unwrap();
+    assert_eq!((party["status"].as_str(), party["organiser_name"].as_str()), (Some("cancelled"), Some("Removed")));
+
+    // Loans: the same, and while the equipment is out it can be neither paused nor deleted.
+    let loan = public
+        .ok(
+            "POST",
+            "/api/public/requests",
+            Some(json!({"organiser_name": "Pat", "email": "pat@example.org", "event_name": "Camp", "event_location": "Woods",
+                        "pickup_at": at(day + Duration::days(1), "10:00"), "return_at": at(day + Duration::days(2), "10:00"),
+                        "items": [{"type_id": mic, "quantity": 2}]})),
+        )
+        .await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let lbase = format!("/api/public/requests/{loan}");
+    let lid = office.ok("GET", "/api/loans", None).await[0]["id"].as_i64().unwrap();
+    public.ok("PUT", &format!("{lbase}/contact"), Some(json!({"organiser_name": "Pat Lee", "email": "pat@example.org"}))).await;
+    public.ok("POST", &format!("{lbase}/pause"), Some(json!({"paused": true}))).await;
+    let listed = office.ok("GET", "/api/loans", None).await;
+    assert_eq!(listed[0]["organiser_name"], "Paused by the organiser");
+    assert!(!listed.to_string().contains("Camp"), "{listed}");
+    let l = office.ok("GET", &format!("/api/loans/{lid}"), None).await;
+    assert!(!l.to_string().contains("Pat") && !l.to_string().contains(&loan), "{l}");
+    assert_eq!(office.call("POST", &format!("/api/loans/{lid}/approve"), Some(json!({}))).await.0, StatusCode::CONFLICT);
+    public.ok("POST", &format!("{lbase}/pause"), Some(json!({"paused": false}))).await;
+    office.ok("POST", &format!("/api/loans/{lid}/approve"), Some(json!({}))).await;
+    office.ok("POST", &format!("/api/loans/{lid}/status"), Some(json!({"status": "collected"}))).await;
+    assert_eq!(public.ok("GET", &lbase, None).await["rights"], json!({"paused": false, "can_pause": false, "delete": "no"}));
+    assert_eq!(public.call("POST", &format!("{lbase}/delete"), Some(json!({"cancel": true}))).await.0, StatusCode::CONFLICT);
+    office.ok("POST", &format!("/api/loans/{lid}/status"), Some(json!({"status": "returned"}))).await;
+    assert_eq!(public.ok("GET", &lbase, None).await["rights"]["delete"], "now");
+    public.ok("POST", &format!("{lbase}/delete"), Some(json!({}))).await;
+    assert_eq!(public.call("GET", &lbase, None).await.0, StatusCode::NOT_FOUND);
+    let l = office.ok("GET", &format!("/api/loans/{lid}"), None).await;
+    assert_eq!((l["loan"]["status"].as_str(), l["loan"]["anonymised"].as_bool()), (Some("returned"), Some(true)));
+    assert!(!l.to_string().contains("Pat") && !l.to_string().contains("Camp"), "{l}");
+    assert_eq!(l["loan"]["allocations"][0]["quantity"], 2, "the equipment record stays");
+}
+
+#[tokio::test]
+async fn staff_manage_their_own_account() {
+    let mut admin = Client::new();
+    admin.login_admin().await;
+    let room = admin.ok("POST", "/api/rooms", Some(json!({"name": "Hall"}))).await["id"].as_i64().unwrap();
+    for (u, n) in [("olive", "Olive Office"), ("sam", "Sam Sound")] {
+        admin.ok("POST", "/api/users", Some(json!({"username": u, "display_name": n, "roles": ["bookings"], "password": "password1"}))).await;
+    }
+    let mut olive = admin.same_system();
+    olive.login("olive", "password1").await;
+
+    // Correct their own name and email.
+    olive.ok("PUT", "/api/me", Some(json!({"display_name": "Olive Smith", "email": "olive@church.example"}))).await;
+    let me = olive.ok("GET", "/api/me", None).await;
+    assert_eq!((me["display_name"].as_str(), me["email"].as_str()), (Some("Olive Smith"), Some("olive@church.example")));
+    assert_eq!(olive.call("PUT", "/api/me", Some(json!({"display_name": " "}))).await.0, StatusCode::BAD_REQUEST);
+
+    // Olive decides a request, then pauses her account: logged out, and can't log back in.
+    let day = next_sunday() + Duration::days(3);
+    let mut public = admin.same_system();
+    public
+        .ok(
+            "POST",
+            "/api/public/bookings",
+            Some(json!({"room_id": room, "title": "Talk", "organiser_name": "Kim", "email": "k@example.org",
+                        "start_at": at(day, "10:00"), "end_at": at(day, "11:00")})),
+        )
+        .await;
+    let id = olive.ok("GET", "/api/bookings", None).await[0]["id"].as_i64().unwrap();
+    olive.ok("POST", &format!("/api/bookings/{id}/status"), Some(json!({"status": "declined"}))).await;
+    assert_eq!(olive.call("POST", "/api/me/pause", Some(json!({"password": "wrong"}))).await.0, StatusCode::BAD_REQUEST);
+    olive.ok("POST", "/api/me/pause", Some(json!({"password": "password1"}))).await;
+    assert_eq!(olive.call("GET", "/api/me", None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(olive.call("POST", "/api/login", Some(json!({"username": "olive", "password": "password1"}))).await.0, StatusCode::UNAUTHORIZED);
+    let users = admin.ok("GET", "/api/users", None).await;
+    assert_eq!(users.as_array().unwrap().iter().find(|u| u["username"] == "olive").unwrap()["active"], false);
+
+    // An admin turns it back on (by saving the account as active); then she deletes it.
+    let oid = users.as_array().unwrap().iter().find(|u| u["username"] == "olive").unwrap()["id"].as_i64().unwrap();
+    admin
+        .ok("PUT", &format!("/api/users/{oid}"), Some(json!({"username": "olive", "display_name": "Olive Smith", "roles": ["bookings"], "active": true})))
+        .await;
+    olive.login("olive", "password1").await;
+    olive.ok("POST", "/api/me/delete", Some(json!({"password": "password1"}))).await;
+    assert_eq!(olive.call("POST", "/api/login", Some(json!({"username": "olive", "password": "password1"}))).await.0, StatusCode::UNAUTHORIZED);
+    let b = admin.ok("GET", &format!("/api/bookings/{id}"), None).await;
+    assert_eq!(b["booking"]["decided_by"], "Former staff member", "her name goes from what she decided");
+    assert!(!admin.ok("GET", "/api/users", None).await.to_string().contains("olive"));
+
+    // The last admin can do neither.
+    for path in ["/api/me/pause", "/api/me/delete"] {
+        let (st, v) = admin.call("POST", path, Some(json!({"password": "correct horse"}))).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{path}: {v}");
+    }
+    assert_eq!(admin.ok("GET", "/api/me", None).await["username"], "admin", "still logged in");
+}
+
 #[test]
 fn check_file_accepts_usable_databases_and_rejects_the_rest() {
     let dir = std::env::temp_dir().join(format!("roomlog-checkfile-{}", std::process::id()));

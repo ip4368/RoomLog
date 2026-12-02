@@ -11,6 +11,9 @@
 //! came from, how long it's kept and what the person can do about it. Keep
 //! those texts true when what RoomLog does changes.
 //!
+//! Decisions are recorded by the decider's name at the time, so a staff
+//! member who has since been renamed won't see decisions made under the old name.
+//!
 //! Left out, on purpose: staff's private notes on a request and who decided it
 //! (staff's own words and names; a church can still give them out on request),
 //! status-link and session tokens, and anyone else's details.
@@ -55,11 +58,14 @@ fn about(conn: &Connection, a: About) -> rusqlite::Result<Value> {
     }))
 }
 
-/// How long an organiser's details are kept. Organisers' details aren't
-/// removed automatically yet (see docs/gdpr-plan.md, B1).
+/// How long an organiser's details are kept. They aren't removed
+/// automatically yet (see docs/gdpr-plan.md, B1).
 pub fn organiser_retention(conn: &Connection) -> rusqlite::Result<String> {
     let church = db::get_settings(conn)?.church_name;
-    Ok(format!("Until {church} deletes them. You can ask them to."))
+    Ok(format!(
+        "Until you delete them (Delete my details, on the page this came from) or {church} does. \
+         You can also pause the request there, so {church} can't see them for now."
+    ))
 }
 
 /// A download as a JSON file: `roomlog-<stem>-<date>.json`.

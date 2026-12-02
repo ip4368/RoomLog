@@ -10,6 +10,7 @@ mod engine;
 mod limits;
 mod mydata;
 mod platform;
+mod privacy;
 mod recurrence;
 mod replica;
 mod tenancy;

@@ -1163,12 +1163,17 @@ struct LoanDto {
     created_at: NaiveDateTime,
     updated_at: NaiveDateTime,
     whatsapp_updates: bool,
+    /// The organiser paused it: their details are hidden (see `privacy`).
+    paused: bool,
+    /// Depersonalised: the organiser's details are gone.
+    anonymised: bool,
     items: Vec<Line>,
     allocations: Vec<AllocDto>,
 }
 
 const LOAN_COLS: &str = "id, token, status, organiser_name, organisation, email, phone, event_name, event_location,
-    pickup_at, return_at, notes, admin_notes, message_to_organiser, created_at, updated_at, decided_by, whatsapp_updates";
+    pickup_at, return_at, notes, admin_notes, message_to_organiser, created_at, updated_at, decided_by, whatsapp_updates,
+    paused_at IS NOT NULL, anonymised_at IS NOT NULL";
 
 fn row_to_loan(r: &rusqlite::Row) -> rusqlite::Result<LoanDto> {
     let dt = |i: usize| -> rusqlite::Result<NaiveDateTime> { Ok(parse_dt(&r.get::<_, String>(i)?).unwrap_or_default()) };
@@ -1191,9 +1196,35 @@ fn row_to_loan(r: &rusqlite::Row) -> rusqlite::Result<LoanDto> {
         updated_at: dt(15)?,
         decided_by: r.get(16)?,
         whatsapp_updates: r.get(17)?,
+        paused: r.get(18)?,
+        anonymised: r.get(19)?,
         items: vec![],
         allocations: vec![],
     })
+}
+
+/// What staff see of a loan request: a paused one's organiser details are
+/// hidden. Only the status-link paths (`get_loan_by_token`) see them.
+fn loan_for_staff(mut l: LoanDto) -> LoanDto {
+    if l.paused || l.anonymised {
+        // The status link would show what's hidden; a deleted one doesn't work.
+        l.token.clear();
+    }
+    if l.paused {
+        l.organiser_name = crate::privacy::PAUSED.into();
+        l.organisation.clear();
+        l.email.clear();
+        l.phone.clear();
+        l.event_name.clear();
+        l.event_location.clear();
+        l.notes.clear();
+    }
+    l
+}
+
+/// Declined, cancelled or returned: nothing is being held for the organiser.
+fn loan_finished(status: &str) -> bool {
+    matches!(status, "declined" | "cancelled" | "returned")
 }
 
 fn fill_loan(conn: &Connection, mut l: LoanDto) -> rusqlite::Result<LoanDto> {
@@ -1212,7 +1243,7 @@ fn get_loan(conn: &Connection, id: Id) -> Result<LoanDto, ApiError> {
         .query_row(&format!("SELECT {LOAN_COLS} FROM loans WHERE id = ?1"), [id], row_to_loan)
         .optional()?
         .ok_or_else(ApiError::not_found)?;
-    Ok(fill_loan(conn, l)?)
+    Ok(loan_for_staff(fill_loan(conn, l)?))
 }
 
 fn get_loan_by_token(conn: &Connection, token: &str) -> Result<LoanDto, ApiError> {
@@ -1227,6 +1258,7 @@ fn get_loan_by_token(conn: &Connection, token: &str) -> Result<LoanDto, ApiError
 struct LoanSummary {
     id: Id,
     status: String,
+    paused: bool,
     organiser_name: String,
     organisation: String,
     event_name: String,
@@ -1239,18 +1271,21 @@ struct LoanSummary {
 fn loan_summaries(conn: &Connection, where_sql: &str, args: &[&dyn rusqlite::ToSql]) -> rusqlite::Result<Vec<LoanSummary>> {
     let sql = format!(
         "SELECT l.id, l.status, l.organiser_name, l.organisation, l.event_name, l.pickup_at, l.return_at, l.created_at,
-                COALESCE((SELECT SUM(quantity) FROM loan_items i WHERE i.loan_id = l.id), 0)
+                COALESCE((SELECT SUM(quantity) FROM loan_items i WHERE i.loan_id = l.id), 0), l.paused_at IS NOT NULL
          FROM loans l {where_sql} ORDER BY l.pickup_at"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(args, |r| {
         let dt = |i: usize| -> rusqlite::Result<NaiveDateTime> { Ok(parse_dt(&r.get::<_, String>(i)?).unwrap_or_default()) };
+        let paused: bool = r.get(9)?;
+        let hide = |i: usize| -> rusqlite::Result<String> { if paused { Ok(String::new()) } else { r.get(i) } };
         Ok(LoanSummary {
             id: r.get(0)?,
             status: r.get(1)?,
-            organiser_name: r.get(2)?,
-            organisation: r.get(3)?,
-            event_name: r.get(4)?,
+            paused,
+            organiser_name: if paused { crate::privacy::PAUSED.into() } else { r.get(2)? },
+            organisation: hide(3)?,
+            event_name: hide(4)?,
             pickup_at: dt(5)?,
             return_at: dt(6)?,
             created_at: dt(7)?,
@@ -1494,6 +1529,9 @@ async fn patch_loan(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): J
     staff.require(Role::Av)?;
     let mut conn = church.conn();
     let loan = get_loan(&conn, id)?;
+    if b.pickup_at.is_some() || b.return_at.is_some() || b.items.is_some() {
+        crate::privacy::refuse_if_paused(loan.paused)?;
+    }
     let ts = fmt_dt(now(&conn));
     let tx = conn.transaction()?;
     if let Some(n) = &b.admin_notes {
@@ -1606,6 +1644,7 @@ async fn approve_loan(staff: Staff, church: Church, Path(id): Path<Id>, Json(b):
 /// `by` is who decided, shown on the request.
 pub(crate) fn approve_loan_as(conn: &mut Connection, id: Id, b: &ApproveIn, by: &str) -> Result<(), ApiError> {
     let loan = get_loan(conn, id)?;
+    crate::privacy::refuse_if_paused(loan.paused)?;
     if loan.status != "pending" {
         return Err(ApiError::conflict("Only pending requests can be approved", None));
     }
@@ -1700,6 +1739,9 @@ fn transition_allowed(from: &str, to: &str) -> bool {
 
 /// `by` is who made the decision, shown on the request.
 fn set_status(conn: &mut Connection, loan: &LoanDto, to: &str, message: Option<&str>, by: &str) -> Result<(), ApiError> {
+    if by != ORGANISER {
+        crate::privacy::refuse_if_paused(loan.paused)?;
+    }
     if !transition_allowed(&loan.status, to) {
         return Err(ApiError::conflict(format!("Can't change a {} request to {to}", loan.status), None));
     }
@@ -1857,6 +1899,10 @@ async fn public_status(church: Church, Path(token): Path<String>) -> ApiResult<V
         "church_name": db::get_settings(&conn)?.church_name,
         "status": loan.status,
         "organiser_name": loan.organiser_name,
+        "organisation": loan.organisation,
+        "email": loan.email,
+        "phone": loan.phone,
+        "rights": crate::privacy::rights_json(&loan.status, loan_finished(&loan.status), loan.paused),
         "event_name": loan.event_name,
         "pickup_at": loan.pickup_at,
         "return_at": loan.return_at,
@@ -1875,6 +1921,7 @@ async fn public_loan_data(church: Church, Path(token): Path<String>) -> Result<R
     let request = json!({
         "reference": format!("Equipment loan #{}", loan.id),
         "status": loan.status,
+        "paused_by_you": loan.paused,
         "sent_at": loan.created_at,
         "last_changed_at": loan.updated_at,
         "your_name": loan.organiser_name,
@@ -1926,6 +1973,75 @@ async fn public_cancel(church: Church, Path(token): Path<String>) -> ApiResult<V
     Ok(Json(json!({ "ok": true })))
 }
 
+/// "Correct my details".
+async fn public_loan_contact(
+    church: Church,
+    Path(token): Path<String>,
+    Json(b): Json<crate::privacy::ContactIn>,
+) -> ApiResult<Value> {
+    let conn = church.conn();
+    let loan = get_loan_by_token(&conn, &token)?;
+    crate::privacy::correct(&conn, crate::privacy::Table::Loans, loan.id, &crate::privacy::clean_contact(&b)?)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct PauseIn {
+    paused: bool,
+}
+
+/// "Pause my request" / "Resume".
+async fn public_loan_pause(church: Church, Path(token): Path<String>, Json(b): Json<PauseIn>) -> ApiResult<Value> {
+    let conn = church.conn();
+    let loan = get_loan_by_token(&conn, &token)?;
+    if b.paused && !loan.paused && !crate::privacy::can_pause(&loan.status, loan_finished(&loan.status)) {
+        return Err(ApiError::conflict(
+            "The church needs your details while it's holding equipment for you. Cancel the request if you'd rather they didn't use them.",
+            None,
+        ));
+    }
+    crate::privacy::set_paused(&conn, crate::privacy::Table::Loans, loan.id, b.paused)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct DeleteIn {
+    /// Cancel it too, if it's approved.
+    #[serde(default)]
+    cancel: bool,
+}
+
+/// "Delete my details": depersonalises the request (cancelling it first if
+/// it's pending, or approved and `cancel` is set).
+async fn public_loan_delete(church: Church, Path(token): Path<String>, Json(b): Json<DeleteIn>) -> ApiResult<Value> {
+    use crate::privacy::Delete;
+    let mut conn = church.conn();
+    let loan = get_loan_by_token(&conn, &token)?;
+    match crate::privacy::can_delete(&loan.status, loan_finished(&loan.status)) {
+        Delete::Now => {}
+        Delete::Cancel if b.cancel => {}
+        Delete::Cancel => {
+            return Err(ApiError::conflict(
+                "The church needs your details while it's holding equipment for you. Cancel the request to delete them now.",
+                Some(json!({ "needs_cancel": true })),
+            ));
+        }
+        Delete::No => {
+            return Err(ApiError::conflict(
+                "You have the equipment at the moment. Your details can be deleted once it's back.",
+                None,
+            ));
+        }
+    }
+    if matches!(loan.status.as_str(), "pending" | "approved") {
+        set_status(&mut conn, &loan, "cancelled", None, ORGANISER)?;
+    }
+    let tx = conn.transaction()?;
+    crate::privacy::depersonalise_loan(&tx, loan.id)?;
+    tx.commit()?;
+    Ok(Json(json!({ "ok": true })))
+}
+
 // ------------------------------------------------------------------ router
 
 pub fn router(state: AppState) -> Router {
@@ -1963,6 +2079,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/public/requests", post(public_create))
         .route("/api/public/requests/{token}", get(public_status))
         .route("/api/public/requests/{token}/data", get(public_loan_data))
+        .route("/api/public/requests/{token}/contact", put(public_loan_contact))
+        .route("/api/public/requests/{token}/pause", post(public_loan_pause))
+        .route("/api/public/requests/{token}/delete", post(public_loan_delete))
         .route("/api/public/requests/{token}/cancel", post(public_cancel))
         .with_state(state)
 }

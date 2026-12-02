@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use axum::extract::{Path, Query};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::response::Response;
 use axum::{Json, Router};
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
@@ -24,7 +24,7 @@ use crate::db::{self, fmt_dt, parse_dt, recurrence_from_db, recurrence_to_db};
 use crate::engine::{self, Id, Line, Occurrence, Want};
 use crate::recurrence::{Recurrence, Rule, Span, nth_weekday_of_month};
 use crate::tenancy::Church;
-use crate::{mydata, whatsapp};
+use crate::{mydata, privacy, whatsapp};
 
 /// One-off bookings can run overnight or over several days.
 const MAX_ONE_OFF_MINUTES: i64 = 7 * 24 * 60;
@@ -257,6 +257,10 @@ pub struct BookingDto {
     created_at: NaiveDateTime,
     updated_at: NaiveDateTime,
     whatsapp_updates: bool,
+    /// The organiser paused it: their details are hidden (see `privacy`).
+    paused: bool,
+    /// Depersonalised: the organiser's details are gone.
+    anonymised: bool,
     needs: Vec<Line>,
     #[serde(skip)]
     rule: Rule,
@@ -264,7 +268,8 @@ pub struct BookingDto {
 
 const BOOKING_COLS: &str = "id, token, status, room_id, title, organiser_name, organisation, email, phone, attendees,
     start_date, start_time, duration_minutes, recurrence, interval_weeks, nth, until, av_support, public_title,
-    notes, admin_notes, message_to_organiser, event_id, decided_by, decided_at, created_at, updated_at, whatsapp_updates";
+    notes, admin_notes, message_to_organiser, event_id, decided_by, decided_at, created_at, updated_at, whatsapp_updates,
+    paused_at IS NOT NULL, anonymised_at IS NOT NULL";
 
 fn row_to_booking(r: &rusqlite::Row) -> rusqlite::Result<BookingDto> {
     let dt = |i: usize| -> rusqlite::Result<NaiveDateTime> { Ok(parse_dt(&r.get::<_, String>(i)?).unwrap_or_default()) };
@@ -310,9 +315,29 @@ fn row_to_booking(r: &rusqlite::Row) -> rusqlite::Result<BookingDto> {
         created_at: dt(25)?,
         updated_at: dt(26)?,
         whatsapp_updates: r.get(27)?,
+        paused: r.get(28)?,
+        anonymised: r.get(29)?,
         needs: vec![],
         rule,
     })
+}
+
+/// What staff see of a booking: a paused one's organiser details are hidden.
+/// Only the status-link paths (`get_booking_by_token`) see them.
+fn for_staff(mut b: BookingDto) -> BookingDto {
+    if b.paused || b.anonymised {
+        // The status link would show what's hidden; a deleted one doesn't work.
+        b.token.clear();
+    }
+    if b.paused {
+        b.title = privacy::PAUSED_TITLE.into();
+        b.organiser_name = privacy::PAUSED.into();
+        b.organisation.clear();
+        b.email.clear();
+        b.phone.clear();
+        b.notes.clear();
+    }
+    b
 }
 
 fn fill_needs(conn: &Connection, mut b: BookingDto) -> rusqlite::Result<BookingDto> {
@@ -325,7 +350,7 @@ fn get_booking(conn: &Connection, id: Id) -> Result<BookingDto, ApiError> {
         .query_row(&format!("SELECT {BOOKING_COLS} FROM bookings WHERE id = ?1"), [id], row_to_booking)
         .optional()?
         .ok_or_else(ApiError::not_found)?;
-    Ok(fill_needs(conn, b)?)
+    Ok(for_staff(fill_needs(conn, b)?))
 }
 
 fn get_booking_by_token(conn: &Connection, token: &str) -> Result<BookingDto, ApiError> {
@@ -340,7 +365,7 @@ fn load_bookings(conn: &Connection, where_sql: &str, args: &[&dyn rusqlite::ToSq
     let sql = format!("SELECT {BOOKING_COLS} FROM bookings {where_sql} ORDER BY start_date, start_time, id");
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(args, row_to_booking)?.collect::<Result<Vec<_>, _>>()?;
-    rows.into_iter().map(|b| fill_needs(conn, b)).collect()
+    rows.into_iter().map(|b| fill_needs(conn, b).map(for_staff)).collect()
 }
 
 fn write_booking(tx: &Connection, id: Option<Id>, slot: &Slot, c: &Contact, b: &BookingIn) -> Result<(Id, String), ApiError> {
@@ -534,6 +559,9 @@ fn transition_allowed(from: &str, to: &str) -> bool {
 }
 
 fn set_status(conn: &mut Connection, b: &BookingDto, to: &str, message: Option<&str>, by: &str) -> Result<(), ApiError> {
+    if by != ORGANISER {
+        privacy::refuse_if_paused(b.paused)?;
+    }
     if !transition_allowed(&b.status, to) {
         return Err(ApiError::conflict(format!("Can't change a {} booking to {to}", b.status), None));
     }
@@ -592,6 +620,7 @@ async fn approve(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): Json
 /// lock. `by` is who decided, shown on the booking.
 pub(crate) fn approve_booking(conn: &mut Connection, id: Id, b: &ApproveIn, by: &str) -> Result<Value, ApiError> {
     let bk = get_booking(conn, id)?;
+    privacy::refuse_if_paused(bk.paused)?;
     if bk.status != "pending" {
         return Err(ApiError::conflict("Only pending bookings can be approved", None));
     }
@@ -714,7 +743,9 @@ async fn create(staff: Staff, church: Church, Json(b): Json<BookingIn>) -> ApiRe
 async fn update(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): Json<BookingIn>) -> ApiResult<Value> {
     staff.require(Role::Bookings)?;
     let mut conn = church.conn();
-    if get_booking(&conn, id)?.status != "pending" {
+    let bk = get_booking(&conn, id)?;
+    privacy::refuse_if_paused(bk.paused)?;
+    if bk.status != "pending" {
         return Err(ApiError::conflict("Only pending bookings can be edited. Move it back to pending first.", None));
     }
     let slot = validate_slot(&conn, &b, false)?;
@@ -927,6 +958,19 @@ fn current_slot(conn: &Connection, bk: &BookingDto) -> rusqlite::Result<(Rule, I
     Ok((rule, room_id, cancelled_dates))
 }
 
+/// Declined, cancelled, or approved and its last date is over: nothing is
+/// being held for the organiser any more.
+fn finished(conn: &Connection, bk: &BookingDto) -> rusqlite::Result<bool> {
+    Ok(match bk.status.as_str() {
+        "declined" | "cancelled" => true,
+        "approved" => {
+            let (rule, _, _) = current_slot(conn, bk)?;
+            occurrences(&rule).last().is_none_or(|last| last.end <= now(conn))
+        }
+        _ => false,
+    })
+}
+
 async fn public_status(church: Church, Path(token): Path<String>) -> ApiResult<Value> {
     let conn = church.conn();
     let bk = get_booking_by_token(&conn, &token)?;
@@ -938,6 +982,10 @@ async fn public_status(church: Church, Path(token): Path<String>) -> ApiResult<V
         "status": bk.status,
         "title": bk.title,
         "organiser_name": bk.organiser_name,
+        "organisation": bk.organisation,
+        "email": bk.email,
+        "phone": bk.phone,
+        "rights": privacy::rights_json(&bk.status, finished(&conn, &bk)?, bk.paused),
         "room": refs.rooms.get(&room_id).cloned().unwrap_or_default(),
         "description": rule.describe(),
         "start_at": first,
@@ -964,6 +1012,7 @@ async fn public_data(church: Church, Path(token): Path<String>) -> Result<Respon
     let request = json!({
         "reference": format!("Room booking #{}", bk.id),
         "status": bk.status,
+        "paused_by_you": bk.paused,
         "sent_at": bk.created_at,
         "last_changed_at": bk.updated_at,
         "decided_at": bk.decided_at,
@@ -1013,6 +1062,67 @@ async fn public_cancel(church: Church, Path(token): Path<String>) -> ApiResult<V
         return Err(ApiError::conflict("This booking can no longer be cancelled online", None));
     }
     set_status(&mut conn, &bk, "cancelled", None, ORGANISER)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// "Correct my details".
+async fn public_contact(church: Church, Path(token): Path<String>, Json(b): Json<privacy::ContactIn>) -> ApiResult<Value> {
+    let conn = church.conn();
+    let bk = get_booking_by_token(&conn, &token)?;
+    privacy::correct(&conn, privacy::Table::Bookings, bk.id, &privacy::clean_contact(&b)?)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PauseIn {
+    paused: bool,
+}
+
+/// "Pause my request" / "Resume".
+async fn public_pause(church: Church, Path(token): Path<String>, Json(b): Json<PauseIn>) -> ApiResult<Value> {
+    let mut conn = church.conn();
+    let bk = get_booking_by_token(&conn, &token)?;
+    if b.paused && !bk.paused && !privacy::can_pause(&bk.status, finished(&conn, &bk)?) {
+        return Err(ApiError::conflict(
+            "The church needs your details while it's holding the room for you. Cancel the booking if you'd rather they didn't use them.",
+            None,
+        ));
+    }
+    let tx = conn.transaction()?;
+    privacy::set_paused(&tx, privacy::Table::Bookings, bk.id, b.paused)?;
+    tx.commit()?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DeleteIn {
+    /// Cancel it too, if it's approved and still to happen.
+    #[serde(default)]
+    cancel: bool,
+}
+
+/// "Delete my details": depersonalises the booking (cancelling it first if
+/// it's pending, or approved and `cancel` is set).
+async fn public_delete(church: Church, Path(token): Path<String>, Json(b): Json<DeleteIn>) -> ApiResult<Value> {
+    let mut conn = church.conn();
+    let bk = get_booking_by_token(&conn, &token)?;
+    match privacy::can_delete(&bk.status, finished(&conn, &bk)?) {
+        privacy::Delete::Now => {}
+        privacy::Delete::Cancel if b.cancel => {}
+        privacy::Delete::Cancel => {
+            return Err(ApiError::conflict(
+                "The church needs your details while it's holding the room for you. Cancel the booking to delete them now.",
+                Some(json!({ "needs_cancel": true })),
+            ));
+        }
+        privacy::Delete::No => return Err(ApiError::conflict("This booking's details can't be deleted online", None)),
+    }
+    if matches!(bk.status.as_str(), "pending" | "approved") && !finished(&conn, &bk)? {
+        set_status(&mut conn, &bk, "cancelled", None, ORGANISER)?;
+    }
+    let tx = conn.transaction()?;
+    privacy::depersonalise_booking(&tx, bk.id)?;
+    tx.commit()?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1125,5 +1235,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/public/bookings", post(public_create))
         .route("/api/public/bookings/{token}", get(public_status))
         .route("/api/public/bookings/{token}/data", get(public_data))
+        .route("/api/public/bookings/{token}/contact", put(public_contact))
+        .route("/api/public/bookings/{token}/pause", post(public_pause))
+        .route("/api/public/bookings/{token}/delete", post(public_delete))
         .route("/api/public/bookings/{token}/cancel", post(public_cancel))
 }

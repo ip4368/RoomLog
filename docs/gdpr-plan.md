@@ -1,6 +1,7 @@
 # GDPR: where RoomLog falls short, and the plan to close the gaps
 
-Status: **proposal** (2026-12-01). Built so far: **Download your info** (B2/B3 downloads, 2026-12-01).
+Status: **proposal** (2026-12-01). Built so far: self-service rights for organisers and staff
+(B2 and B3: see, correct, download, pause, delete; 2026-12-02).
 
 This is an engineering review, not legal advice. Before opening sign-up to organisations, have
 the legal documents (terms, DPA, privacy notices) and the DPIA reviewed by someone qualified.
@@ -152,11 +153,11 @@ right then has a button for the people it concerns:
 
 | Right | Organisers (on the request's status page) | Staff (Settings → Your account) |
 |---|---|---|
-| **See** | The status page shows everything held: contact details, what was asked for, status, messages | Their account details, devices and the requests they decided |
+| **See** | The status page shows everything held: contact details, what was asked for, status, messages (built) | Their account details, devices and the requests they decided |
 | **Download** | **Download my details** (built). The home page's **Your requests on this device** downloads every saved request at once (built) | **Download my data** (built) |
-| **Correct** | **Correct my details**: name, organisation, email, phone | Edit their own name, email and phone |
-| **Pause** | **Pause my request**: staff can't see the contact details, no messages are sent, and it can't be decided until they resume it | **Pause my account**: logs them out everywhere and disables the login until an admin re-enables it |
-| **Delete** | **Delete my details**: depersonalised at once (see B2 for bookings still to happen) | **Delete my account** (not the last admin): the account goes, and their name on decisions becomes "Former staff member" |
+| **Correct** | **Correct my details**: name, organisation, email, phone (built) | Edit their own name and email (built; phone was already there) |
+| **Pause** | **Pause** (built): staff see "Paused by the organiser" and no contact details or status link, nothing is sent, and it can't be decided or changed until they resume it | **Pause my account** (built): logs them out everywhere and turns the login off until an admin turns it back on |
+| **Delete** | **Delete my details** (built): depersonalised at once (see B2 for bookings still to happen) | **Delete my account** (built; not the last admin): the account goes, and their name on decisions becomes "Former staff member" |
 | **Object** | Delete covers it: there's no other use to stop | Delete or pause covers it |
 
 The link (organisers) or the login (staff) is the proof it's them, so none of this waits for
@@ -243,7 +244,7 @@ item comes with tests in `src/tests.rs`, in the style already used.
   it's opened, plus a slow background pass over idle churches with limited concurrency. Cluster:
   each node sweeps the churches it serves. One function, `retention::sweep(conn, now)`, is used
   by all three, so it's tested once.
-* **B2. Self-service rights for organisers** (M). Status pages for both bookings
+* **B2. Self-service rights for organisers** (M, **built**: `src/privacy.rs`). Status pages for both bookings
   (`/booking/<token>`) and loans (`/status/<token>`) get:
   * **Download my details** (**built**, `src/mydata.rs`): a JSON file (`GET
     /api/public/{bookings,requests}/<token>/data`) with an `about` section (who holds it, why, who
@@ -254,16 +255,20 @@ item comes with tests in `src/tests.rs`, in the style already used.
   * **Your details:** the page shows the contact details held, not only the event.
   * **Correct my details:** name, organisation, email and phone (`PUT …/<token>/contact`),
     recorded in the audit log and shown to staff on the request.
-  * **Pause my request** (`POST …/<token>/pause` and `…/resume`, `restricted_at`, migration 6):
-    staff see "Paused by the organiser" instead of contact details, nothing is sent, and approve or
-    decline are refused until it's resumed. The 12-month clock keeps running; an admin can hold it
-    (B4).
-  * **Delete my details:** pending requests are cancelled and depersonalised at once. Requests
-    that are declined, cancelled or finished are depersonalised at once. Approved requests still
-    to happen offer **Cancel and delete**, because the church needs a contact for a booking it's
-    honouring.
+  * **Pause** (`POST …/<token>/pause` with `{"paused": true|false}`, `paused_at`, migration 6):
+    staff see "Paused by the organiser" instead of the name, contact details, notes, title and
+    status link, nothing is sent, and approving, declining, editing and asking groups are refused
+    until it's resumed. Only pending or finished requests can be paused: while the church is
+    holding a room or equipment it needs the contact, so the page offers cancelling instead. The
+    12-month clock keeps running; an admin can hold it (B4).
+  * **Delete my details** (`POST …/<token>/delete`, `anonymised_at`, migration 6): pending
+    requests are cancelled and depersonalised at once. Requests that are declined, cancelled or
+    finished are depersonalised at once. Approved requests still to happen offer **Cancel and
+    delete**, because the church needs a contact for a booking it's honouring. Equipment that's
+    out can't be deleted until it's back. `privacy::depersonalise_booking`/`_loan` are what B1
+    will run.
   * **Forget on this device**, per request and for all of them.
-* **B3. Self-service rights for staff** (S). **Settings → Your account**: **Download my data**
+* **B3. Self-service rights for staff** (S, **built**). **Settings → Your account**: **Download my data**
   (**built**: account, signed-in devices, requests they decided as references only, WhatsApp
   messages sent to them; never the password hash, session tokens or organisers' details). Staff
   can also edit their own name and email (today only an admin can; they can already edit their
@@ -388,7 +393,8 @@ a self-hosted church using it isn't left with a gap.
 2. **Soon after:** B3, B4 in the web app, C1, C2, C4, C7, C8, A4, E1.
 3. **Then:** C5, E2, E3, B8.
 
-Migration 6 should gather every schema change above (`anonymised_at`, `restricted_at`,
+Migration 6 (on the `gdpr` branch; it already adds `paused_at` and `anonymised_at`) should
+gather every schema change above while it's unreleased (`anonymised_at`, `paused_at`,
 `audit_log`, `erasures`, `contact_informed_at`, `events.public_title`,
 `sessions.last_seen_at`) so churches upgrade once. `migrate-all` already handles the hosted
 fleet.
