@@ -1,26 +1,29 @@
 //! WhatsApp notifications and approvals.
 //!
-//! RoomLog talks to the WhatsApp helper (`whatsapp-helper/`), a small service
-//! that links one WhatsApp number the way WhatsApp Web does. That is not an
-//! official integration: WhatsApp can ban the number (see its README). So
-//! nothing here is essential: every decision can still be made in the app, and
-//! the feature is only offered when RoomLog hosts a single church (one banned
-//! number must not take out many churches, and church admins must not be able
-//! to point the server at arbitrary addresses).
+//! RoomLog reaches WhatsApp through a [`Provider`] (see `provider.rs`): today the unofficial
+//! helper (`whatsapp-helper/`), which can get the number banned. This module doesn't depend
+//! on the provider. Nothing here is essential: every decision can still be made in the app. The feature is only offered when RoomLog hosts a single church:
+//! messages would otherwise come from one number for every church (and one banned number
+//! would silence them all), and church admins must not be able to point the server at
+//! arbitrary addresses.
 //!
 //! What it does:
 //! * New requests from the public forms go to staff who opted in: those with
 //!   the bookings role for rooms, the AV role for loans. When the request can
-//!   simply be approved, they get a poll ("Approve" / "Decline"); otherwise a
-//!   message with a link. A vote runs exactly the same checks as the app.
+//!   simply be approved, they get a question ("Approve" / "Decline" poll);
+//!   otherwise a message with a link. A vote runs exactly the same
+//!   checks as the app.
 //! * Organisers who ask for it hear when their request is decided.
-//! * AV staff can ask a regular group's contact, with a Yes/No poll, to manage
+//! * AV staff can ask a regular group's contact, with a Yes/No question, to manage
 //!   with less; "Yes" records the reductions.
 //!
 //! Messages are written to `whatsapp_outbox` in the same transaction as the
-//! change that caused them, and a background task hands them to the helper,
-//! retrying while it's down. Votes come back to `POST /api/whatsapp/events`,
-//! signed with the shared webhook secret.
+//! change that caused them, and a background task hands them to the provider,
+//! retrying while it's down. Answers come back to `POST /api/whatsapp/events`,
+//! signed by the helper.
+
+mod helper;
+pub mod provider;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,11 +36,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::{Duration, NaiveDateTime, Utc};
-use hmac::{Hmac, KeyInit, Mac};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::Sha256;
+
+pub use provider::{Event, Provider, SendError, Sent, Vote};
 
 use crate::api::{self, ApiError, ApiResult, AppState, clean};
 use crate::auth::{self, Role, Staff};
@@ -47,7 +50,7 @@ use crate::engine::Id;
 use crate::recurrence::{Recurrence, Rule};
 use crate::tenancy::{Church, ChurchDb};
 
-/// Set at startup when this server has a WhatsApp helper. Without one, nothing
+/// Set at startup when this server has a WhatsApp provider. Without one, nothing
 /// is queued, even if a church's settings say WhatsApp is on (e.g. a database
 /// moved from a self-hosted server to a shared one).
 pub static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -65,156 +68,11 @@ pub const NO: &str = "No, sorry";
 /// for a few hours shouldn't lose anything).
 const MAX_ATTEMPTS: i64 = 30;
 const GIVE_UP_AFTER_HOURS: i64 = 24;
-/// How far apart the helper's clock and ours may be for a signed event.
-const MAX_CLOCK_SKEW_SECS: i64 = 300;
 /// Sent and failed messages are kept this long (for the list in Settings, and
 /// so late votes on old polls are still recognised).
 const KEEP_DAYS: i64 = 90;
 
-// ------------------------------------------------------------------ helper
-
-/// How to reach the WhatsApp helper. From the environment:
-/// `WHATSAPP_HELPER_URL`, `WHATSAPP_HELPER_TOKEN`, `WHATSAPP_WEBHOOK_SECRET`.
-pub struct Helper {
-    url: String,
-    token: String,
-    webhook_secret: String,
-    /// For sending: generous, as the helper spaces messages a few seconds apart.
-    agent: ureq::Agent,
-    /// For status checks from the Settings page, which shouldn't hang.
-    quick: ureq::Agent,
-}
-
-/// Why a message didn't go.
-#[derive(Debug, PartialEq)]
-pub enum SendError {
-    /// Worth trying again (the helper is down, or not connected right now).
-    Later(String),
-    /// Will never work (e.g. the number isn't on WhatsApp).
-    Never(String),
-}
-
-impl Helper {
-    pub fn new(url: &str, token: &str, webhook_secret: &str) -> Helper {
-        // The helper runs next to RoomLog: never go through an HTTP proxy from
-        // the environment (Docker often sets one), which couldn't reach it.
-        let agent = |secs| {
-            ureq::Agent::new_with_config(
-                ureq::Agent::config_builder()
-                    .timeout_global(Some(StdDuration::from_secs(secs)))
-                    .http_status_as_error(false)
-                    .proxy(None)
-                    .build(),
-            )
-        };
-        Helper {
-            url: url.trim().trim_end_matches('/').to_string(),
-            token: token.to_string(),
-            webhook_secret: webhook_secret.to_string(),
-            // Longer than the helper can take (a number lookup plus whatsmeow's own ~75s
-            // timeout), so RoomLog doesn't give up on a message that is about to go out.
-            agent: agent(180),
-            quick: agent(5),
-        }
-    }
-
-    /// `None` if `WHATSAPP_HELPER_URL` isn't set.
-    pub fn from_env() -> Result<Option<Helper>, String> {
-        let var = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-        let Some(url) = var("WHATSAPP_HELPER_URL") else { return Ok(None) };
-        let token = var("WHATSAPP_HELPER_TOKEN").ok_or("Set WHATSAPP_HELPER_TOKEN to the helper's WA_TOKEN")?;
-        let secret = var("WHATSAPP_WEBHOOK_SECRET").ok_or("Set WHATSAPP_WEBHOOK_SECRET to the helper's WA_WEBHOOK_SECRET")?;
-        if secret.len() < 16 {
-            return Err("WHATSAPP_WEBHOOK_SECRET must be at least 16 characters".into());
-        }
-        Ok(Some(Helper::new(&url, &token, &secret)))
-    }
-
-    fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<(u16, Vec<u8>), String> {
-        let url = format!("{}{path}", self.url);
-        let auth = format!("Bearer {}", self.token);
-        let agent = if path.starts_with("/send/") { &self.agent } else { &self.quick };
-        let resp = match body {
-            None if method == "GET" => agent.get(&url).header(header::AUTHORIZATION.as_str(), &auth).call(),
-            body => agent
-                .post(&url)
-                .header(header::AUTHORIZATION.as_str(), &auth)
-                .header(header::CONTENT_TYPE.as_str(), "application/json")
-                .send(body.cloned().unwrap_or(json!({})).to_string()),
-        }
-        .map_err(|e| format!("Can't reach the WhatsApp helper at {}: {e}", self.url))?;
-        let status = resp.status().as_u16();
-        let bytes = resp.into_body().read_to_vec().map_err(|e| e.to_string())?;
-        Ok((status, bytes))
-    }
-
-    fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, SendError> {
-        let (status, bytes) = self.request(method, path, body).map_err(SendError::Later)?;
-        let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        let msg = || v["error"].as_str().map_or_else(|| format!("the helper answered {status}"), String::from);
-        match status {
-            200..=299 => Ok(v),
-            400 => Err(SendError::Never(msg())),
-            401 => Err(SendError::Later("the helper refused RoomLog's token: check WHATSAPP_HELPER_TOKEN".into())),
-            _ => Err(SendError::Later(msg())),
-        }
-    }
-
-    /// Sends one message. Returns WhatsApp's message id and the chat it went to.
-    pub fn send(&self, to_phone: &str, body: &str, options: Option<&[String]>, reference: &str) -> Result<(String, String), SendError> {
-        let reply = match options {
-            Some(options) => self.call(
-                "POST",
-                "/send/poll",
-                Some(&json!({ "to": to_phone, "question": body, "options": options, "ref": reference })),
-            )?,
-            None => self.call("POST", "/send/text", Some(&json!({ "to": to_phone, "text": body })))?,
-        };
-        let id = reply["id"].as_str().unwrap_or_default().to_string();
-        if id.is_empty() {
-            return Err(SendError::Later("the helper didn't say what it sent".into()));
-        }
-        Ok((id, reply["to"].as_str().unwrap_or_default().to_string()))
-    }
-
-    pub fn status(&self) -> Result<Value, String> {
-        self.call("GET", "/status", None).map_err(|e| match e {
-            SendError::Later(m) | SendError::Never(m) => m,
-        })
-    }
-
-    fn qr_png(&self) -> Result<Vec<u8>, String> {
-        match self.request("GET", "/qr.png", None)? {
-            (200, bytes) => Ok(bytes),
-            (404, _) => Err("There's no code to scan: the number is already linked, or the helper is still starting".into()),
-            (status, _) => Err(format!("the helper answered {status}")),
-        }
-    }
-
-    fn unlink(&self) -> Result<(), String> {
-        self.call("POST", "/logout", None).map(|_| ()).map_err(|e| match e {
-            SendError::Later(m) | SendError::Never(m) => m,
-        })
-    }
-
-    /// Checks a webhook call really came from the helper: `X-RoomLog-Signature`
-    /// is `sha256=` + hex HMAC-SHA256 of `<X-RoomLog-Timestamp>.<body>`.
-    pub fn verify(&self, headers: &HeaderMap, body: &[u8], now_unix: i64) -> bool {
-        let get = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).unwrap_or("");
-        let Ok(ts) = get("x-roomlog-timestamp").parse::<i64>() else { return false };
-        if (now_unix - ts).abs() > MAX_CLOCK_SKEW_SECS {
-            return false;
-        }
-        let Some(sig) = get("x-roomlog-signature").strip_prefix("sha256=").and_then(from_hex) else { return false };
-        let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(self.webhook_secret.as_bytes()) else { return false };
-        mac.update(ts.to_string().as_bytes());
-        mac.update(b".");
-        mac.update(body);
-        mac.verify_slice(&sig).is_ok()
-    }
-}
-
-fn from_hex(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn from_hex(s: &str) -> Option<Vec<u8>> {
     if !s.len().is_multiple_of(2) {
         return None;
     }
@@ -354,7 +212,7 @@ fn queue(conn: &Connection, m: Msg) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn truncate(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         return s.to_string();
     }
@@ -567,13 +425,13 @@ pub fn loan_update(conn: &Connection, id: Id) -> Result<(), ApiError> {
 
 // ------------------------------------------------------------------ sender
 
-/// Starts the background task that hands queued messages to the helper.
-pub fn start(db: Arc<ChurchDb>, helper: Arc<Helper>) {
+/// Starts the background task that hands queued messages to the provider.
+pub fn start(db: Arc<ChurchDb>, provider: Arc<dyn Provider>) {
     ACTIVE.store(true, Ordering::Relaxed);
     tokio::spawn(async move {
         loop {
-            let (db2, helper2) = (db.clone(), helper.clone());
-            if let Err(e) = tokio::task::spawn_blocking(move || send_due(&db2, &helper2)).await {
+            let (db2, provider2) = (db.clone(), provider.clone());
+            if let Err(e) = tokio::task::spawn_blocking(move || send_due(&db2, provider2.as_ref())).await {
                 tracing::error!("WhatsApp sender failed: {e}");
             }
             // New messages wake us; failed ones are retried on a timer.
@@ -582,7 +440,7 @@ pub fn start(db: Arc<ChurchDb>, helper: Arc<Helper>) {
     });
 }
 
-struct Outgoing {
+struct Queued {
     id: Id,
     to: String,
     body: String,
@@ -592,8 +450,8 @@ struct Outgoing {
 }
 
 /// Sends everything that's due. Blocking: the database lock is only held
-/// between sends, never while waiting for the helper.
-pub fn send_due(db: &ChurchDb, helper: &Helper) {
+/// between sends, never while waiting for the provider.
+pub fn send_due(db: &ChurchDb, provider: &dyn Provider) {
     loop {
         let batch = {
             let conn = db.conn();
@@ -610,7 +468,12 @@ pub fn send_due(db: &ChurchDb, helper: &Helper) {
         }
         for m in batch {
             let reference = format!("outbox:{}", m.id);
-            let result = helper.send(&m.to, &m.body, m.options.as_deref(), &reference);
+            let result = provider.send(&provider::Outgoing {
+                to: &m.to,
+                body: &m.body,
+                options: m.options.as_deref(),
+                reference: &reference,
+            });
             let conn = db.conn();
             if let Err(e) = record(&conn, &m, result) {
                 tracing::error!("recording a WhatsApp message: {e}");
@@ -625,7 +488,7 @@ pub fn send_due(db: &ChurchDb, helper: &Helper) {
     }
 }
 
-fn due(conn: &Connection) -> rusqlite::Result<Vec<Outgoing>> {
+fn due(conn: &Connection) -> rusqlite::Result<Vec<Queued>> {
     if !flag(conn, "whatsapp_enabled", false)? {
         return Ok(vec![]);
     }
@@ -634,7 +497,7 @@ fn due(conn: &Connection) -> rusqlite::Result<Vec<Outgoing>> {
          WHERE status = 'pending' AND next_attempt_at <= ?1 ORDER BY id LIMIT 20",
     )?;
     let rows = stmt.query_map([fmt_dt(utc_now())], |r| {
-        Ok(Outgoing {
+        Ok(Queued {
             id: r.get(0)?,
             to: r.get(1)?,
             body: r.get(2)?,
@@ -646,11 +509,11 @@ fn due(conn: &Connection) -> rusqlite::Result<Vec<Outgoing>> {
     rows.collect()
 }
 
-fn record(conn: &Connection, m: &Outgoing, result: Result<(String, String), SendError>) -> rusqlite::Result<()> {
+fn record(conn: &Connection, m: &Queued, result: Result<Sent, SendError>) -> rusqlite::Result<()> {
     let now = utc_now();
     let attempts = m.attempts + 1;
     match result {
-        Ok((message_id, chat)) => {
+        Ok(Sent { message_id, chat }) => {
             conn.execute(
                 "UPDATE whatsapp_outbox SET status = 'sent', attempts = ?1, message_id = ?2, chat = ?3, sent_at = ?4,
                  last_error = '' WHERE id = ?5",
@@ -687,42 +550,46 @@ fn record(conn: &Connection, m: &Outgoing, result: Result<(String, String), Send
 
 /// `POST /api/whatsapp/events`: what the helper heard back.
 async fn events(State(st): State<AppState>, church: Church, headers: HeaderMap, body: Bytes) -> Response {
-    let Some(helper) = &st.whatsapp else {
+    let Some(provider) = &st.whatsapp else {
         return ApiError::not_found().into_response();
     };
-    if !helper.verify(&headers, &body, Utc::now().timestamp()) {
-        tracing::warn!("ignored a WhatsApp event with a missing or wrong signature");
-        return ApiError::unauthorized_msg("Bad signature").into_response();
-    }
-    let Ok(ev) = serde_json::from_slice::<Value>(&body) else {
-        return ApiError::bad("Not JSON").into_response();
+    let evs = match provider.events(&headers, &body, Utc::now().timestamp()) {
+        Ok(evs) => evs,
+        Err(provider::Rejected::Unsigned) => {
+            tracing::warn!("ignored a WhatsApp event with a missing or wrong signature");
+            return ApiError::unauthorized_msg("Bad signature").into_response();
+        }
+        Err(provider::Rejected::Malformed(m)) => return ApiError::bad(m).into_response(),
     };
     let mut conn = church.conn();
-    match handle_event(&mut conn, &ev) {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
-        // Only our own failures: the helper will try again.
-        Err(e) => {
+    for ev in &evs {
+        // Only our own failures: the helper will try again, and handling an event
+        // twice is harmless.
+        if let Err(e) = handle_event(&mut conn, ev) {
             tracing::error!("handling a WhatsApp event: {e}");
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response()
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response();
         }
     }
+    Json(json!({ "ok": true })).into_response()
 }
 
-pub fn handle_event(conn: &mut Connection, ev: &Value) -> Result<(), ApiError> {
+/// Acts on one event. Each can arrive more than once (the helper delivers until RoomLog
+/// confirms), so handling it again must change nothing.
+pub fn handle_event(conn: &mut Connection, ev: &Event) -> Result<(), ApiError> {
     let at = fmt_dt(utc_now());
-    match ev["type"].as_str().unwrap_or("") {
-        "poll_vote" => handle_vote(conn, ev),
-        "connected" => {
+    match ev {
+        Event::Vote(v) => handle_vote(conn, v),
+        Event::Connected => {
             conn.execute("DELETE FROM settings WHERE key = 'whatsapp_problem'", [])?;
             Ok(())
         }
-        "logged_out" => {
+        Event::LoggedOut => {
             let problem = format!("{at}|The number was unlinked from RoomLog (or banned). Link it again under Settings → WhatsApp.");
             db::set_setting(conn, "whatsapp_problem", &problem)?;
             Ok(())
         }
-        "temporary_ban" => {
-            let mins = ev["expires_in_seconds"].as_i64().unwrap_or(0) / 60;
+        Event::TemporaryBan { seconds } => {
+            let mins = seconds / 60;
             let problem = format!(
                 "{at}|WhatsApp temporarily blocked the number{}. Messages will wait until then; consider sending fewer.",
                 if mins > 0 { format!(" for about {mins} minutes") } else { String::new() }
@@ -731,7 +598,7 @@ pub fn handle_event(conn: &mut Connection, ev: &Value) -> Result<(), ApiError> {
             Ok(())
         }
         // Text replies and reactions: nothing to act on yet.
-        _ => Ok(()),
+        Event::Other => Ok(()),
     }
 }
 
@@ -771,24 +638,23 @@ fn mark_answered(conn: &Connection, poll: &Poll, answer: &str) -> rusqlite::Resu
     Ok(())
 }
 
-fn handle_vote(conn: &mut Connection, ev: &Value) -> Result<(), ApiError> {
+fn handle_vote(conn: &mut Connection, v: &Vote) -> Result<(), ApiError> {
     // We only send polls to people, never into group chats.
-    if ev["is_group"].as_bool().unwrap_or(false) {
+    if v.in_group {
         return Ok(());
     }
-    let poll_id = ev["poll_id"].as_str().unwrap_or("");
-    // Our own reference to the outbox row, handed back by the helper. It finds the poll
+    // Our own reference to the outbox row, handed back by the provider. It finds the poll
     // even if RoomLog never heard the message id back (e.g. it gave up waiting just as the
     // poll went out, and sent another).
-    let row: Id = ev["ref"].as_str().and_then(|r| r.strip_prefix("outbox:")).and_then(|r| r.parse().ok()).unwrap_or(0);
-    // An empty choice means they took their vote back: nothing to undo.
-    let Some(choice) = ev["options"].as_array().and_then(|o| o.first()).and_then(Value::as_str) else { return Ok(()) };
+    let row: Id = v.reference.strip_prefix("outbox:").and_then(|r| r.parse().ok()).unwrap_or(0);
+    // No choice means they took their vote back: nothing to undo.
+    let Some(choice) = v.choice.as_deref() else { return Ok(()) };
     let poll = conn
         .query_row(
             "SELECT id, to_phone, purpose, target_id, user_id, group_id, payload, answer, target_version FROM whatsapp_outbox
              WHERE (message_id = ?1 OR id = ?2) AND options IS NOT NULL
              ORDER BY message_id = ?1 DESC LIMIT 1",
-            params![poll_id, row],
+            params![v.message_id, row],
             |r| {
                 Ok(Poll {
                     id: r.get(0)?,
@@ -807,7 +673,7 @@ fn handle_vote(conn: &mut Connection, ev: &Value) -> Result<(), ApiError> {
     let Some(poll) = poll else { return Ok(()) };
     match poll.purpose.as_str() {
         "booking" | "loan" => staff_vote(conn, &poll, choice),
-        "ask" => group_answer(conn, &poll, choice, ev["sender_name"].as_str().unwrap_or("")),
+        "ask" => group_answer(conn, &poll, choice, &v.sender_name),
         _ => Ok(()),
     }
 }
@@ -977,8 +843,17 @@ fn group_answer(conn: &mut Connection, poll: &Poll, choice: &str, sender_name: &
 
 // ----------------------------------------------------------- admin and staff
 
-fn helper_or_404(st: &AppState) -> Result<&Arc<Helper>, ApiError> {
+fn provider_or_404(st: &AppState) -> Result<&Arc<dyn Provider>, ApiError> {
     st.whatsapp.as_ref().ok_or_else(|| ApiError::not_found_msg("WhatsApp isn't set up on this server"))
+}
+
+/// The provider, if it links a number by scanning a code (the helper).
+fn linked_device_or_404(st: &AppState) -> Result<Arc<dyn Provider>, ApiError> {
+    let provider = provider_or_404(st)?;
+    if provider.linked_device().is_none() {
+        return Err(ApiError::not_found_msg("There's no number to link on this server"));
+    }
+    Ok(provider.clone())
 }
 
 #[derive(Serialize)]
@@ -996,7 +871,7 @@ struct OutboxRow {
 }
 
 /// `GET /api/whatsapp`: whether WhatsApp is available and on; for admins also
-/// the settings, the helper's state and recent messages.
+/// the settings, the provider and its state, and recent messages.
 async fn overview(State(st): State<AppState>, staff: Staff, church: Church) -> ApiResult<Value> {
     let available = st.whatsapp.is_some();
     let (s, problem, counts, recent) = {
@@ -1034,25 +909,29 @@ async fn overview(State(st): State<AppState>, staff: Staff, church: Church) -> A
     if !staff.has(Role::Admin) {
         return Ok(Json(json!({ "available": available, "enabled": on })));
     }
-    // Asking the helper may take a moment; the database isn't locked meanwhile.
-    let helper = match &st.whatsapp {
-        Some(h) => {
-            let h = h.clone();
-            match tokio::task::spawn_blocking(move || h.status()).await {
-                Ok(Ok(v)) => json!({ "ok": true, "linked": v["linked"], "connected": v["connected"], "logged_in": v["logged_in"],
-                                     "phone": v["phone"], "waiting_for_scan": v["qr"].is_string() }),
+    // Asking the provider may take a moment; the database isn't locked meanwhile.
+    let (provider, connection) = match &st.whatsapp {
+        Some(p) => {
+            let p2 = p.clone();
+            let connection = match tokio::task::spawn_blocking(move || p2.status()).await {
+                Ok(Ok(mut v)) => {
+                    v["ok"] = json!(true);
+                    v
+                }
                 Ok(Err(e)) => json!({ "ok": false, "error": e }),
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
-            }
+            };
+            (json!({ "kind": p.kind(), "can_link": p.linked_device().is_some() }), connection)
         }
-        None => Value::Null,
+        None => (Value::Null, Value::Null),
     };
     let (problem_at, problem) = problem.split_once('|').map_or((String::new(), problem.clone()), |(a, b)| (a.into(), b.into()));
     Ok(Json(json!({
         "available": available,
         "enabled": on,
         "settings": s,
-        "helper": helper,
+        "provider": provider,
+        "connection": connection,
         "problem": problem,
         "problem_at": problem_at,
         "pending": counts.0,
@@ -1064,7 +943,7 @@ async fn overview(State(st): State<AppState>, staff: Staff, church: Church) -> A
 async fn put_settings(State(st): State<AppState>, staff: Staff, church: Church, Json(b): Json<Settings>) -> ApiResult<Settings> {
     staff.require(Role::Admin)?;
     if b.enabled {
-        helper_or_404(&st)?;
+        provider_or_404(&st)?;
     }
     let country_code = b.country_code.trim().trim_start_matches('+').to_string();
     if !country_code.is_empty() && (country_code.len() > 4 || !country_code.bytes().all(|c| c.is_ascii_digit()) || country_code.starts_with('0')) {
@@ -1091,8 +970,8 @@ async fn put_settings(State(st): State<AppState>, staff: Staff, church: Church, 
 /// The code to scan to link the number, as a PNG.
 async fn qr(State(st): State<AppState>, staff: Staff) -> Result<Response, ApiError> {
     staff.require(Role::Admin)?;
-    let helper = helper_or_404(&st)?.clone();
-    let png = tokio::task::spawn_blocking(move || helper.qr_png())
+    let provider = linked_device_or_404(&st)?;
+    let png = tokio::task::spawn_blocking(move || provider.linked_device().ok_or_else(|| "no number to link".to_string())?.qr_png())
         .await
         .map_err(|e| ApiError::unavailable(e.to_string()))?
         .map_err(ApiError::unavailable)?;
@@ -1101,8 +980,8 @@ async fn qr(State(st): State<AppState>, staff: Staff) -> Result<Response, ApiErr
 
 async fn unlink(State(st): State<AppState>, staff: Staff) -> ApiResult<Value> {
     staff.require(Role::Admin)?;
-    let helper = helper_or_404(&st)?.clone();
-    tokio::task::spawn_blocking(move || helper.unlink())
+    let provider = linked_device_or_404(&st)?;
+    tokio::task::spawn_blocking(move || provider.linked_device().ok_or_else(|| "no number to link".to_string())?.unlink())
         .await
         .map_err(|e| ApiError::unavailable(e.to_string()))?
         .map_err(ApiError::unavailable)?;
@@ -1112,7 +991,7 @@ async fn unlink(State(st): State<AppState>, staff: Staff) -> ApiResult<Value> {
 /// Sends a test message to the admin's own number.
 async fn test_message(State(st): State<AppState>, staff: Staff, church: Church) -> ApiResult<Value> {
     staff.require(Role::Admin)?;
-    helper_or_404(&st)?;
+    provider_or_404(&st)?;
     let conn = church.conn();
     if !is_on(&conn)? {
         return Err(ApiError::conflict("Turn WhatsApp on first", None));
@@ -1266,28 +1145,6 @@ mod tests {
         for (raw, cc) in [("07700 900123", ""), ("7700900123", "44"), ("+44 7700 abc", ""), ("+12", ""), ("++44770090012", ""), ("+0 1234567", "")] {
             assert!(normalize_phone(raw, cc).is_err(), "{raw}");
         }
-    }
-
-    #[test]
-    fn signatures() {
-        let h = Helper::new("http://127.0.0.1:1", "t", "a-long-enough-secret");
-        let body = br#"{"type":"connected"}"#;
-        let sign = |ts: i64, secret: &str| {
-            let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
-            mac.update(format!("{ts}.").as_bytes());
-            mac.update(body);
-            let sig: String = mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect();
-            let mut headers = HeaderMap::new();
-            headers.insert("x-roomlog-timestamp", ts.to_string().parse().unwrap());
-            headers.insert("x-roomlog-signature", format!("sha256={sig}").parse().unwrap());
-            headers
-        };
-        let now = 1_800_000_000;
-        assert!(h.verify(&sign(now, "a-long-enough-secret"), body, now));
-        assert!(!h.verify(&sign(now, "another-secret-entirely"), body, now), "wrong secret");
-        assert!(!h.verify(&sign(now - 3600, "a-long-enough-secret"), body, now), "replayed later");
-        assert!(!h.verify(&sign(now, "a-long-enough-secret"), b"{}", now), "body changed");
-        assert!(!h.verify(&HeaderMap::new(), body, now), "unsigned");
     }
 
     #[test]

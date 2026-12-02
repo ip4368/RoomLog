@@ -397,7 +397,7 @@ item comes with tests in `src/tests.rs`, in the style already used.
 Not part of this plan (decided 2026-12-01). It stays self-hosted only, as today, and RoomLog in
 hosted mode never queues messages. What to fix when it comes back:
 
-* Group contacts are messaged without opting in (`whatsapp.rs:1176`).
+* Group contacts are messaged without opting in (`ask_group` in `src/whatsapp/mod.rs`).
 * The helper stores every incoming message from anyone until delivered, and logs message bodies
   when it drops one (`events.go:234, 274`).
 * Organiser opt-in records no time or wording.

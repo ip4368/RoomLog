@@ -2363,7 +2363,7 @@ function whatsappCard() {
     const o = await GET('/api/whatsapp');
     card.replaceChildren(...whatsappCardBody(o, load).filter(Boolean));
     // While waiting for someone to scan the code, check back for it.
-    const waiting = o.helper && o.helper.ok && !o.helper.logged_in;
+    const waiting = o.connection && o.connection.ok && !o.connection.logged_in;
     if (waiting) timer = setTimeout(() => { if (card.isConnected) load().catch(() => {}); }, 5000);
   };
   load().catch((e) => card.replaceChildren(h('h2', {}, 'WhatsApp'), h('div', { class: 'banner bad' }, e.message)));
@@ -2377,7 +2377,7 @@ function whatsappCardBody(o, reload) {
       h('p', { class: 'muted small' }, "This isn't set up on this server. It needs the WhatsApp helper running next to a self-hosted RoomLog: see whatsapp-helper/README.md. It isn't offered when one server hosts many churches.")];
   }
   const s = o.settings;
-  const hp = o.helper || {};
+  const hp = o.connection || {};
   let status;
   if (!hp.ok) {
     status = h('div', { class: 'banner bad' }, `Can't reach the WhatsApp helper: ${hp.error || 'no answer'}`);
@@ -2428,7 +2428,7 @@ function whatsappCardBody(o, reload) {
     toast(`Sending to ${r.to}`);
     setTimeout(reload, 4000);
   }));
-  const unlink = hp.linked ? h('button', { class: 'small danger' }, 'Unlink this number') : null;
+  const unlink = o.provider && o.provider.can_link && hp.linked ? h('button', { class: 'small danger' }, 'Unlink this number') : null;
   if (unlink) unlink.addEventListener('click', busy(unlink, async () => {
     if (!confirm('Unlink the WhatsApp number from RoomLog? Messages stop until a number is linked again.')) return;
     await POST('/api/whatsapp/unlink');

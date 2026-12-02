@@ -2185,7 +2185,7 @@ mod whatsapp_flows {
     use super::{Client, at, next_sunday};
     use crate::auth::{self, Role};
     use crate::tenancy::{ChurchDb, Store};
-    use crate::whatsapp::{self, Helper};
+    use crate::whatsapp::{self, provider::Helper};
     use crate::{api, app, db};
 
     const SECRET: &str = "test-webhook-secret-123";
@@ -2264,7 +2264,7 @@ mod whatsapp_flows {
         async fn deliver(&self) -> Vec<Value> {
             let before = self.fake.sent.lock().unwrap().len();
             let (db, helper) = (self.db.clone(), self.helper.clone());
-            tokio::task::spawn_blocking(move || whatsapp::send_due(&db, &helper)).await.unwrap();
+            tokio::task::spawn_blocking(move || whatsapp::send_due(&db, &*helper)).await.unwrap();
             self.fake.sent.lock().unwrap()[before..].to_vec()
         }
 

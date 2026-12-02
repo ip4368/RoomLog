@@ -295,7 +295,7 @@ async fn serve(mode: cli::Mode) {
         eprintln!("{e}");
         std::process::exit(2);
     });
-    let whatsapp = whatsapp::Helper::from_env().unwrap_or_else(|e| {
+    let whatsapp = whatsapp::provider::from_env().unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(2);
     });
@@ -351,15 +351,17 @@ async fn serve(mode: cli::Mode) {
         maintenance::start_store(state.store.clone());
     }
     match (whatsapp, whatsapp_db) {
-        (Some(helper), Some(db)) => {
-            let helper = Arc::new(helper);
-            whatsapp::start(db, helper.clone());
-            state = state.with_whatsapp(helper);
-            tracing::info!("WhatsApp messages go through the helper; turn them on under Settings → WhatsApp");
+        (Some(provider), Some(db)) => {
+            tracing::info!(
+                "WhatsApp messages go through {}; turn them on under Settings → WhatsApp",
+                provider.kind().describe()
+            );
+            whatsapp::start(db, provider.clone());
+            state = state.with_whatsapp(provider);
         }
-        // One banned number would silence every church, and messages would
-        // come from the same number for all of them.
-        (Some(_), None) => tracing::warn!("WHATSAPP_HELPER_URL is ignored when hosting many churches"),
+        // Messages would come from the same number for every church (and one banned
+        // number would silence them all).
+        (Some(_), None) => tracing::warn!("The WHATSAPP_* settings are ignored when hosting many churches"),
         (None, _) => {}
     }
     run_app(state, &bind, &serving, replicator).await;

@@ -32,8 +32,8 @@ pub struct AppState {
     pub cookie_secure: bool,
     pub limiter: Arc<RateLimiter>,
     pub trust_proxy: TrustProxy,
-    /// The WhatsApp helper, when this server has one (single mode only).
-    pub whatsapp: Option<Arc<crate::whatsapp::Helper>>,
+    /// How WhatsApp messages go, when this server sends them (single mode only).
+    pub whatsapp: Option<Arc<dyn crate::whatsapp::Provider>>,
     /// Admins must use two-factor sign-in (`REQUIRE_ADMIN_2FA`).
     pub require_admin_2fa: bool,
 }
@@ -59,8 +59,8 @@ impl AppState {
     pub fn with_trust_proxy(self, trust_proxy: TrustProxy) -> Self {
         AppState { trust_proxy, ..self }
     }
-    pub fn with_whatsapp(self, helper: Arc<crate::whatsapp::Helper>) -> Self {
-        AppState { whatsapp: Some(helper), ..self }
+    pub fn with_whatsapp(self, provider: Arc<dyn crate::whatsapp::Provider>) -> Self {
+        AppState { whatsapp: Some(provider), ..self }
     }
 }
 

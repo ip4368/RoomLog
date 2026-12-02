@@ -258,7 +258,7 @@ const MIGRATIONS: &[&str] = &[
 
     ALTER TABLE occurrence_overrides ADD COLUMN kind_id INTEGER REFERENCES equipment_kinds(id) ON DELETE CASCADE;
     "#,
-    // 4: WhatsApp notifications (see src/whatsapp.rs). Staff can add a number
+    // 4: WhatsApp notifications (see src/whatsapp/). Staff can add a number
     // and opt in; organisers can ask for updates. Messages wait in an outbox
     // until the WhatsApp helper has sent them; a sent poll stays there so the
     // votes on it can be matched up (by message_id).
