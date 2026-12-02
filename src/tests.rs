@@ -595,7 +595,7 @@ async fn room_booking_workflow() {
     let detail = office.ok("GET", &format!("/api/bookings/{choir_id}"), None).await;
     assert_eq!(detail["booking"]["status"], "approved");
     assert_eq!(detail["booking"]["decided_by"], "Olive Office");
-    let groups = office.ok("GET", "/api/groups", None).await;
+    let groups = admin.ok("GET", "/api/groups", None).await;
     assert!(groups.as_array().unwrap().iter().any(|g| g["name"] == "Community Choir" && g["contact_email"] == "choir@example.org"));
 
     // The approved booking now occupies the room: the competing request clashes.
@@ -1808,6 +1808,52 @@ async fn admins_answer_data_requests_for_people_without_a_link() {
     assert_eq!(av.call("GET", "/api/data-requests?q=Admin", None).await.0, StatusCode::FORBIDDEN);
     let (st, _) = admin.call("POST", "/api/data-requests/erase", Some(json!({"q": "Admin"}))).await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "includes their own account");
+}
+
+#[tokio::test]
+async fn staff_see_contact_details_only_for_their_role() {
+    let mut admin = Client::new();
+    admin.login_admin().await;
+    let hall = admin.ok("POST", "/api/rooms", Some(json!({"name": "Hall"}))).await["id"].as_i64().unwrap();
+    let mic = admin.ok("POST", "/api/equipment", Some(json!({"name": "SM58"}))).await["id"].as_i64().unwrap();
+    admin.ok("PUT", "/api/stock", Some(json!({"room_id": hall, "type_id": mic, "quantity": 4}))).await;
+    for (u, r) in [("office", "bookings"), ("sound", "av")] {
+        admin.ok("POST", "/api/users", Some(json!({"username": u, "display_name": u, "roles": [r], "password": "password1"}))).await;
+    }
+    let (mut office, mut sound) = (admin.same_system(), admin.same_system());
+    office.login("office", "password1").await;
+    sound.login("sound", "password1").await;
+    let g = admin.ok("POST", "/api/groups", Some(json!({"name": "Youth", "contact_name": "Sam", "contact_phone": "0700 111", "contact_email": "sam@example.org"}))).await;
+    let mut public = admin.same_system();
+    let day = next_sunday() + Duration::days(2);
+    public
+        .ok("POST", "/api/public/bookings", Some(json!({"room_id": hall, "title": "Talk", "organiser_name": "Kim", "organisation": "Club",
+            "email": "kim@example.org", "start_at": at(day, "10:00"), "end_at": at(day, "11:00")})))
+        .await;
+    public
+        .ok("POST", "/api/public/requests", Some(json!({"organiser_name": "Pat", "email": "pat@example.org", "event_name": "Camp",
+            "pickup_at": at(day + Duration::days(1), "10:00"), "return_at": at(day + Duration::days(2), "10:00"),
+            "items": [{"type_id": mic, "quantity": 1}]})))
+        .await;
+
+    // Room bookings: the office sees how to reach the organiser; the AV team sees who it is.
+    assert_eq!(office.ok("GET", "/api/bookings/1", None).await["booking"]["email"], "kim@example.org");
+    let b = sound.ok("GET", "/api/bookings/1", None).await;
+    assert_eq!((b["booking"]["organiser_name"].as_str(), b["booking"]["email"].as_str()), (Some("Kim"), Some("")));
+    assert!(!sound.ok("GET", "/api/bookings", None).await.to_string().contains("kim@example.org"));
+    // Loans: the other way round.
+    assert_eq!(sound.ok("GET", "/api/loans/1", None).await["loan"]["email"], "pat@example.org");
+    assert_eq!(office.ok("GET", "/api/loans/1", None).await["loan"]["email"], "");
+    // Group contacts: the AV team (who ask them to manage with less) and admins.
+    assert_eq!(sound.ok("GET", "/api/groups", None).await[0]["contact_phone"], "0700 111");
+    let groups = office.ok("GET", "/api/groups", None).await;
+    assert_eq!((groups[0]["contact_name"].as_str(), groups[0]["contact_phone"].as_str()), (Some("Sam"), Some("")));
+    assert!(!office.ok("GET", &format!("/api/schedule?from={day}"), None).await.to_string().contains("0700 111"));
+    // Saving a group without seeing its phone and email keeps them.
+    let mut edit = groups[0].clone();
+    edit["notes"] = json!("Meets on Fridays");
+    office.ok("PUT", &format!("/api/groups/{}", g["id"]), Some(edit)).await;
+    assert_eq!(admin.ok("GET", "/api/groups", None).await[0]["contact_email"], "sam@example.org");
 }
 
 #[tokio::test]

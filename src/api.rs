@@ -700,8 +700,12 @@ fn list_group_rows(conn: &Connection) -> rusqlite::Result<Vec<GroupDto>> {
     rows.collect()
 }
 
-async fn list_groups(_: Staff, church: Church) -> ApiResult<Vec<GroupDto>> {
-    Ok(Json(list_group_rows(&church.conn())?))
+async fn list_groups(staff: Staff, church: Church) -> ApiResult<Vec<GroupDto>> {
+    let mut rows = list_group_rows(&church.conn())?;
+    if !staff.has(Role::Av) {
+        rows.iter_mut().for_each(hide_group_contact);
+    }
+    Ok(Json(rows))
 }
 
 fn clean_group(b: &GroupDto) -> Result<GroupDto, ApiError> {
@@ -728,10 +732,19 @@ async fn create_group(_: Staff, church: Church, Json(b): Json<GroupDto>) -> ApiR
     Ok(Json(g))
 }
 
-async fn update_group(_: Staff, church: Church, Path(id): Path<Id>, Json(b): Json<GroupDto>) -> ApiResult<GroupDto> {
+async fn update_group(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): Json<GroupDto>) -> ApiResult<GroupDto> {
     let conn = church.conn();
     let mut g = clean_group(&b)?;
     g.id = id;
+    if !staff.has(Role::Av) {
+        // They weren't shown the phone and email, so they can't have changed them.
+        let (phone, email): (String, String) = conn
+            .query_row("SELECT contact_phone, contact_email FROM groups WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+            .ok_or_else(ApiError::not_found)?;
+        g.contact_phone = phone;
+        g.contact_email = email;
+    }
     if conn.execute(
         "UPDATE groups SET name = ?1, contact_name = ?2, contact_phone = ?3, contact_email = ?4, notes = ?5,
              contact_informed_at = CASE WHEN ?7 THEN COALESCE(contact_informed_at, ?8) END
@@ -963,6 +976,24 @@ impl Refs {
     }
 }
 
+impl Refs {
+    /// Group contacts' phone and email only for staff who may need to ask
+    /// them (the AV role; docs/gdpr-plan.md, C1).
+    pub fn for_staff(mut self, staff: &Staff) -> Self {
+        if !staff.has(Role::Av) {
+            for g in self.groups.values_mut() {
+                hide_group_contact(g);
+            }
+        }
+        self
+    }
+}
+
+fn hide_group_contact(g: &mut GroupDto) {
+    g.contact_phone.clear();
+    g.contact_email.clear();
+}
+
 pub fn load_refs(conn: &Connection) -> rusqlite::Result<Refs> {
     let mut rooms = BTreeMap::new();
     let mut stmt = conn.prepare("SELECT id, name FROM rooms")?;
@@ -996,7 +1027,7 @@ struct ScheduleQuery {
     days: Option<i64>,
 }
 
-async fn schedule(_: Staff, church: Church, Query(q): Query<ScheduleQuery>) -> ApiResult<Value> {
+async fn schedule(staff: Staff, church: Church, Query(q): Query<ScheduleQuery>) -> ApiResult<Value> {
     let conn = church.conn();
     let from = q
         .from
@@ -1009,7 +1040,7 @@ async fn schedule(_: Staff, church: Church, Query(q): Query<ScheduleQuery>) -> A
     let occ: Vec<OccurrenceView> = db::expand_occurrences(&conn, &window)?;
     let loans = loans_overlapping(&conn, &window)?;
     let booked: BTreeMap<Id, Id> = db::booked_events(&conn)?.into_iter().map(|(e, (b, _))| (e, b)).collect();
-    Ok(Json(json!({ "occurrences": occ, "loans": loans, "booked_events": booked, "refs": load_refs(&conn)? })))
+    Ok(Json(json!({ "occurrences": occ, "loans": loans, "booked_events": booked, "refs": load_refs(&conn)?.for_staff(&staff) })))
 }
 
 /// Everything the staff calendar draws for a period: every room, church
@@ -1523,9 +1554,14 @@ async fn create_loan_admin(staff: Staff, church: Church, Json(b): Json<LoanIn>) 
     Ok(Json(json!({ "id": id, "token": token })))
 }
 
-async fn loan_detail(_: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
+async fn loan_detail(staff: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
     let conn = church.conn();
-    let loan = get_loan(&conn, id)?;
+    let mut loan = get_loan(&conn, id)?;
+    // Organisers' contact details: for the AV team (docs/gdpr-plan.md, C1).
+    if !staff.has(Role::Av) {
+        loan.email.clear();
+        loan.phone.clear();
+    }
     let s = db::get_settings(&conn)?;
     let now = now(&conn);
     let window = db::loan_occupancy(loan.pickup_at, loan.return_at, &loan.status, s.buffer_hours, now);
@@ -1574,7 +1610,7 @@ async fn loan_detail(_: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<
         "agreed_overrides": overrides,
         "stock": stock,
         "buffer_hours": s.buffer_hours,
-        "refs": load_refs(&conn)?,
+        "refs": load_refs(&conn)?.for_staff(&staff),
     })))
 }
 
@@ -1869,11 +1905,11 @@ struct CheckIn {
     items: Vec<Line>,
 }
 
-async fn admin_check(_: Staff, church: Church, Json(b): Json<CheckIn>) -> ApiResult<Value> {
+async fn admin_check(staff: Staff, church: Church, Json(b): Json<CheckIn>) -> ApiResult<Value> {
     let conn = church.conn();
     let v = validate_request_core(&conn, &b.pickup_at, &b.return_at, &b.items, false)?;
     let ev = evaluate_request(&conn, &v, None)?;
-    Ok(Json(json!({ "evaluation": ev, "refs": load_refs(&conn)? })))
+    Ok(Json(json!({ "evaluation": ev, "refs": load_refs(&conn)?.for_staff(&staff) })))
 }
 
 // ------------------------------------------------------------------ public

@@ -113,7 +113,13 @@ pub fn open_multi(data_dir: &Path, base_domain: &str, max_open: usize, rep: Opti
 /// `REPLICA_URL` (file:///path or s3://bucket/prefix): copy every change there.
 pub fn replicator_from_env() -> Result<Option<Arc<Replicator>>, String> {
     match std::env::var("REPLICA_URL").ok().filter(|v| !v.trim().is_empty()) {
-        Some(url) => Ok(Some(Replicator::new(Backend::from_url(url.trim())?))),
+        Some(url) => {
+            let key = match std::env::var("REPLICA_KEY").ok().filter(|v| !v.trim().is_empty()) {
+                Some(k) => Some(crate::replica::parse_replica_key(&k)?),
+                None => None,
+            };
+            Ok(Some(Replicator::with_key(Backend::from_url(url.trim())?, key)))
+        }
         None => Ok(None),
     }
 }

@@ -27,6 +27,7 @@ tracing-subscriber = { version = "0.3.23", features = ["json", "env-filter"] }
 ureq = "3.5.2"
 sha1 = "0.11"
 qrcode = { version = "0.15", default-features = false, features = ["svg"] }
+aes-gcm = "0.10"
 
 [dev-dependencies]
 http-body-util = "0.1.5"

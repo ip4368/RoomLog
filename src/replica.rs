@@ -265,11 +265,61 @@ pub struct Replicator {
     state: Mutex<State>,
     wake: Condvar,
     stopping: AtomicBool,
+    /// `REPLICA_KEY`: copies are encrypted before they leave the server.
+    key: Option<[u8; 32]>,
+}
+
+/// Starts an encrypted copy: then a 12-byte nonce and the AES-256-GCM
+/// ciphertext, with the church's replica name as associated data (so a copy
+/// can't be passed off as another church's).
+const SEALED: &[u8; 8] = b"RLSEAL01";
+
+/// `REPLICA_KEY`: 64 hex digits (e.g. `openssl rand -hex 32`).
+pub fn parse_replica_key(hex: &str) -> Result<[u8; 32], String> {
+    let hex = hex.trim();
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("REPLICA_KEY must be 64 hex digits (make one with: openssl rand -hex 32)".into());
+    }
+    let mut key = [0u8; 32];
+    for (i, k) in key.iter_mut().enumerate() {
+        *k = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).map_err(|e| e.to_string())?;
+    }
+    Ok(key)
+}
+
+fn seal(key: &[u8; 32], name: &str, plain: &[u8]) -> Result<Vec<u8>, String> {
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
+    let cipher = aes_gcm::Aes256Gcm::new(key.into());
+    let nonce: [u8; 12] = rand::random();
+    let sealed = cipher
+        .encrypt(&nonce.into(), Payload { msg: plain, aad: name.as_bytes() })
+        .map_err(|_| "encrypting the copy failed".to_string())?;
+    Ok([SEALED.as_slice(), &nonce, &sealed].concat())
+}
+
+/// Decrypts a copy if it's sealed; plain copies (made before `REPLICA_KEY`
+/// was set) come back as they are.
+fn open_sealed(key: Option<&[u8; 32]>, name: &str, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
+    let Some(rest) = bytes.strip_prefix(SEALED.as_slice()) else { return Ok(bytes) };
+    let key = key.ok_or("This copy is encrypted: set REPLICA_KEY to the key it was made with")?;
+    if rest.len() < 12 {
+        return Err("The encrypted copy is damaged".into());
+    }
+    let (nonce, sealed) = rest.split_at(12);
+    let cipher = aes_gcm::Aes256Gcm::new(key.into());
+    cipher
+        .decrypt(nonce.into(), Payload { msg: sealed, aad: name.as_bytes() })
+        .map_err(|_| "Can't decrypt this copy: wrong REPLICA_KEY, or it isn't this church's".to_string())
 }
 
 impl Replicator {
     pub fn new(backend: Backend) -> Arc<Replicator> {
-        Arc::new(Replicator { backend, state: Mutex::default(), wake: Condvar::new(), stopping: AtomicBool::new(false) })
+        Self::with_key(backend, None)
+    }
+
+    pub fn with_key(backend: Backend, key: Option<[u8; 32]>) -> Arc<Replicator> {
+        Arc::new(Replicator { backend, state: Mutex::default(), wake: Condvar::new(), stopping: AtomicBool::new(false), key })
     }
 
     pub fn describe(&self) -> String {
@@ -408,6 +458,10 @@ impl Replicator {
             conn.execute("VACUUM INTO ?1", [tmp.to_string_lossy()]).map_err(|e| format!("snapshot: {e}"))?;
             drop(conn);
             let bytes = std::fs::read(&tmp).map_err(|e| e.to_string())?;
+            let bytes = match &self.key {
+                Some(k) => seal(k, name, &bytes)?,
+                None => bytes,
+            };
             self.backend.put(&snapshot_key(name, epoch, Utc::now()), &bytes)
         })();
         let _ = std::fs::remove_file(&tmp);
@@ -494,6 +548,17 @@ impl Replicator {
         };
         let tmp = dest.with_extension("restoring");
         self.backend.get_to(&snap.key, &tmp)?;
+        let bytes = std::fs::read(&tmp).map_err(|e| e.to_string())?;
+        if bytes.starts_with(SEALED) {
+            let plain = open_sealed(self.key.as_ref(), name, bytes);
+            match plain {
+                Ok(p) => std::fs::write(&tmp, p).map_err(|e| e.to_string())?,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+            }
+        }
         // Make sure it's a database before putting it in place.
         rusqlite::Connection::open_with_flags(&tmp, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .and_then(|c| c.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0)))
@@ -515,6 +580,48 @@ mod tests {
     fn snap(day: u32, hour: u32, epoch: u64) -> Snapshot {
         let at = NaiveDate::from_ymd_opt(2026, 11, day).unwrap().and_hms_opt(hour, 0, 0).unwrap();
         Snapshot { key: format!("e{epoch}-{day}-{hour}"), epoch, at }
+    }
+
+    #[test]
+    fn copies_can_be_encrypted() {
+        let dir = std::env::temp_dir().join(format!("roomlog-sealed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("church.db");
+        let conn = rusqlite::Connection::open(&src).unwrap();
+        conn.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES ('Casey, casey@example.org');").unwrap();
+        drop(conn);
+        let key = parse_replica_key(&"ab".repeat(32)).unwrap();
+        assert!(parse_replica_key("short").is_err());
+        let plain = Replicator::new(Backend::Dir(dir.join("r")));
+        plain.upload("churches/1", &src, 0).unwrap();
+        let sealed = Replicator::with_key(Backend::Dir(dir.join("r")), Some(key));
+        std::thread::sleep(Duration::from_millis(5));
+        sealed.upload("churches/1", &src, 0).unwrap();
+
+        // What's stored says nothing about anyone.
+        let newest = &sealed.snapshots("churches/1").unwrap()[1];
+        let stored = std::fs::read(dir.join("r").join(&newest.key)).unwrap();
+        assert!(stored.starts_with(SEALED));
+        assert!(!stored.windows(5).any(|w| w == b"Casey"));
+
+        let out = dir.join("out.db");
+        let read = |p: &Path| rusqlite::Connection::open(p).unwrap().query_row("SELECT x FROM t", [], |r| r.get::<_, String>(0)).unwrap();
+        sealed.restore("churches/1", None, None, &out).unwrap().unwrap();
+        assert_eq!(read(&out), "Casey, casey@example.org");
+        std::fs::remove_file(&out).unwrap();
+        // Without the key, or with the wrong one, it can't be read.
+        assert!(plain.restore("churches/1", None, None, &out).unwrap_err().contains("REPLICA_KEY"));
+        let wrong = Replicator::with_key(Backend::Dir(dir.join("r")), Some([7; 32]));
+        assert!(wrong.restore("churches/1", None, None, &out).is_err());
+        assert!(!out.exists());
+        // Copies made before the key was set still restore.
+        let first = sealed.snapshots("churches/1").unwrap()[0].at;
+        sealed.restore("churches/1", None, Some(first), &out).unwrap().unwrap();
+        assert_eq!(read(&out), "Casey, casey@example.org");
+        // A copy can't be passed off as another church's.
+        assert!(open_sealed(Some(&key), "churches/2", stored).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

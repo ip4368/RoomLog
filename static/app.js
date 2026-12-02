@@ -2081,15 +2081,17 @@ async function pageGroups() {
     title: 'Regular groups', rowLabel: 'group', endpoint: '/api/groups', items: await GET('/api/groups'),
     intro: 'Groups that use the church regularly, and who to contact if they need to make do with less.',
     blank: { name: '', contact_name: '', contact_phone: '', contact_email: '', notes: '', contact_informed: false },
+    // Contacts' phone and email are for the AV team and admins (docs/gdpr-plan.md, C1).
     columns: [
       { label: 'Group', key: 'name' }, { label: 'Point of contact', key: 'contact_name' },
-      { label: 'Phone', key: 'contact_phone' }, { label: 'Email', key: 'contact_email' },
+      ...(hasRole('av') ? [{ label: 'Phone', key: 'contact_phone' }, { label: 'Email', key: 'contact_email' }] : []),
       { label: 'Told', key: 'contact_informed', render: (g) => (g.contact_name ? (g.contact_informed ? 'Yes' : 'Not yet') : '') }],
     fields: [
       { key: 'name', label: 'Group name', required: true },
       { key: 'contact_name', label: 'Point of contact' },
-      { key: 'contact_phone', label: 'Phone', type: 'tel' },
-      { key: 'contact_email', label: 'Email', type: 'email' },
+      ...(hasRole('av') ? [
+        { key: 'contact_phone', label: 'Phone', type: 'tel' },
+        { key: 'contact_email', label: 'Email', type: 'email' }] : []),
       { key: 'notes', label: 'Notes', type: 'textarea', hint: "Don't record health or other sensitive details here." },
       { key: 'contact_informed', label: 'The contact knows we keep these details to arrange rooms and equipment with them', type: 'checkbox' }],
   });

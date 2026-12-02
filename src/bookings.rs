@@ -728,7 +728,17 @@ struct ListQuery {
     status: Option<String>,
 }
 
-async fn list(_: Staff, church: Church, Query(q): Query<ListQuery>) -> ApiResult<Vec<BookingDto>> {
+/// Organisers' email and phone: for staff who handle room bookings
+/// (docs/gdpr-plan.md, C1). Everyone sees the name and organisation.
+fn contact_for(mut b: BookingDto, staff: &Staff) -> BookingDto {
+    if !staff.has(Role::Bookings) {
+        b.email.clear();
+        b.phone.clear();
+    }
+    b
+}
+
+async fn list(staff: Staff, church: Church, Query(q): Query<ListQuery>) -> ApiResult<Vec<BookingDto>> {
     let conn = church.conn();
     let today = now(&conn).date().format("%Y-%m-%d").to_string();
     let rows = match q.status.as_deref().filter(|s| !s.is_empty() && *s != "all") {
@@ -741,7 +751,7 @@ async fn list(_: Staff, church: Church, Query(q): Query<ListQuery>) -> ApiResult
         Some(s) => load_bookings(&conn, "WHERE status = ?1", &[&s])?,
         None => load_bookings(&conn, "", &[])?,
     };
-    Ok(Json(rows))
+    Ok(Json(rows.into_iter().map(|b| contact_for(b, &staff)).collect()))
 }
 
 async fn create(staff: Staff, church: Church, Json(b): Json<BookingIn>) -> ApiResult<Value> {
@@ -805,9 +815,9 @@ async fn delete(staff: Staff, church: Church, Extension(client): Extension<limit
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn detail(_: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
+async fn detail(staff: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
     let conn = church.conn();
-    let bk = get_booking(&conn, id)?;
+    let bk = contact_for(get_booking(&conn, id)?, &staff);
     let check = check_clashes(&conn, bk.room_id, &bk.rule, bk.event_id)?;
     let pending = bk.status == "pending";
     let competing = if pending { competing_pending(&conn, id, bk.room_id, &check.dates)? } else { vec![] };
@@ -831,7 +841,7 @@ async fn detail(_: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value
         "equipment_impact": impact,
         "cancelled_dates": cancelled_dates,
         "booked_events": booked,
-        "refs": load_refs(&conn)?,
+        "refs": load_refs(&conn)?.for_staff(&staff),
     })))
 }
 
