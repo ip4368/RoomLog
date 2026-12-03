@@ -190,6 +190,11 @@ struct SettingsIn {
     /// Left as it is if not sent. "" means the server's local time zone.
     #[serde(default)]
     time_zone: Option<String>,
+    /// Left as they are if not sent ("HH:MM"; the end may be "24:00").
+    #[serde(default)]
+    report_day_start: Option<String>,
+    #[serde(default)]
+    report_day_end: Option<String>,
 }
 
 async fn put_settings(
@@ -206,10 +211,23 @@ async fn put_settings(
         db::parse_time_zone(tz).map_err(ApiError::bad)?;
     }
     let conn = church.conn();
+    // Validate report hours as a pair, against what's saved for either not sent.
+    if b.report_day_start.is_some() || b.report_day_end.is_some() {
+        let cur = db::get_settings(&conn)?;
+        let start = b.report_day_start.as_deref().unwrap_or(&cur.report_day_start);
+        let end = b.report_day_end.as_deref().unwrap_or(&cur.report_day_end);
+        db::parse_report_hours(start, end).map_err(ApiError::bad)?;
+    }
     db::set_setting(&conn, "church_name", &required(&b.church_name, "Church name")?)?;
     db::set_setting(&conn, "buffer_hours", &b.buffer_hours.to_string())?;
     if let Some(tz) = &b.time_zone {
         db::set_setting(&conn, "time_zone", tz.trim())?;
+    }
+    if let Some(v) = &b.report_day_start {
+        db::set_setting(&conn, "report_day_start", v.trim())?;
+    }
+    if let Some(v) = &b.report_day_end {
+        db::set_setting(&conn, "report_day_end", v.trim())?;
     }
     crate::audit::record(&conn, &crate::audit::Actor::staff(&staff, &client.0), "settings changed", "church", "");
     Ok(Json(db::get_settings(&conn)?))

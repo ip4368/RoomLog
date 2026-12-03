@@ -594,6 +594,29 @@ pub struct Settings {
     pub buffer_hours: i64,
     /// IANA name, e.g. "Europe/London". Empty: the server's local time zone.
     pub time_zone: String,
+    /// The hours utilisation percentages are counted against, "HH:MM"
+    /// (the end may be "24:00"). See docs/utilisation-reports.md.
+    pub report_day_start: String,
+    pub report_day_end: String,
+}
+
+/// Parses report hours into minutes from midnight. The end may be "24:00".
+pub fn parse_report_hours(start: &str, end: &str) -> Result<(u32, u32), String> {
+    let mins = |s: &str, allow_24: bool| -> Option<u32> {
+        let (h, m) = s.trim().split_once(':')?;
+        let h: u32 = h.parse().ok()?;
+        let m: u32 = m.parse().ok()?;
+        if m > 59 || h > 24 || (h == 24 && (!allow_24 || m != 0)) {
+            return None;
+        }
+        Some(h * 60 + m)
+    };
+    let s = mins(start, false).ok_or_else(|| format!("Report day start \"{start}\" isn't a time like 08:00"))?;
+    let e = mins(end, true).ok_or_else(|| format!("Report day end \"{end}\" isn't a time like 22:00"))?;
+    if e <= s {
+        return Err("The report day must end after it starts".into());
+    }
+    Ok((s, e))
 }
 
 pub fn get_setting(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
@@ -606,6 +629,8 @@ pub fn get_settings(conn: &Connection) -> rusqlite::Result<Settings> {
         church_name: get("church_name")?.unwrap_or_else(|| "Our Church".into()),
         buffer_hours: get("buffer_hours")?.and_then(|v| v.parse().ok()).unwrap_or(12),
         time_zone: get("time_zone")?.unwrap_or_default(),
+        report_day_start: get("report_day_start")?.unwrap_or_else(|| "08:00".into()),
+        report_day_end: get("report_day_end")?.unwrap_or_else(|| "22:00".into()),
     })
 }
 
