@@ -847,9 +847,7 @@ fn due(conn: &Connection) -> rusqlite::Result<Vec<Outgoing>> {
             id: r.get(0)?,
             to: r.get(1)?,
             body: r.get(2)?,
-            options: r
-                .get::<_, Option<String>>(3)?
-                .and_then(|o| serde_json::from_str(&o).ok()),
+            options: r.get::<_, Option<String>>(3)?.and_then(|o| serde_json::from_str(&o).ok()),
             purpose: r.get(4)?,
             attempts: r.get(5)?,
             created_at: parse_dt(&r.get::<_, String>(6)?).unwrap_or_default(),
@@ -891,10 +889,7 @@ fn record(
                 } else {
                     Duration::minutes((1_i64 << (attempts - 1).min(6)).min(60))
                 };
-                tracing::warn!(
-                    "WhatsApp message {} not sent, trying again in {wait}: {error}",
-                    m.id
-                );
+                tracing::warn!("WhatsApp message {} not sent, trying again in {wait}: {error}", m.id);
                 conn.execute(
                     "UPDATE whatsapp_outbox SET attempts = ?1, next_attempt_at = ?2, last_error = ?3, provider = ?4 WHERE id = ?5",
                     params![attempts, fmt_dt(now + wait), error, kind.as_str(), m.id],
@@ -1581,19 +1576,13 @@ async fn put_settings(
     };
 
     let country_code = b.country_code.trim().trim_start_matches('+').to_string();
-    if !country_code.is_empty()
-        && (country_code.len() > 4
-            || !country_code.bytes().all(|c| c.is_ascii_digit())
-            || country_code.starts_with('0'))
-    {
+    if !country_code.is_empty() && (country_code.len() > 4 || !country_code.bytes().all(|c| c.is_ascii_digit()) || country_code.starts_with('0')) {
         return Err(ApiError::bad(
             "The country code is digits only, e.g. 44 for the UK or 1 for the US",
         ));
     }
     let public_url = b.public_url.trim().trim_end_matches('/').to_string();
-    if !public_url.is_empty()
-        && !(public_url.starts_with("https://") || public_url.starts_with("http://"))
-    {
+    if !public_url.is_empty() && !(public_url.starts_with("https://") || public_url.starts_with("http://")) {
         return Err(ApiError::bad(
             "RoomLog's address should start with https://",
         ));
