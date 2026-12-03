@@ -3210,3 +3210,119 @@ async fn bookings_remember_why_they_were_declined() {
     c.ok("POST", &format!("/api/bookings/{clashing}/status"), Some(json!({"status": "pending"}))).await;
     assert_eq!(reason(c.ok("GET", &format!("/api/bookings/{clashing}"), None).await), "");
 }
+
+#[tokio::test]
+async fn utilisation_is_recorded_and_survives_changes() {
+    let mut c = Client::new();
+    c.login_admin().await;
+    let id = |v: Value| v["id"].as_i64().unwrap();
+    let today = Local::now().date_naive();
+    let start = today - Duration::days(28);
+    let yesterday = today - Duration::days(1);
+
+    // Opening hours: the church's, and a room's own (canonical form saved).
+    let (s, _) = c.call("PUT", "/api/settings", Some(json!({"church_name": "Grace", "buffer_hours": 12, "opening_hours": "Mon 25-26"}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let saved = c.ok("PUT", "/api/settings", Some(json!({"church_name": "Grace", "buffer_hours": 12, "opening_hours": "every day 8-22"}))).await;
+    assert_eq!(saved["opening_hours"], "Daily 08:00-22:00");
+    let hall = id(c.ok("POST", "/api/rooms", Some(json!({"name": "Hall", "capacity": 100}))).await);
+    let small = id(c.ok("POST", "/api/rooms", Some(json!({"name": "Room 2", "capacity": 20, "opening_hours": "mon-fri 9-17"}))).await);
+    let rooms = c.ok("GET", "/api/rooms", None).await;
+    assert!(rooms.as_array().unwrap().iter().any(|r| r["opening_hours"] == "Mon-Fri 09:00-17:00"), "{rooms}");
+
+    let mic = id(c.ok("POST", "/api/equipment", Some(json!({"name": "SM58"}))).await);
+    c.ok("PUT", "/api/stock", Some(json!({"room_id": hall, "type_id": mic, "quantity": 2}))).await;
+
+    // A weekly group in the Hall for the last four weeks, and an evening in Room 2 (after its hours).
+    let weekly = json!({"title": "Youth", "room_id": hall, "group_id": null, "start_date": start.to_string(),
+                        "start_time": "10:00", "duration_minutes": 120, "recurrence": "weekly",
+                        "needs": [{"type_id": mic, "quantity": 2}]});
+    let youth = id(c.ok("POST", "/api/events", Some(weekly.clone())).await);
+    let evening = today - Duration::days(3);
+    c.ok("POST", "/api/events", Some(json!({"title": "Prayer", "room_id": small, "group_id": null,
+        "start_date": evening.to_string(), "start_time": "18:00", "duration_minutes": 120, "recurrence": "none"}))).await;
+
+    let path = format!("/api/reports/rooms?from={start}&to={yesterday}");
+    let room = |r: &Value, rid: i64| r["rooms"].as_array().unwrap().iter().find(|x| x["id"] == rid).unwrap().clone();
+    let r = c.ok("GET", &path, None).await;
+    assert_eq!(r["period"]["includes_reconstructed"], true, "the first run reconstructs history");
+    let h = room(&r, hall);
+    assert_eq!(h["busy_minutes"], 4 * 120);
+    assert_eq!(h["church_minutes"], 4 * 120);
+    assert_eq!(h["open_minutes"], 28 * 14 * 60);
+    assert_eq!(h["occurrences"], 4);
+    let wd = start.weekday().num_days_from_monday() as usize;
+    assert_eq!(h["heat_busy"][wd * 24 + 10], 4 * 60);
+    assert_eq!(h["heat_open"][wd * 24 + 10], 4 * 60);
+    let s2 = room(&r, small);
+    assert_eq!((s2["busy_minutes"].as_i64(), s2["out_of_hours_minutes"].as_i64()), (Some(0), Some(120)));
+    // Every room for 100+ people (just the Hall) was taken for those 8 hours, over 4 days.
+    let big = r["crunch"].as_array().unwrap().iter().find(|x| x["min_capacity"] == 100).unwrap();
+    assert_eq!((big["minutes"].as_i64(), big["days"].as_i64()), (Some(4 * 120), Some(4)));
+
+    // Cancelling one past date afterwards corrects its record.
+    let second = at(start + Duration::days(7), "10:00:00");
+    let ov = id(c.ok("POST", "/api/overrides", Some(json!({"event_id": youth, "occurrence_start": second}))).await);
+    let h = room(&c.ok("GET", &path, None).await, hall);
+    assert_eq!((h["busy_minutes"].as_i64(), h["cancelled"].as_i64()), (Some(3 * 120), Some(1)));
+    c.ok("DELETE", &format!("/api/overrides/{ov}"), None).await;
+    assert_eq!(room(&c.ok("GET", &path, None).await, hall)["busy_minutes"], 4 * 120);
+
+    // Moving the group to Room 2, then deleting it, doesn't rewrite where it met.
+    let mut moved = weekly.clone();
+    moved["room_id"] = json!(small);
+    c.ok("PUT", &format!("/api/events/{youth}"), Some(moved)).await;
+    let r = c.ok("GET", &path, None).await;
+    assert_eq!(room(&r, hall)["busy_minutes"], 4 * 120);
+    assert_eq!(room(&r, small)["out_of_hours_minutes"], 120);
+    c.ok("DELETE", &format!("/api/events/{youth}"), None).await;
+    assert_eq!(room(&c.ok("GET", &path, None).await, hall)["busy_minutes"], 4 * 120);
+
+    // Nor does deleting the room: it stays in the reports under its name.
+    c.ok("DELETE", &format!("/api/rooms/{small}"), None).await;
+    let gone = room(&c.ok("GET", &path, None).await, small);
+    assert_eq!((gone["name"].as_str(), gone["removed"].as_bool()), (Some("Room 2"), Some(true)));
+
+    // The raw record as a spreadsheet.
+    let (s, headers, _) = c.call_with("GET", &format!("/api/reports/usage.csv?from={start}&to={yesterday}"), None, &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(headers[header::CONTENT_TYPE].to_str().unwrap().starts_with("text/csv"));
+
+    // Equipment: the group's two mics, at most, used at once; nothing over stock.
+    let e = c.ok("GET", &format!("/api/reports/equipment?from={start}&to={yesterday}"), None).await;
+    let node = e["nodes"].as_array().unwrap().iter().find(|n| n["key"] == format!("m{mic}")).unwrap().clone();
+    assert_eq!((node["stock"].as_i64(), node["peak_used"].as_i64(), node["days_over"].as_i64()), (Some(2), Some(2), Some(0)));
+    assert_eq!(e["bucket"], "week");
+
+    // A loan asking for more than is free is remembered as short.
+    let sunday = next_sunday();
+    c.ok("POST", "/api/events", Some(json!({"title": "Service", "room_id": hall, "group_id": null,
+        "start_date": sunday.to_string(), "start_time": "09:00", "duration_minutes": 180, "recurrence": "weekly",
+        "needs": [{"type_id": mic, "quantity": 1}]}))).await;
+    c.ok("POST", "/api/loans", Some(json!({"organiser_name": "Pat", "pickup_at": at(sunday, "08:00"), "return_at": at(sunday, "13:00"),
+        "items": [{"type_id": mic, "quantity": 2}]}))).await;
+    let ahead = sunday + Duration::days(7);
+    let e = c.ok("GET", &format!("/api/reports/equipment?from={today}&to={ahead}"), None).await;
+    assert_eq!(e["loans"]["short_when_asked"], 1);
+    let node = e["nodes"].as_array().unwrap().iter().find(|n| n["key"] == format!("m{mic}")).unwrap().clone();
+    assert_eq!((node["short_units"].as_i64(), node["short_loans"].as_i64()), (Some(1), Some(1)));
+
+    // Why bookings were declined: said by staff, or worked out from a clash.
+    let book = |title: &str, s: String, e: String| json!({"room_id": hall, "title": title, "organiser_name": "Casey", "start_at": s, "end_at": e});
+    c.ok("POST", "/api/bookings", Some(book("Clashing", at(sunday, "10:00"), at(sunday, "11:00")))).await;
+    c.ok("POST", "/api/bookings", Some(book("Odd", at(sunday, "15:00"), at(sunday, "16:00")))).await;
+    let pending = c.ok("GET", "/api/bookings?status=pending", None).await;
+    let find = |t: &str| pending.as_array().unwrap().iter().find(|b| b["title"] == t).unwrap()["id"].as_i64().unwrap();
+    let (clashing, odd) = (find("Clashing"), find("Odd"));
+    let (s, _) = c.call("POST", &format!("/api/bookings/{odd}/status"), Some(json!({"status": "declined", "reason": "rude"}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    c.ok("POST", &format!("/api/bookings/{odd}/status"), Some(json!({"status": "declined", "reason": "unsuitable"}))).await;
+    c.ok("POST", &format!("/api/bookings/{clashing}/status"), Some(json!({"status": "declined"}))).await;
+    assert_eq!(c.ok("GET", &format!("/api/bookings/{clashing}"), None).await["booking"]["decline_reason"], "room_taken");
+    let r = c.ok("GET", &format!("/api/reports/rooms?from={today}&to={ahead}"), None).await;
+    assert_eq!(r["requests"]["declined_reasons"], json!({"room_taken": 1, "unsuitable": 1}));
+    assert_eq!(r["requests"]["room_taken_minutes"], 60);
+
+    let (s, _) = c.call("GET", &format!("/api/reports/rooms?from={today}&to={start}"), None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "end before start");
+}

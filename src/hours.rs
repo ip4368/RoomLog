@@ -176,7 +176,6 @@ impl Hours {
     }
 
     /// Opening ranges on a weekday (0 = Monday).
-    #[allow(dead_code)] // the reports use it
     pub fn on_weekday(&self, wd: usize) -> &[(i64, i64)] {
         &self.days[wd % 7]
     }

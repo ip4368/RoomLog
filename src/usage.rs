@@ -1,5 +1,5 @@
-//! Utilisation: the record of how rooms and equipment were actually used
-//! (docs/utilisation-reports.md).
+//! Utilisation: the record of how rooms and equipment were actually used, and
+//! the reports built from it (docs/utilisation-reports.md).
 //!
 //! Church events are rules ("every Sunday 10:00, Hall"), so the past is worked
 //! out from today's rules, and editing, cancelling or deleting one rewrites
@@ -13,21 +13,35 @@
 //! run reconstructs earlier history from the rules as they are now, marked
 //! `reconstructed`, as are past dates of events entered after the fact.
 //!
-//! Nothing personal is kept here: no titles, only ids, times and counts.
+//! Reports read only these records, `bookings` (requests and why they were
+//! declined), `loans` and `loan_shortfalls`. Nothing personal is kept here.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime};
+use axum::extract::Query;
+use axum::http::header;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime};
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::Deserialize;
+use serde_json::{Value, json};
 
-use crate::db::{self, OccurrenceView, fmt_dt, parse_dt};
-use crate::engine::{Evaluation, Id, Want};
-use crate::recurrence::Span;
+use crate::api::{ApiError, ApiResult, AppState, load_refs};
+use crate::auth::Staff;
+use crate::db::{self, OccurrenceView, fmt_dt, parse_dt, want_from_db};
+use crate::engine::{Catalog, Evaluation, Id, Want};
+use crate::hours::Hours;
+use crate::recurrence::{Rule, Span};
+use crate::tenancy::Church;
 
 const RECORDED_UNTIL: &str = "usage_recorded_until";
 const RECORDING_SINCE: &str = "usage_recording_since";
 /// How far back the first run reconstructs history.
 const BACKFILL_YEARS: i64 = 5;
+/// The longest period a report covers.
+const MAX_REPORT_DAYS: i64 = 5 * 366;
 
 // --------------------------------------------------------------- recording
 
@@ -163,6 +177,852 @@ pub fn record_loan_shortfalls(conn: &Connection, loan_id: Id, ev: &Evaluation) -
         )?;
     }
     Ok(())
+}
+
+// --------------------------------------------------------------- intervals
+//
+// Times as minutes since 1970-01-01 (church-local wall clock), and sets of
+// times as sorted, disjoint, half-open `[start, end)` lists.
+
+type Iv = (i64, i64);
+
+fn mins(t: NaiveDateTime) -> i64 {
+    t.and_utc().timestamp().div_euclid(60)
+}
+
+fn day_of(m: i64) -> i64 {
+    m.div_euclid(1440)
+}
+
+fn date_of_day(day: i64) -> NaiveDate {
+    NaiveDate::from_ymd_opt(1970, 1, 1).expect("epoch") + Duration::days(day)
+}
+
+/// 0 = Monday (1970-01-01 was a Thursday).
+fn weekday_of_day(day: i64) -> usize {
+    (day + 3).rem_euclid(7) as usize
+}
+
+fn union(mut v: Vec<Iv>) -> Vec<Iv> {
+    v.retain(|(a, b)| a < b);
+    v.sort_unstable();
+    let mut out: Vec<Iv> = Vec::with_capacity(v.len());
+    for (a, b) in v {
+        match out.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+fn intersect(a: &[Iv], b: &[Iv]) -> Vec<Iv> {
+    let (mut i, mut j, mut out) = (0, 0, Vec::new());
+    while i < a.len() && j < b.len() {
+        let (s, e) = (a[i].0.max(b[j].0), a[i].1.min(b[j].1));
+        if s < e {
+            out.push((s, e));
+        }
+        if a[i].1 < b[j].1 { i += 1 } else { j += 1 }
+    }
+    out
+}
+
+fn subtract(a: &[Iv], b: &[Iv]) -> Vec<Iv> {
+    let mut out = Vec::new();
+    let mut j = 0;
+    for &(mut s, e) in a {
+        while j < b.len() && b[j].1 <= s {
+            j += 1;
+        }
+        let mut k = j;
+        while k < b.len() && b[k].0 < e {
+            if b[k].0 > s {
+                out.push((s, b[k].0));
+            }
+            s = s.max(b[k].1);
+            k += 1;
+        }
+        if s < e {
+            out.push((s, e));
+        }
+    }
+    out
+}
+
+fn total(v: &[Iv]) -> i64 {
+    v.iter().map(|(a, b)| b - a).sum()
+}
+
+/// Calls `f(day, weekday, hour, minutes)` for each clock hour `iv` touches.
+fn each_hour(v: &[Iv], mut f: impl FnMut(i64, usize, usize, i64)) {
+    for &(a, b) in v {
+        let mut t = a;
+        while t < b {
+            let next = ((t.div_euclid(60)) + 1) * 60;
+            let end = next.min(b);
+            let day = day_of(t);
+            f(day, weekday_of_day(day), (t.rem_euclid(1440) / 60) as usize, end - t);
+            t = end;
+        }
+    }
+}
+
+/// When `hours` are open within `[p0, p1)`.
+fn open_times(hours: &Hours, p0: i64, p1: i64) -> Vec<Iv> {
+    let mut out = Vec::new();
+    for day in day_of(p0)..=day_of(p1 - 1).max(day_of(p0)) {
+        for &(a, b) in hours.on_weekday(weekday_of_day(day)) {
+            let (s, e) = ((day * 1440 + a).max(p0), (day * 1440 + b).min(p1));
+            if s < e {
+                out.push((s, e));
+            }
+        }
+    }
+    out
+}
+
+// ----------------------------------------------------------------- periods
+
+#[derive(Deserialize)]
+pub struct PeriodQuery {
+    from: Option<String>,
+    to: Option<String>,
+}
+
+/// The days a report covers (`to` included), and the times it measures:
+/// up to now, since only the past is recorded.
+struct Period {
+    from: NaiveDate,
+    to: NaiveDate,
+    p0: i64,
+    p1: i64,
+    now: NaiveDateTime,
+}
+
+impl Period {
+    fn read(conn: &Connection, q: &PeriodQuery) -> Result<Period, ApiError> {
+        let now = db::local_now(conn);
+        let date = |s: &Option<String>, field: &str| -> Result<Option<NaiveDate>, ApiError> {
+            match s.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                None => Ok(None),
+                Some(s) => NaiveDate::parse_from_str(s, "%Y-%m-%d").map(Some).map_err(|_| ApiError::bad(format!("{field} date is invalid"))),
+            }
+        };
+        let to = date(&q.to, "End")?.unwrap_or_else(|| now.date());
+        let from = date(&q.from, "Start")?.unwrap_or_else(|| to - Duration::days(364));
+        if to < from {
+            return Err(ApiError::bad("The end date is before the start date"));
+        }
+        if (to - from).num_days() >= MAX_REPORT_DAYS {
+            return Err(ApiError::bad("Reports cover at most five years"));
+        }
+        let p0 = mins(from.and_time(NaiveTime::MIN));
+        let p1 = mins((to + Duration::days(1)).and_time(NaiveTime::MIN)).min(mins(now)).max(p0);
+        Ok(Period { from, to, p0, p1, now })
+    }
+
+    fn json(&self, conn: &Connection) -> rusqlite::Result<Value> {
+        let since = db::get_setting(conn, RECORDING_SINCE)?;
+        let reconstructed: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM usage WHERE reconstructed = 1 AND end_at > ?1 AND start_at < ?2)",
+            params![fmt_dt(at(self.p0)), fmt_dt(at(self.p1))],
+            |r| r.get(0),
+        )?;
+        Ok(json!({
+            "from": self.from,
+            "to": self.to,
+            "measured_until": at(self.p1),
+            "now": self.now,
+            "recording_since": since.as_deref().and_then(parse_dt),
+            "includes_reconstructed": reconstructed,
+        }))
+    }
+}
+
+fn at(m: i64) -> NaiveDateTime {
+    chrono::DateTime::from_timestamp(m * 60, 0).map(|t| t.naive_utc()).unwrap_or_default()
+}
+
+// ------------------------------------------------------------ room report
+
+struct UsageRow {
+    id: Id,
+    room_id: Id,
+    room_name: String,
+    booking_id: Option<Id>,
+    group_id: Option<Id>,
+    start: NaiveDateTime,
+    end: NaiveDateTime,
+    attendees: Option<i64>,
+    cancelled: bool,
+    reconstructed: bool,
+}
+
+fn load_usage(conn: &Connection, p: &Period) -> rusqlite::Result<Vec<UsageRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, room_id, room_name, booking_id, group_id, start_at, end_at, attendees, cancelled, reconstructed
+         FROM usage WHERE end_at > ?1 AND start_at < ?2 ORDER BY start_at, id",
+    )?;
+    let rows = stmt.query_map(params![fmt_dt(at(p.p0)), fmt_dt(at(p.p1))], |r| {
+        Ok(UsageRow {
+            id: r.get(0)?,
+            room_id: r.get(1)?,
+            room_name: r.get(2)?,
+            booking_id: r.get(3)?,
+            group_id: r.get(4)?,
+            start: parse_dt(&r.get::<_, String>(5)?).unwrap_or_default(),
+            end: parse_dt(&r.get::<_, String>(6)?).unwrap_or_default(),
+            attendees: r.get(7)?,
+            cancelled: r.get(8)?,
+            reconstructed: r.get(9)?,
+        })
+    })?;
+    rows.collect()
+}
+
+struct RoomInfo {
+    id: Id,
+    name: String,
+    capacity: Option<i64>,
+    bookable: bool,
+    hours: Hours,
+    own_hours: bool,
+    removed: bool,
+}
+
+fn load_rooms(conn: &Connection, church_hours: &Hours) -> rusqlite::Result<Vec<RoomInfo>> {
+    let mut stmt = conn.prepare("SELECT id, name, capacity, bookable, opening_hours FROM rooms ORDER BY name")?;
+    let rows = stmt.query_map([], |r| {
+        let h: String = r.get(4)?;
+        let own = Hours::parse(&h).ok();
+        Ok(RoomInfo {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            capacity: r.get(2)?,
+            bookable: r.get(3)?,
+            own_hours: own.is_some(),
+            hours: own.unwrap_or_else(|| church_hours.clone()),
+            removed: false,
+        })
+    })?;
+    rows.collect()
+}
+
+fn church_hours(conn: &Connection) -> rusqlite::Result<Hours> {
+    Ok(Hours::parse(&db::get_settings(conn)?.opening_hours).unwrap_or_default())
+}
+
+fn month_key(day: i64) -> String {
+    date_of_day(day).format("%Y-%m").to_string()
+}
+
+/// Busy times per room (cancelled dates left out), clipped to the period.
+fn busy_by_room(usage: &[UsageRow], p: &Period, only_church: bool) -> HashMap<Id, Vec<Iv>> {
+    let mut m: HashMap<Id, Vec<Iv>> = HashMap::new();
+    for u in usage.iter().filter(|u| !u.cancelled && (!only_church || u.booking_id.is_none())) {
+        let (a, b) = (mins(u.start).max(p.p0), mins(u.end).min(p.p1));
+        if a < b {
+            m.entry(u.room_id).or_default().push((a, b));
+        }
+    }
+    m.into_iter().map(|(k, v)| (k, union(v))).collect()
+}
+
+fn rooms_report(conn: &Connection, p: &Period) -> Result<Value, ApiError> {
+    let hours = church_hours(conn)?;
+    let usage = load_usage(conn, p)?;
+    let mut rooms = load_rooms(conn, &hours)?;
+    // Rooms since removed keep their history, under the name they had.
+    let known: HashSet<Id> = rooms.iter().map(|r| r.id).collect();
+    let mut gone: BTreeMap<Id, String> = BTreeMap::new();
+    for u in usage.iter().filter(|u| !known.contains(&u.room_id)) {
+        gone.insert(u.room_id, u.room_name.clone());
+    }
+    for (id, name) in gone {
+        rooms.push(RoomInfo { id, name, capacity: None, bookable: false, hours: hours.clone(), own_hours: false, removed: true });
+    }
+
+    let busy = busy_by_room(&usage, p, false);
+    let church_busy = busy_by_room(&usage, p, true);
+    let mut months: BTreeSet<String> = BTreeSet::new();
+    for day in day_of(p.p0)..=day_of((p.p1 - 1).max(p.p0)) {
+        months.insert(month_key(day));
+    }
+    let mut free_by_room: HashMap<Id, Vec<Iv>> = HashMap::new();
+    let mut out_rooms = Vec::new();
+    for r in &rooms {
+        let open = open_times(&r.hours, p.p0, p.p1);
+        let all = busy.get(&r.id).cloned().unwrap_or_default();
+        let in_hours = intersect(&all, &open);
+        let outside = subtract(&all, &open);
+        let church = total(&intersect(church_busy.get(&r.id).map_or(&[][..], Vec::as_slice), &open));
+        let mut heat_busy = vec![0i64; 168];
+        let mut heat_open = vec![0i64; 168];
+        let mut heat_out = vec![0i64; 168];
+        let mut by_month: BTreeMap<String, [i64; 2]> = months.iter().map(|m| (m.clone(), [0, 0])).collect();
+        each_hour(&in_hours, |day, wd, h, m| {
+            heat_busy[wd * 24 + h] += m;
+            by_month.entry(month_key(day)).or_default()[0] += m;
+        });
+        each_hour(&open, |day, wd, h, m| {
+            heat_open[wd * 24 + h] += m;
+            by_month.entry(month_key(day)).or_default()[1] += m;
+        });
+        each_hour(&outside, |_, wd, h, m| heat_out[wd * 24 + h] += m);
+
+        let mine: Vec<&UsageRow> = usage.iter().filter(|u| u.room_id == r.id).collect();
+        // How full it was: attendees against capacity (bookings that said).
+        let mut fill = [0i64; 4];
+        if let Some(cap) = r.capacity.filter(|c| *c > 0) {
+            for u in mine.iter().filter(|u| !u.cancelled) {
+                if let Some(a) = u.attendees {
+                    let share = a as f64 / cap as f64;
+                    fill[if share < 0.25 { 0 } else if share < 0.5 { 1 } else if share <= 1.0 { 2 } else { 3 }] += 1;
+                }
+            }
+        }
+        if r.bookable && !r.removed {
+            free_by_room.insert(r.id, subtract(&open, &all));
+        }
+        let busy_total = total(&in_hours);
+        out_rooms.push(json!({
+            "id": r.id,
+            "name": r.name,
+            "capacity": r.capacity,
+            "bookable": r.bookable,
+            "removed": r.removed,
+            "hours": r.hours.to_text(),
+            "own_hours": r.own_hours,
+            "open_minutes": total(&open),
+            "busy_minutes": busy_total,
+            "church_minutes": church.min(busy_total),
+            "booking_minutes": (busy_total - church).max(0),
+            "out_of_hours_minutes": total(&outside),
+            "occurrences": mine.iter().filter(|u| !u.cancelled).count(),
+            "cancelled": mine.iter().filter(|u| u.cancelled).count(),
+            "fill": fill,
+            "heat_busy": heat_busy,
+            "heat_open": heat_open,
+            "heat_out": heat_out,
+            "months": by_month.values().collect::<Vec<_>>(),
+        }));
+    }
+
+    Ok(json!({
+        "period": p.json(conn)?,
+        "church_hours": hours.to_text(),
+        "months": months,
+        "rooms": out_rooms,
+        "crunch": crunch(&rooms, &free_by_room, &hours, p),
+        "requests": requests(conn, p)?,
+    }))
+}
+
+/// For each size of room, when none that big was free while the church was
+/// open: the clearest sign there isn't enough space. Rooms without a capacity
+/// only count towards "any room".
+fn crunch(rooms: &[RoomInfo], free: &HashMap<Id, Vec<Iv>>, hours: &Hours, p: &Period) -> Vec<Value> {
+    let bookable: Vec<&RoomInfo> = rooms.iter().filter(|r| free.contains_key(&r.id)).collect();
+    if bookable.is_empty() {
+        return Vec::new();
+    }
+    let mut sizes: BTreeSet<i64> = bookable.iter().filter_map(|r| r.capacity).collect();
+    sizes.insert(0);
+    let church_open = open_times(hours, p.p0, p.p1);
+    let mut out = Vec::new();
+    let mut seen: HashSet<Vec<Id>> = HashSet::new();
+    for size in sizes {
+        let ids: Vec<Id> = bookable.iter().filter(|r| size == 0 || r.capacity.is_some_and(|c| c >= size)).map(|r| r.id).collect();
+        if ids.is_empty() || !seen.insert(ids.clone()) {
+            continue;
+        }
+        let any_free = union(ids.iter().flat_map(|id| free[id].iter().copied()).collect());
+        let full = subtract(&church_open, &any_free);
+        let mut heat = vec![0i64; 168];
+        let mut days = BTreeSet::new();
+        each_hour(&full, |day, wd, h, m| {
+            heat[wd * 24 + h] += m;
+            days.insert(day);
+        });
+        out.push(json!({ "min_capacity": size, "rooms": ids, "minutes": total(&full), "days": days.len(), "heat": heat }));
+    }
+    out
+}
+
+/// Booking requests for dates in the period, how they were decided, and the
+/// hours asked for in rooms that were already taken.
+fn requests(conn: &Connection, p: &Period) -> rusqlite::Result<Value> {
+    let mut stmt = conn.prepare(
+        "SELECT status, decline_reason, start_date, start_time, duration_minutes, recurrence, interval_weeks, nth, until, room_id
+         FROM bookings WHERE start_date >= ?1 AND start_date <= ?2",
+    )?;
+    let (mut by_status, mut reasons): (BTreeMap<String, i64>, BTreeMap<String, i64>) = Default::default();
+    let mut taken_minutes = 0;
+    let mut taken_by_room: BTreeMap<Id, (i64, i64)> = BTreeMap::new();
+    let window = Span::new(at(p.p0), at(mins((p.to + Duration::days(1)).and_time(NaiveTime::MIN))));
+    let mut rows = stmt.query(params![p.from.to_string(), p.to.to_string()])?;
+    while let Some(r) = rows.next()? {
+        let status: String = r.get(0)?;
+        *by_status.entry(status.clone()).or_default() += 1;
+        if status != "declined" {
+            continue;
+        }
+        let reason: String = r.get(1)?;
+        *reasons.entry(if reason.is_empty() { "unspecified".into() } else { reason.clone() }).or_default() += 1;
+        if reason == "room_taken" {
+            let rule = Rule {
+                start_date: NaiveDate::parse_from_str(&r.get::<_, String>(2)?, "%Y-%m-%d").unwrap_or_default(),
+                start_time: NaiveTime::parse_from_str(&r.get::<_, String>(3)?, "%H:%M").unwrap_or_default(),
+                duration_minutes: r.get(4)?,
+                recurrence: db::recurrence_from_db(&r.get::<_, String>(5)?, r.get(6)?, r.get(7)?),
+                until: r.get::<_, Option<String>>(8)?.and_then(|u| NaiveDate::parse_from_str(&u, "%Y-%m-%d").ok()),
+            };
+            let m: i64 = rule.occurrences_in(&window).iter().filter_map(|s| s.clip(&window)).map(|s| (s.end - s.start).num_minutes()).sum();
+            taken_minutes += m;
+            let e = taken_by_room.entry(r.get(9)?).or_default();
+            e.0 += 1;
+            e.1 += m;
+        }
+    }
+    Ok(json!({
+        "by_status": by_status,
+        "declined_reasons": reasons,
+        "room_taken_minutes": taken_minutes,
+        "room_taken_by_room": taken_by_room,
+    }))
+}
+
+// ------------------------------------------------------- equipment report
+
+/// Something wanting equipment over a time: a church event or booking's need,
+/// or a loan's request or what went out on it.
+struct Demand {
+    span: Iv,
+    want: Want,
+    qty: i64,
+}
+
+struct Peaks {
+    peak: i64,
+    buckets: Vec<i64>,
+    days_over: usize,
+}
+
+/// The most wanted at once, overall and per bucket, and on how many days
+/// that went over `stock`.
+fn peaks(demands: &[&Demand], bucket_starts: &[i64], stock: i64) -> Peaks {
+    let mut ev: Vec<(i64, i64)> = Vec::with_capacity(demands.len() * 2);
+    for d in demands {
+        ev.push((d.span.0, d.qty));
+        ev.push((d.span.1, -d.qty));
+    }
+    // Half-open: at the same minute, ends come before starts.
+    ev.sort_unstable_by_key(|&(t, q)| (t, q > 0));
+    let mut out = Peaks { peak: 0, buckets: vec![0; bucket_starts.len()], days_over: 0 };
+    let mut over_days = BTreeSet::new();
+    let mut level = 0;
+    let mut i = 0;
+    while i < ev.len() {
+        let t = ev[i].0;
+        while i < ev.len() && ev[i].0 == t {
+            level += ev[i].1;
+            i += 1;
+        }
+        let Some(&(next, _)) = ev.get(i) else { break };
+        if level <= 0 || next <= t {
+            continue;
+        }
+        out.peak = out.peak.max(level);
+        // Buckets [t, next) touches.
+        let first = bucket_starts.partition_point(|&s| s <= t).saturating_sub(1);
+        for (start, peak) in bucket_starts.iter().zip(out.buckets.iter_mut()).skip(first) {
+            if *start >= next {
+                break;
+            }
+            *peak = (*peak).max(level);
+        }
+        if level > stock {
+            for day in day_of(t)..=day_of(next - 1) {
+                over_days.insert(day);
+            }
+        }
+    }
+    out.days_over = over_days.len();
+    out
+}
+
+/// Weeks for periods up to four months, otherwise months.
+fn buckets(p: &Period) -> (&'static str, Vec<NaiveDate>) {
+    let weekly = (p.to - p.from).num_days() < 122;
+    let mut out = Vec::new();
+    if weekly {
+        let mut d = p.from - Duration::days(i64::from(p.from.weekday().num_days_from_monday()));
+        while d <= p.to {
+            out.push(d);
+            d += Duration::days(7);
+        }
+        ("week", out)
+    } else {
+        let mut d = p.from.with_day(1).expect("first of month");
+        while d <= p.to {
+            out.push(d);
+            d = d.checked_add_months(chrono::Months::new(1)).expect("next month");
+        }
+        ("month", out)
+    }
+}
+
+struct Node {
+    want: Want,
+    name: String,
+    depth: usize,
+}
+
+/// The kinds and models in tree order, as the Equipment page lists them.
+fn tree(conn: &Connection) -> rusqlite::Result<Vec<Node>> {
+    let kinds: Vec<(Id, String, Option<Id>)> = conn
+        .prepare("SELECT id, name, parent_id FROM equipment_kinds ORDER BY sort_order, name")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    let models: Vec<(Id, String, Option<Id>)> = conn
+        .prepare("SELECT id, name, kind_id FROM equipment_types ORDER BY name")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    fn walk(parent: Option<Id>, depth: usize, kinds: &[(Id, String, Option<Id>)], models: &[(Id, String, Option<Id>)], out: &mut Vec<Node>) {
+        if depth > 32 {
+            return;
+        }
+        for (id, name, _) in kinds.iter().filter(|k| k.2 == parent) {
+            out.push(Node { want: Want::Kind(*id), name: name.clone(), depth });
+            walk(Some(*id), depth + 1, kinds, models, out);
+        }
+        for (id, name, _) in models.iter().filter(|m| m.2 == parent) {
+            out.push(Node { want: Want::Model(*id), name: name.clone(), depth });
+        }
+    }
+    let mut out = Vec::new();
+    walk(None, 0, &kinds, &models, &mut out);
+    Ok(out)
+}
+
+fn key(w: Want) -> String {
+    match w {
+        Want::Kind(k) => format!("k{k}"),
+        Want::Model(m) => format!("m{m}"),
+    }
+}
+
+fn equipment_report(conn: &Connection, p: &Period) -> Result<Value, ApiError> {
+    let cat: Catalog = db::load_catalog(conn)?;
+    let nodes = tree(conn)?;
+    let (bucket_kind, starts) = buckets(p);
+    let bucket_mins: Vec<i64> = starts.iter().map(|d| mins(d.and_time(NaiveTime::MIN))).collect();
+    let clip = |a: NaiveDateTime, b: NaiveDateTime| -> Option<Iv> {
+        let (s, e) = (mins(a).max(p.p0), mins(b).min(p.p1));
+        (s < e).then_some((s, e))
+    };
+
+    // Church events and bookings: what they had, and what they usually need.
+    let usage = load_usage(conn, p)?;
+    let spans: HashMap<Id, Iv> = usage.iter().filter(|u| !u.cancelled).filter_map(|u| Some((u.id, clip(u.start, u.end)?))).collect();
+    let (mut used, mut asked): (Vec<Demand>, Vec<Demand>) = Default::default();
+    let mut less: Vec<(Id, Want, i64)> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT n.usage_id, n.kind_id, n.type_id, n.quantity, n.usual FROM usage_needs n JOIN usage u ON u.id = n.usage_id
+             WHERE u.cancelled = 0 AND u.end_at > ?1 AND u.start_at < ?2",
+        )?;
+        let mut rows = stmt.query(params![fmt_dt(at(p.p0)), fmt_dt(at(p.p1))])?;
+        while let Some(r) = rows.next()? {
+            let (uid, q, usual): (Id, i64, i64) = (r.get(0)?, r.get(3)?, r.get(4)?);
+            let (Some(want), Some(&span)) = (want_from_db(r.get(1)?, r.get(2)?), spans.get(&uid)) else { continue };
+            if q > 0 {
+                used.push(Demand { span, want, qty: q });
+            }
+            if usual > 0 {
+                asked.push(Demand { span, want, qty: usual });
+            }
+            if q < usual {
+                less.push((uid, want, usual - q));
+            }
+        }
+    }
+    // Loans: what went out, and what was asked for (unless the organiser cancelled).
+    let window = (fmt_dt(at(p.p0)), fmt_dt(at(p.p1)));
+    {
+        let mut stmt = conn.prepare(
+            "SELECT l.pickup_at, l.return_at, a.type_id, a.quantity FROM loans l JOIN loan_allocations a ON a.loan_id = l.id
+             WHERE l.status IN ('approved', 'collected', 'returned') AND l.return_at > ?1 AND l.pickup_at < ?2",
+        )?;
+        let mut rows = stmt.query(params![window.0, window.1])?;
+        while let Some(r) = rows.next()? {
+            let (Some(a), Some(b)) = (parse_dt(&r.get::<_, String>(0)?), parse_dt(&r.get::<_, String>(1)?)) else { continue };
+            if let Some(span) = clip(a, b) {
+                used.push(Demand { span, want: Want::Model(r.get(2)?), qty: r.get(3)? });
+            }
+        }
+        let mut stmt = conn.prepare(
+            "SELECT l.pickup_at, l.return_at, i.kind_id, i.type_id, i.quantity FROM loans l JOIN loan_items i ON i.loan_id = l.id
+             WHERE l.status <> 'cancelled' AND l.return_at > ?1 AND l.pickup_at < ?2",
+        )?;
+        let mut rows = stmt.query(params![window.0, window.1])?;
+        while let Some(r) = rows.next()? {
+            let (Some(a), Some(b)) = (parse_dt(&r.get::<_, String>(0)?), parse_dt(&r.get::<_, String>(1)?)) else { continue };
+            if let (Some(span), Some(want)) = (clip(a, b), want_from_db(r.get(2)?, r.get(3)?)) {
+                asked.push(Demand { span, want, qty: r.get(4)? });
+            }
+        }
+    }
+    // Loans asked for in the period, and what wasn't free when they were.
+    let mut loans: BTreeMap<String, i64> = BTreeMap::new();
+    let mut short_loans = 0;
+    let mut short: Vec<(Id, Want, i64, i64)> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT l.id, l.status, s.kind_id, s.type_id, s.short, s.unresolvable FROM loans l
+             LEFT JOIN loan_shortfalls s ON s.loan_id = l.id WHERE l.pickup_at >= ?1 AND l.pickup_at < ?2 ORDER BY l.id",
+        )?;
+        let mut rows = stmt.query(params![fmt_dt(at(p.p0)), fmt_dt(at(mins((p.to + Duration::days(1)).and_time(NaiveTime::MIN))))])?;
+        let mut last = None;
+        while let Some(r) = rows.next()? {
+            let id: Id = r.get(0)?;
+            let want = want_from_db(r.get(2)?, r.get(3)?);
+            if last != Some(id) {
+                *loans.entry(r.get(1)?).or_default() += 1;
+                short_loans += i64::from(want.is_some());
+                last = Some(id);
+            }
+            if let Some(w) = want {
+                short.push((id, w, r.get(4)?, r.get(5)?));
+            }
+        }
+    }
+
+    // Each line counts towards its own node and every kind above it.
+    let mut paths: HashMap<Want, Vec<Want>> = HashMap::new();
+    let mut path = |w: Want| paths.entry(w).or_insert_with(|| cat.path(w)).clone();
+    let mut used_by: HashMap<Want, Vec<usize>> = HashMap::new();
+    let mut asked_by: HashMap<Want, Vec<usize>> = HashMap::new();
+    let mut last_asked: HashMap<Want, i64> = HashMap::new();
+    for (i, d) in used.iter().enumerate() {
+        for n in path(d.want) {
+            used_by.entry(n).or_default().push(i);
+        }
+    }
+    for (i, d) in asked.iter().enumerate() {
+        for n in path(d.want) {
+            asked_by.entry(n).or_default().push(i);
+            let e = last_asked.entry(n).or_insert(d.span.0);
+            *e = (*e).max(d.span.0);
+        }
+    }
+    let mut stock: HashMap<Want, i64> = HashMap::new();
+    for row in conn.prepare("SELECT type_id, SUM(quantity) FROM stock GROUP BY type_id")?.query_map([], |r| Ok((r.get::<_, Id>(0)?, r.get::<_, i64>(1)?)))? {
+        let (t, q) = row?;
+        for n in path(Want::Model(t)) {
+            *stock.entry(n).or_default() += q;
+        }
+    }
+    let mut short_units: HashMap<Want, (i64, i64, HashSet<Id>)> = HashMap::new();
+    for (loan, w, s, unres) in &short {
+        for n in path(*w) {
+            let e = short_units.entry(n).or_default();
+            e.0 += s;
+            e.1 += unres;
+            e.2.insert(*loan);
+        }
+    }
+    let mut less_by: HashMap<Want, (HashSet<Id>, i64)> = HashMap::new();
+    for (uid, w, units) in &less {
+        for n in path(*w) {
+            let e = less_by.entry(n).or_default();
+            e.0.insert(*uid);
+            e.1 += units;
+        }
+    }
+
+    fn pick<'a>(idx: Option<&Vec<usize>>, from: &'a [Demand]) -> Vec<&'a Demand> {
+        idx.map(|v| v.iter().map(|&i| &from[i]).collect()).unwrap_or_default()
+    }
+    let out_nodes: Vec<Value> = nodes
+        .iter()
+        .map(|n| {
+            let s = stock.get(&n.want).copied().unwrap_or(0);
+            let u = peaks(&pick(used_by.get(&n.want), &used), &bucket_mins, s);
+            let a = peaks(&pick(asked_by.get(&n.want), &asked), &bucket_mins, s);
+            let sh = short_units.get(&n.want);
+            let l = less_by.get(&n.want);
+            json!({
+                "key": key(n.want),
+                "kind": matches!(n.want, Want::Kind(_)),
+                "name": n.name,
+                "depth": n.depth,
+                "parent": cat.parent(n.want).map(key),
+                "stock": s,
+                "peak_used": u.peak,
+                "peak_asked": a.peak,
+                "days_over": a.days_over,
+                "used": u.buckets,
+                "asked": a.buckets,
+                "short_units": sh.map_or(0, |x| x.0),
+                "unresolvable_units": sh.map_or(0, |x| x.1),
+                "short_loans": sh.map_or(0, |x| x.2.len()),
+                "less_occurrences": l.map_or(0, |x| x.0.len()),
+                "less_units": l.map_or(0, |x| x.1),
+                "last_asked": last_asked.get(&n.want).map(|&m| at(m)),
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "period": p.json(conn)?,
+        "bucket": bucket_kind,
+        "buckets": starts,
+        "nodes": out_nodes,
+        "loans": { "by_status": loans, "short_when_asked": short_loans },
+        "manage_with_less": less.iter().map(|l| l.0).collect::<HashSet<_>>().len(),
+    }))
+}
+
+// ---------------------------------------------------------------- the CSV
+
+/// A spreadsheet cell: quoted when needed, and never read as a formula.
+fn cell(s: &str) -> String {
+    let s = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{s}") } else { s.to_string() };
+    if s.contains([',', '"', '\n', '\r']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s }
+}
+
+fn usage_csv(conn: &Connection, p: &Period) -> Result<String, ApiError> {
+    let usage = load_usage(conn, p)?;
+    let refs = load_refs(conn)?;
+    let groups: HashMap<Id, String> =
+        conn.prepare("SELECT id, name FROM groups")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+    let rooms: HashMap<Id, String> =
+        conn.prepare("SELECT id, name FROM rooms")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+    let mut needs: HashMap<Id, Vec<String>> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT n.usage_id, n.kind_id, n.type_id, n.quantity, n.usual FROM usage_needs n JOIN usage u ON u.id = n.usage_id
+             WHERE u.end_at > ?1 AND u.start_at < ?2",
+        )?;
+        let mut rows = stmt.query(params![fmt_dt(at(p.p0)), fmt_dt(at(p.p1))])?;
+        while let Some(r) = rows.next()? {
+            let Some(w) = want_from_db(r.get(1)?, r.get(2)?) else { continue };
+            let (q, usual): (i64, i64) = (r.get(3)?, r.get(4)?);
+            let less = if q < usual { format!(" (usually {usual})") } else { String::new() };
+            needs.entry(r.get(0)?).or_default().push(format!("{q} × {}{less}", refs.want_name(w)));
+        }
+    }
+    let mut out = String::from("Date,Start,End,Hours,Room,Source,Group,Attendees,Cancelled,Reconstructed,Equipment\r\n");
+    for u in &usage {
+        let room = rooms.get(&u.room_id).unwrap_or(&u.room_name);
+        let fields = [
+            u.start.format("%Y-%m-%d").to_string(),
+            u.start.format("%H:%M").to_string(),
+            u.end.format(if u.end.date() == u.start.date() { "%H:%M" } else { "%Y-%m-%d %H:%M" }).to_string(),
+            format!("{:.2}", (u.end - u.start).num_minutes() as f64 / 60.0),
+            cell(room),
+            (if u.booking_id.is_some() { "Room booking" } else { "Church event" }).to_string(),
+            cell(u.group_id.and_then(|g| groups.get(&g)).map_or("", String::as_str)),
+            u.attendees.map(|a| a.to_string()).unwrap_or_default(),
+            (if u.cancelled { "yes" } else { "" }).to_string(),
+            (if u.reconstructed { "yes" } else { "" }).to_string(),
+            cell(&needs.get(&u.id).map(|v| v.join("; ")).unwrap_or_default()),
+        ];
+        out.push_str(&fields.join(","));
+        out.push_str("\r\n");
+    }
+    Ok(out)
+}
+
+// ------------------------------------------------------------------ routes
+
+/// Reports include what has ended since recording last got to, without
+/// saving it: the record is brought up to date in a transaction that's rolled
+/// back. A GET mustn't write, as a cluster node without a lease still answers
+/// GETs for churches that may have moved elsewhere (src/cluster/node.rs).
+fn with_recent<T>(conn: &Connection, q: &PeriodQuery, f: impl FnOnce(&Connection, &Period) -> Result<T, ApiError>) -> Result<T, ApiError> {
+    let tx = conn.unchecked_transaction()?;
+    record_past(&tx)?;
+    let p = Period::read(&tx, q)?;
+    f(&tx, &p)
+    // `tx` is dropped here, undoing the recording.
+}
+
+async fn rooms(_: Staff, church: Church, Query(q): Query<PeriodQuery>) -> ApiResult<Value> {
+    Ok(Json(with_recent(&church.conn(), &q, rooms_report)?))
+}
+
+async fn equipment(_: Staff, church: Church, Query(q): Query<PeriodQuery>) -> ApiResult<Value> {
+    Ok(Json(with_recent(&church.conn(), &q, equipment_report)?))
+}
+
+async fn csv(_: Staff, church: Church, Query(q): Query<PeriodQuery>) -> Result<Response, ApiError> {
+    let (body, name) = with_recent(&church.conn(), &q, |conn, p| Ok((usage_csv(conn, p)?, format!("room-use-{}-to-{}.csv", p.from, p.to))))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\"")),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+        // A byte-order mark, so spreadsheet programs read it as UTF-8.
+        format!("\u{feff}{body}"),
+    )
+        .into_response())
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/reports/rooms", get(rooms))
+        .route("/api/reports/equipment", get(equipment))
+        .route("/api/reports/usage.csv", get(csv))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interval_sets() {
+        assert_eq!(union(vec![(5, 8), (1, 3), (2, 4), (8, 9), (7, 7)]), vec![(1, 4), (5, 9)]);
+        assert_eq!(intersect(&[(0, 10), (20, 30)], &[(5, 25)]), vec![(5, 10), (20, 25)]);
+        assert_eq!(subtract(&[(0, 10), (20, 30)], &[(2, 4), (8, 22), (29, 40)]), vec![(0, 2), (4, 8), (22, 29)]);
+        assert_eq!(subtract(&[(0, 10)], &[]), vec![(0, 10)]);
+        assert_eq!(total(&[(0, 10), (20, 25)]), 15);
+    }
+
+    #[test]
+    fn hours_and_weekdays() {
+        // 2026-12-07 is a Monday.
+        let monday = mins(NaiveDate::from_ymd_opt(2026, 12, 7).unwrap().and_time(NaiveTime::MIN));
+        assert_eq!(weekday_of_day(day_of(monday)), 0);
+        assert_eq!(weekday_of_day(day_of(monday + 6 * 1440)), 6);
+        let mut seen = vec![];
+        each_hour(&[(monday + 9 * 60 + 30, monday + 11 * 60)], |_, wd, h, m| seen.push((wd, h, m)));
+        assert_eq!(seen, vec![(0, 9, 30), (0, 10, 60)]);
+        let h = Hours::parse("Mon 09:00-12:00; Wed 18:00-20:00").unwrap();
+        let open = open_times(&h, monday + 10 * 60, monday + 7 * 1440);
+        assert_eq!(open, vec![(monday + 600, monday + 720), (monday + 2 * 1440 + 1080, monday + 2 * 1440 + 1200)]);
+    }
+
+    #[test]
+    fn peaks_count_overlaps_only() {
+        let d = |a, b, qty| Demand { span: (a, b), want: Want::Model(1), qty };
+        let (x, y, z) = (d(0, 60, 2), d(60, 120, 3), d(30, 90, 1));
+        // Back to back doesn't add up; overlapping does.
+        let p = peaks(&[&x, &y], &[0], 5);
+        assert_eq!((p.peak, p.days_over), (3, 0));
+        let p = peaks(&[&x, &y, &z], &[0, 60], 2);
+        assert_eq!((p.peak, p.buckets.clone(), p.days_over), (4, vec![3, 4], 1));
+    }
+
+    #[test]
+    fn csv_cells_are_safe() {
+        assert_eq!(cell("Hall"), "Hall");
+        assert_eq!(cell("Hall, upstairs"), "\"Hall, upstairs\"");
+        assert_eq!(cell("=HYPERLINK(\"x\")"), "\"'=HYPERLINK(\"\"x\"\")\"");
+    }
 }
 
 #[cfg(test)]
