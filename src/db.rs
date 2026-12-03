@@ -1,6 +1,6 @@
 //! SQLite schema and the queries that build an engine snapshot.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -430,7 +430,12 @@ pub fn open_with_backup(path: &str, backup_path: impl Fn(i64) -> String) -> rusq
     // briefly; wait rather than fail.
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if usize::try_from(version).is_ok_and(|v| v == MIGRATIONS.len()) {
+    // A database stamped 3+ by the other equipment-tree line (see
+    // `repair_alt_tree`) claims to be up to date but has none of migration
+    // 3's tables. It must be converted even on the fast path, or every
+    // query that reads a needs line fails with "no such column: kind_id".
+    let stranded = version >= 3 && kinds_shape_missing(&conn)?;
+    if !stranded && usize::try_from(version).is_ok_and(|v| v == MIGRATIONS.len()) {
         // Up to date (the usual case): skip the schema script, which matters
         // when hosting many churches. WAL mode is persistent, but a copy made
         // with VACUUM INTO (a restore or an import) doesn't have it, and
@@ -438,7 +443,11 @@ pub fn open_with_backup(path: &str, backup_path: impl Fn(i64) -> String) -> rusq
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
         return Ok(conn);
     }
-    backup_before_upgrade(&conn, path, backup_path)?;
+    backup_before_upgrade(&conn, path, backup_path, stranded)?;
+    if stranded {
+        repair_alt_tree(&mut conn)?;
+        tracing::info!("Converted {path} from the other equipment-tree schema to equipment kinds");
+    }
     conn.execute_batch(SCHEMA)?;
     migrate(&mut conn)?;
     Ok(conn)
@@ -451,19 +460,246 @@ pub fn backup_stamp() -> String {
 /// Some upgrades can't be undone (migration 3 drops a column), so before an
 /// existing database is migrated it is copied. If the copy fails, nothing is
 /// migrated.
-fn backup_before_upgrade(conn: &Connection, path: &str, backup_path: impl Fn(i64) -> String) -> rusqlite::Result<()> {
+fn backup_before_upgrade(conn: &Connection, path: &str, backup_path: impl Fn(i64) -> String, force: bool) -> rusqlite::Result<()> {
     if path.is_empty() || path == ":memory:" {
         return Ok(());
     }
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let has_data: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table')", [], |r| r.get(0))?;
-    if !has_data || usize::try_from(version).unwrap_or(0) >= MIGRATIONS.len() {
+    if !has_data || (!force && usize::try_from(version).unwrap_or(0) >= MIGRATIONS.len()) {
         return Ok(());
     }
     let dest = backup_path(version);
     conn.execute("VACUUM INTO ?1", [&dest])?;
     tracing::info!("Upgrading {path} from schema version {version}; a copy of the old database is in {dest}");
     Ok(())
+}
+
+fn table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
+    conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)", [table], |r| r.get(0))
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    for row in rows {
+        if row? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Stamped 3+ but without migration 3's shape: no kinds table, or lines
+/// without `kind_id`. Such a file was upgraded by the other equipment-tree
+/// line, whose migration 3 turned `equipment_types` itself into a tree.
+fn kinds_shape_missing(conn: &Connection) -> rusqlite::Result<bool> {
+    if !table_exists(conn, "equipment_types")? {
+        return Ok(false);
+    }
+    Ok(!table_exists(conn, "equipment_kinds")?
+        || !has_column(conn, "equipment_types", "kind_id")?
+        || !has_column(conn, "booking_needs", "kind_id")?
+        || !has_column(conn, "event_needs", "kind_id")?
+        || !has_column(conn, "loan_items", "kind_id")?
+        || !has_column(conn, "occurrence_overrides", "kind_id")?)
+}
+
+/// Converts a database from the other equipment-tree line to migration 3's
+/// kinds shape. There, an `equipment_types` row with children was a group
+/// people could ask for as a whole, and a leaf was a stocked model; lines
+/// could name either. Groups become kinds (requestable, as they were),
+/// leaves keep their ids as models under the nearest group above them, and
+/// a line naming a group becomes a kind line. A group row that also has
+/// stock or allocations of its own stays as a model under its own kind, so
+/// asking for the kind still covers its units. Without a `parent_id` tree
+/// the file is simply pre-kinds under a wrong stamp, and migration 3 as
+/// written is applied instead. Anything already in the new shape (a kinds
+/// table, or one line table already rebuilt) is left as it is. The caller
+/// has taken the pre-upgrade copy; this runs in one transaction.
+fn repair_alt_tree(conn: &mut Connection) -> rusqlite::Result<()> {
+    if !has_column(conn, "equipment_types", "parent_id")? {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(MIGRATIONS[2])?;
+        return tx.commit();
+    }
+
+    // (id, name, notes, parent) for every type row, in id order.
+    let types: Vec<(Id, String, String, Option<Id>)> = {
+        let mut stmt = conn.prepare("SELECT id, name, notes, parent_id FROM equipment_types ORDER BY id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    let parent: HashMap<Id, Option<Id>> = types.iter().map(|(id, _, _, p)| (*id, *p)).collect();
+    let groups: HashSet<Id> = types.iter().filter_map(|(_, _, _, p)| *p).collect();
+    // Rows with units of their own, which must survive as models.
+    let concrete: HashSet<Id> = {
+        let mut stmt = conn.prepare(
+            "SELECT type_id FROM stock UNION SELECT type_id FROM loan_allocations",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, Id>(0))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    // Old needs lines, read before their tables are rebuilt. A table that
+    // already has kind_id is in the new shape and is left alone.
+    let old_lines = |table: &str, parent_col: &str, conn: &Connection| -> rusqlite::Result<Option<Vec<(Id, Id, i64)>>> {
+        if has_column(conn, table, "kind_id")? {
+            return Ok(None);
+        }
+        let mut stmt = conn.prepare(&format!("SELECT {parent_col}, type_id, quantity FROM {table}"))?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(Some(rows.collect::<Result<_, _>>()?))
+    };
+    let event_lines = old_lines("event_needs", "event_id", conn)?;
+    let booking_lines = old_lines("booking_needs", "booking_id", conn)?;
+    let loan_lines = old_lines("loan_items", "loan_id", conn)?;
+    let overrides_done = has_column(conn, "occurrence_overrides", "kind_id")?;
+
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS equipment_kinds (
+            id          INTEGER PRIMARY KEY,
+            name        TEXT NOT NULL UNIQUE,
+            parent_id   INTEGER REFERENCES equipment_kinds(id) ON DELETE RESTRICT,
+            requestable INTEGER NOT NULL DEFAULT 1,
+            sort_order  INTEGER NOT NULL DEFAULT 0,
+            notes       TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_kinds_parent ON equipment_kinds(parent_id);",
+    )?;
+
+    // One kind per group row, reusing an existing kind of the same name.
+    let mut kind_of: HashMap<Id, Id> = HashMap::new();
+    for (sort, (id, name, notes, _)) in types.iter().filter(|(id, _, _, _)| groups.contains(id)).enumerate() {
+        let existing: Option<Id> =
+            tx.query_row("SELECT id FROM equipment_kinds WHERE name = ?1", [name], |r| r.get(0)).optional()?;
+        let kind = match existing {
+            Some(k) => k,
+            None => {
+                tx.execute(
+                    "INSERT INTO equipment_kinds(name, requestable, sort_order, notes) VALUES (?1, 1, ?2, ?3)",
+                    params![name, sort as i64, notes],
+                )?;
+                tx.last_insert_rowid()
+            }
+        };
+        kind_of.insert(*id, kind);
+    }
+    // Kind parents follow the tree; a cycle (which the old UI refused, but a
+    // hand-edited file might hold) is broken by leaving that kind at the top.
+    for (id, _, _, p) in types.iter().filter(|(id, _, _, _)| groups.contains(id)) {
+        let mut seen = HashSet::from([*id]);
+        let mut cur = *p;
+        let mut kind_parent = None;
+        while let Some(c) = cur {
+            if !seen.insert(c) {
+                tracing::warn!("equipment tree has a cycle at type {c}; leaving its kind at the top level");
+                kind_parent = None;
+                break;
+            }
+            if let Some(k) = kind_of.get(&c) {
+                kind_parent = Some(*k);
+                break;
+            }
+            cur = parent.get(&c).copied().flatten();
+        }
+        tx.execute("UPDATE equipment_kinds SET parent_id = ?1 WHERE id = ?2", params![kind_parent, kind_of[id]])?;
+    }
+
+    if !has_column(&tx, "equipment_types", "kind_id")? {
+        tx.execute_batch(
+            "ALTER TABLE equipment_types ADD COLUMN kind_id INTEGER REFERENCES equipment_kinds(id) ON DELETE RESTRICT;
+             CREATE INDEX IF NOT EXISTS idx_types_kind ON equipment_types(kind_id);",
+        )?;
+    }
+    // Each surviving model's kind: its own kind if it was a stocked group,
+    // else the nearest group above it.
+    for (id, _, _, p) in &types {
+        let kind = if groups.contains(id) && concrete.contains(id) {
+            kind_of.get(id).copied()
+        } else {
+            let mut seen = HashSet::from([*id]);
+            let mut cur = *p;
+            let mut found = None;
+            while let Some(c) = cur {
+                if !seen.insert(c) {
+                    break;
+                }
+                if let Some(k) = kind_of.get(&c) {
+                    found = Some(*k);
+                    break;
+                }
+                cur = parent.get(&c).copied().flatten();
+            }
+            found
+        };
+        tx.execute("UPDATE equipment_types SET kind_id = ?1 WHERE id = ?2", params![kind, id])?;
+    }
+
+    // Rebuild each old line table in the new shape, mapping a group type to
+    // its kind and a leaf to itself. These are leaf tables (nothing
+    // references them), so DROP + rename is safe, as in migration 3.
+    let rebuild = |table: &str, parent_col: &str, parent_table: &str, lines: &[(Id, Id, i64)]| -> rusqlite::Result<()> {
+        tx.execute_batch(&format!(
+            "CREATE TABLE {table}_repair (
+                id         INTEGER PRIMARY KEY,
+                {parent_col} INTEGER NOT NULL REFERENCES {parent_table}(id) ON DELETE CASCADE,
+                kind_id    INTEGER REFERENCES equipment_kinds(id) ON DELETE CASCADE,
+                type_id    INTEGER REFERENCES equipment_types(id) ON DELETE CASCADE,
+                quantity   INTEGER NOT NULL,
+                CHECK ((kind_id IS NULL) <> (type_id IS NULL))
+            );"
+        ))?;
+        for (parent_id, type_id, quantity) in lines {
+            let (kind, model) = match kind_of.get(type_id) {
+                Some(k) => (Some(*k), None),
+                None => (None, Some(*type_id)),
+            };
+            tx.execute(
+                &format!("INSERT INTO {table}_repair({parent_col}, kind_id, type_id, quantity) VALUES (?1, ?2, ?3, ?4)"),
+                params![parent_id, kind, model, quantity],
+            )?;
+        }
+        tx.execute_batch(&format!(
+            "DROP TABLE {table};
+             ALTER TABLE {table}_repair RENAME TO {table};
+             CREATE UNIQUE INDEX ux_{table}_kind ON {table}({parent_col}, kind_id) WHERE kind_id IS NOT NULL;
+             CREATE UNIQUE INDEX ux_{table}_model ON {table}({parent_col}, type_id) WHERE type_id IS NOT NULL;"
+        ))?;
+        Ok(())
+    };
+    if let Some(lines) = &event_lines {
+        rebuild("event_needs", "event_id", "events", lines)?;
+    }
+    if let Some(lines) = &booking_lines {
+        rebuild("booking_needs", "booking_id", "bookings", lines)?;
+    }
+    if let Some(lines) = &loan_lines {
+        rebuild("loan_items", "loan_id", "loans", lines)?;
+    }
+    if !overrides_done {
+        tx.execute("ALTER TABLE occurrence_overrides ADD COLUMN kind_id INTEGER REFERENCES equipment_kinds(id) ON DELETE CASCADE", [])?;
+        for (type_id, kind) in &kind_of {
+            tx.execute("UPDATE occurrence_overrides SET kind_id = ?1, type_id = NULL WHERE type_id = ?2", params![kind, type_id])?;
+        }
+    }
+
+    // Group rows that held no stock of their own are kinds now, not models.
+    tx.execute("UPDATE equipment_types SET parent_id = NULL", [])?;
+    for id in groups.iter().filter(|id| !concrete.contains(id)) {
+        tx.execute("DELETE FROM equipment_types WHERE id = ?1", [id])?;
+    }
+    tx.execute("DROP INDEX IF EXISTS idx_equipment_parent", [])?;
+    tx.execute("ALTER TABLE equipment_types DROP COLUMN parent_id", [])?;
+    if has_column(&tx, "equipment_types", "category")? {
+        tx.execute("ALTER TABLE equipment_types DROP COLUMN category", [])?;
+    }
+    let problems: i64 = tx.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
+    if problems > 0 {
+        tracing::error!("converting the equipment tree would break {problems} foreign keys; leaving the database unchanged");
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    tx.commit()
 }
 
 /// The schema version this build upgrades databases to.

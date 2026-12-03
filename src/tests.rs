@@ -866,6 +866,90 @@ fn migration_3_turns_categories_into_kinds_and_keeps_everything() {
 }
 
 #[tokio::test]
+async fn stranded_equipment_tree_database_is_repaired_on_open() {
+    // Another development line's migration 3 made equipment a tree inside
+    // equipment_types (parent_id; a row with children is a group) and also
+    // stamped user_version 3. A database from that line — the workspace
+    // demo.db is one — then had migrations 4.. applied on top, so it claims
+    // to be current while booking_needs & co. have no kind_id and every
+    // list that reads needs fails with "no such column: kind_id".
+    let path = std::env::temp_dir().join(format!("roomlog-alt-tree-{}.db", std::process::id()));
+    remove_db(&path);
+    {
+        let conn = db::open_at_version(path.to_str().unwrap(), 2).unwrap();
+        conn.execute_batch(
+            "INSERT INTO rooms(id, name) VALUES (1, 'Hall');
+             INSERT INTO equipment_types(id, name, category) VALUES (1, 'SM58', 'Mics'), (2, 'e835', 'Mics');
+             INSERT INTO stock VALUES (1, 1, 6), (1, 2, 2);
+             INSERT INTO events(id, title, room_id, start_date, start_time, duration_minutes, recurrence)
+                 VALUES (1, 'Service', 1, '2026-01-04', '09:00', 60, 'weekly');
+             INSERT INTO loans(id, token, status, organiser_name, pickup_at, return_at, created_at, updated_at)
+                 VALUES (1, 't', 'approved', 'Pat', '2026-01-10T10:00:00', '2026-01-11T10:00:00', 'x', 'x');
+             INSERT INTO bookings(id, token, status, room_id, title, organiser_name, start_date, start_time,
+                 duration_minutes, recurrence, created_at, updated_at)
+                 VALUES (1, 'b', 'pending', 1, 'Party', 'Robin', '2026-02-01', '10:00', 60, 'none', 'x', 'x');
+             -- The other line's migration 3, and lines naming a group row (4).
+             ALTER TABLE equipment_types ADD COLUMN parent_id INTEGER REFERENCES equipment_types(id);
+             INSERT INTO equipment_types(id, name, category) VALUES (3, 'Microphones', ''), (4, 'Vocal mic', '');
+             UPDATE equipment_types SET parent_id = 3 WHERE id = 4;
+             UPDATE equipment_types SET parent_id = 4 WHERE id IN (1, 2);
+             INSERT INTO event_needs VALUES (1, 4, 5), (1, 1, 2);
+             INSERT INTO booking_needs VALUES (1, 4, 1), (1, 2, 1);
+             INSERT INTO loan_items VALUES (1, 4, 2);
+             INSERT INTO loan_allocations VALUES (1, 1, 2, 2);
+             INSERT INTO occurrence_overrides(event_id, occurrence_start, type_id, quantity, created_at)
+                 VALUES (1, '2026-01-11T09:00:00', 4, 3, 'x'), (1, '2026-01-18T09:00:00', NULL, 0, 'x');
+             PRAGMA user_version = 3;",
+        )
+        .unwrap();
+    }
+    // Later migrations stamp it current without touching the tree tables.
+    drop(db::open_at_version(path.to_str().unwrap(), db::schema_version()).unwrap());
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version as usize, db::schema_version(), "stamped current");
+        let kinds: i64 = conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name = 'equipment_kinds'", [], |r| r.get(0)).unwrap();
+        assert_eq!(kinds, 0, "but has no equipment_kinds: the stranded shape");
+    }
+
+    // Opening converts the tree to kinds, keeping every line.
+    let conn = db::open(path.to_str().unwrap()).unwrap();
+    let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    let vocal: i64 = conn.query_row("SELECT id FROM equipment_kinds WHERE name = 'Vocal mic'", [], |r| r.get(0)).unwrap();
+    assert_eq!(count("SELECT COUNT(*) FROM equipment_kinds WHERE name = 'Microphones' AND parent_id IS NULL"), 1);
+    assert_eq!(count(&format!("SELECT COUNT(*) FROM equipment_kinds WHERE id = {vocal} AND parent_id = (SELECT id FROM equipment_kinds WHERE name = 'Microphones')")), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM equipment_types"), 2, "group rows became kinds; models keep their ids");
+    assert_eq!(count(&format!("SELECT COUNT(*) FROM equipment_types WHERE kind_id = {vocal}")), 2);
+    assert!(!conn.prepare("SELECT category FROM equipment_types").is_ok(), "category column is dropped");
+    assert!(!conn.prepare("SELECT parent_id FROM equipment_types").is_ok(), "parent_id column is dropped");
+    assert_eq!(count(&format!("SELECT COUNT(*) FROM event_needs WHERE kind_id = {vocal} AND type_id IS NULL AND quantity = 5")), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM event_needs WHERE type_id = 1 AND quantity = 2"), 1);
+    assert_eq!(count(&format!("SELECT COUNT(*) FROM booking_needs WHERE kind_id = {vocal} AND quantity = 1")), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM booking_needs WHERE type_id = 2 AND quantity = 1"), 1);
+    assert_eq!(count(&format!("SELECT COUNT(*) FROM loan_items WHERE kind_id = {vocal} AND quantity = 2")), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM loan_allocations"), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM stock"), 2);
+    assert_eq!(count(&format!("SELECT COUNT(*) FROM occurrence_overrides WHERE kind_id = {vocal} AND type_id IS NULL AND quantity = 3")), 1);
+    assert_eq!(count("SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
+    assert_eq!(backups_of(&path).len(), 1, "the stranded database was copied before conversion");
+
+    // The endpoint that 500'd now lists the booking with its kind need.
+    auth::create_user(&conn, "admin", "Admin", "correct horse", &[Role::Admin]).unwrap();
+    let mut c = Client { app: app(api::AppState::new(conn, false)), cookie: None, host: None };
+    c.login_admin().await;
+    let bookings = c.ok("GET", "/api/bookings?status=open", None).await;
+    assert_eq!(bookings.as_array().unwrap().len(), 1, "{bookings}");
+    assert!(bookings[0]["needs"].as_array().unwrap().iter().any(|n| n["kind_id"] == vocal), "{bookings}");
+    drop(c);
+
+    // Re-opening is a no-op, and makes no further backups.
+    db::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(backups_of(&path).len(), 1);
+    remove_db(&path);
+}
+
+#[tokio::test]
 async fn equipment_kinds_workflow() {
     let mut c = Client::new();
     c.login_admin().await;
