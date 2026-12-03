@@ -189,12 +189,26 @@ impl Store {
     /// slow periodic pass (retrying WhatsApp messages of quiet churches);
     /// errors opening one church are logged there, not returned.
     pub fn all_churches(&self) -> Vec<Arc<ChurchDb>> {
+        self.served_where(|_| true)
+    }
+
+    /// The churches with these keys ([`ChurchDb::key_str`]) that this process
+    /// still serves, opening databases as needed. For background work that
+    /// knows which churches it left unfinished.
+    pub fn churches_by_key(&self, keys: &[String]) -> Vec<Arc<ChurchDb>> {
+        if keys.is_empty() {
+            return vec![];
+        }
+        self.served_where(|key| keys.iter().any(|k| *k == key))
+    }
+
+    fn served_where(&self, keep: impl Fn(&str) -> bool) -> Vec<Arc<ChurchDb>> {
         match self {
-            Store::Single(db) => vec![db.clone()],
+            Store::Single(db) => if keep(db.key_str()) { vec![db.clone()] } else { vec![] },
             Store::Multi(m) => match m.list() {
                 Ok(rows) => rows
                     .into_iter()
-                    .filter(|r| r.status == "active")
+                    .filter(|r| r.status == "active" && keep(&r.id.to_string()))
                     .filter_map(|r| match m.church(r.id) {
                         Ok(db) => Some(db),
                         Err(e) => {
@@ -208,7 +222,7 @@ impl Store {
                     vec![]
                 }
             },
-            Store::Cluster(n) => n.served_churches(),
+            Store::Cluster(n) => n.served_churches(|id| keep(&id.to_string())),
         }
     }
 

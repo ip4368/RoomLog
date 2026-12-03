@@ -188,13 +188,15 @@ impl Node {
         self.mine().into_iter().filter_map(|k| self.cache.peek(k)).collect()
     }
 
-    /// Every church this node serves, opening databases as needed.
-    pub fn served_churches(&self) -> Vec<Arc<ChurchDb>> {
+    /// The churches this node serves that `keep` (given the church id)
+    /// selects, opening databases as needed.
+    pub fn served_churches(&self, keep: impl Fn(i64) -> bool) -> Vec<Arc<ChurchDb>> {
         if !self.lease_valid() {
             return vec![];
         }
         self.mine()
             .into_iter()
+            .filter(|&(id, _)| keep(id))
             .filter_map(|(id, epoch)| match self.cache.get((id, epoch), &id.to_string(), || self.open_file(id, epoch)) {
                 Ok(db) => Some(db),
                 Err(e) => {
