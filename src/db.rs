@@ -398,6 +398,22 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX idx_usage_needs ON usage_needs(usage_id);
     "#,
+    // 11: why a booking was declined (room_taken, unsuitable, other, or '' when not said),
+    // and what wasn't free when a loan was asked for: unmet demand, for the reports.
+    r#"
+    ALTER TABLE bookings ADD COLUMN decline_reason TEXT NOT NULL DEFAULT '';
+    -- What wasn't free when a loan was asked for (re-worked out if edited while pending).
+    CREATE TABLE loan_shortfalls (
+        loan_id      INTEGER NOT NULL REFERENCES loans(id) ON DELETE CASCADE,
+        kind_id      INTEGER,
+        type_id      INTEGER,
+        requested    INTEGER NOT NULL,
+        short        INTEGER NOT NULL,
+        unresolvable INTEGER NOT NULL,
+        CHECK ((kind_id IS NULL) <> (type_id IS NULL))
+    );
+    CREATE INDEX idx_loan_shortfalls ON loan_shortfalls(loan_id);
+    "#,
 ];
 
 /// Turns a `(kind_id, type_id)` pair read from a line table into a [`Want`].

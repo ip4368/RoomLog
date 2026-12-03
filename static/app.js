@@ -1111,6 +1111,8 @@ async function pageLoans() {
 
 // ---------------------------------------------------------- admin: bookings
 
+/** Why a booking was declined (shown on the booking, and in Reports). */
+const DECLINE_REASONS = { room_taken: 'Room already taken', unsuitable: 'Not suitable', other: 'Other reason', unspecified: 'No reason given' };
 const BOOKING_FILTERS = [['open', 'Open'], ['pending', 'Pending'], ['approved', 'Approved'], ['declined', 'Declined'], ['cancelled', 'Cancelled'], ['all', 'All']];
 
 async function pageBookings() {
@@ -1213,9 +1215,18 @@ async function pageBooking(id) {
     btn.addEventListener('click', busy(btn, async () => { if (await fn() !== false) reload(); }));
     actions.push(btn);
   };
+  // Why it's declined, for Reports (turned away because the room was taken).
+  const reason = h('select', {},
+    h('option', { value: '' }, 'Choose a reason (for reports)'),
+    h('option', { value: 'room_taken' }, 'The room is already taken'),
+    h('option', { value: 'unsuitable' }, 'Not suitable for the room or the church'),
+    h('option', { value: 'other' }, 'Something else'));
+  reason.value = d.clashes.length ? 'room_taken' : '';
   const setStatus = (status, confirmText) => async () => {
     if (confirmText && !confirm(confirmText)) return false;
-    await POST(`/api/bookings/${id}/status`, { status, message: message.value });
+    const body = { status, message: message.value };
+    if (status === 'declined' && reason.value) body.reason = reason.value;
+    await POST(`/api/bookings/${id}/status`, body);
     toast(`Booking ${status}`);
   };
 
@@ -1301,6 +1312,7 @@ async function pageBooking(id) {
           b.av_support ? h('span', { class: 'pill changed' }, 'AV help wanted') : null),
         h('dt', {}, 'Public calendar'), h('dd', {}, b.public_title ? `Shows "${b.title}"` : 'Shows "Booked"'),
         b.notes ? [h('dt', {}, 'Notes'), h('dd', {}, b.notes)] : null,
+        b.status === 'declined' && b.decline_reason ? [h('dt', {}, 'Declined because'), h('dd', {}, DECLINE_REASONS[b.decline_reason] || b.decline_reason)] : null,
         b.decided_by ? [h('dt', {}, 'Decided by'), h('dd', {}, b.decided_by, b.decided_at ? h('span', { class: 'muted small' }, ` · ${fmtDT(b.decided_at)}`) : null)] : null),
       h('div', { class: 'row', style: 'margin-top:0.8rem' },
         b.token ? [
@@ -1329,6 +1341,7 @@ async function pageBooking(id) {
 
     canEdit ? h('div', { class: 'card' },
       b.status === 'pending' ? [field('Regular group for this booking', groupSel, { hint: 'Used to contact them if the AV team needs to borrow equipment they use. Repeat hirers usually get their own group.' }), agreedRow] : null,
+      b.status === 'pending' ? field('If declining, why', reason, { hint: 'Not shown to the organiser. Requests turned away because the room was taken show how much more space is wanted.' }) : null,
       field('Message to organiser', message),
       field('Private notes', notes),
       saveNotes) : needsRoleNote('bookings'),

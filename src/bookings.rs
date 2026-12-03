@@ -261,6 +261,8 @@ pub struct BookingDto {
     paused: bool,
     /// Depersonalised: the organiser's details are gone.
     anonymised: bool,
+    /// Why it was declined: room_taken, unsuitable, other or "".
+    decline_reason: String,
     needs: Vec<Line>,
     #[serde(skip)]
     rule: Rule,
@@ -269,7 +271,7 @@ pub struct BookingDto {
 const BOOKING_COLS: &str = "id, token, status, room_id, title, organiser_name, organisation, email, phone, attendees,
     start_date, start_time, duration_minutes, recurrence, interval_weeks, nth, until, av_support, public_title,
     notes, admin_notes, message_to_organiser, event_id, decided_by, decided_at, created_at, updated_at, whatsapp_updates,
-    paused_at IS NOT NULL, anonymised_at IS NOT NULL";
+    paused_at IS NOT NULL, anonymised_at IS NOT NULL, decline_reason";
 
 fn row_to_booking(r: &rusqlite::Row) -> rusqlite::Result<BookingDto> {
     let dt = |i: usize| -> rusqlite::Result<NaiveDateTime> { Ok(parse_dt(&r.get::<_, String>(i)?).unwrap_or_default()) };
@@ -317,6 +319,7 @@ fn row_to_booking(r: &rusqlite::Row) -> rusqlite::Result<BookingDto> {
         whatsapp_updates: r.get(27)?,
         paused: r.get(28)?,
         anonymised: r.get(29)?,
+        decline_reason: r.get(30)?,
         needs: vec![],
         rule,
     })
@@ -577,6 +580,15 @@ fn set_status(conn: &mut Connection, b: &BookingDto, to: &str, message: Option<&
         crate::usage::record_past(&tx)?;
         tx.execute("DELETE FROM events WHERE id = ?1", [event_id])?;
     }
+    // Why it was declined, for the reports. Staff can say (`change_status`);
+    // otherwise, if some of its dates clash, the room was taken.
+    let reason = if to == "declined" {
+        let clashes = check_clashes(&tx, b.room_id, &b.rule, None).map(|c| !c.clashes.is_empty()).unwrap_or(false);
+        if clashes { "room_taken" } else { "" }
+    } else {
+        ""
+    };
+    tx.execute("UPDATE bookings SET decline_reason = ?1 WHERE id = ?2", params![reason, b.id])?;
     let (by, decided_at) = if to == "pending" { ("", None) } else { (by, Some(fmt_dt(now(&tx)))) };
     tx.execute(
         "UPDATE bookings SET status = ?1, event_id = NULL, decided_by = ?2, decided_at = ?3, updated_at = ?4 WHERE id = ?5",
@@ -698,7 +710,8 @@ pub(crate) fn approve_booking(conn: &mut Connection, id: Id, b: &ApproveIn, by: 
         )?;
     }
     tx.execute(
-        "UPDATE bookings SET status = 'approved', event_id = ?1, decided_by = ?2, decided_at = ?3, updated_at = ?3 WHERE id = ?4",
+        "UPDATE bookings SET status = 'approved', event_id = ?1, decided_by = ?2, decided_at = ?3, updated_at = ?3,
+             decline_reason = '' WHERE id = ?4",
         params![event_id, by, fmt_dt(now(&tx)), id],
     )?;
     // Any dates already past (bookings entered after the fact).
@@ -715,13 +728,25 @@ pub(crate) fn approve_booking(conn: &mut Connection, id: Id, b: &ApproveIn, by: 
 struct StatusIn {
     status: String,
     message: Option<String>,
+    /// When declining: room_taken, unsuitable or other (docs/utilisation-reports.md).
+    #[serde(default)]
+    reason: Option<String>,
 }
+
+pub const DECLINE_REASONS: [&str; 3] = ["room_taken", "unsuitable", "other"];
 
 async fn change_status(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): Json<StatusIn>) -> ApiResult<Value> {
     staff.require(Role::Bookings)?;
+    let reason = b.reason.as_deref().map(str::trim).filter(|r| !r.is_empty());
+    if reason.is_some_and(|r| b.status != "declined" || !DECLINE_REASONS.contains(&r)) {
+        return Err(ApiError::bad("A reason is one of room_taken, unsuitable or other, when declining"));
+    }
     let mut conn = church.conn();
     let bk = get_booking(&conn, id)?;
     set_status(&mut conn, &bk, &b.status, b.message.as_deref(), &staff.display_name)?;
+    if let Some(r) = reason {
+        conn.execute("UPDATE bookings SET decline_reason = ?1 WHERE id = ?2", params![r, id])?;
+    }
     Ok(Json(json!({ "ok": true })))
 }
 

@@ -21,7 +21,7 @@ use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::db::{self, OccurrenceView, fmt_dt, parse_dt};
-use crate::engine::{Id, Want};
+use crate::engine::{Evaluation, Id, Want};
 use crate::recurrence::Span;
 
 const RECORDED_UNTIL: &str = "usage_recorded_until";
@@ -151,6 +151,18 @@ pub fn refresh_occurrence(conn: &Connection, event_id: Id, start: NaiveDateTime)
     conn.execute("UPDATE usage SET cancelled = ?1 WHERE id = ?2", params![o.cancelled, id])?;
     conn.execute("DELETE FROM usage_needs WHERE usage_id = ?1", [id])?;
     write_needs(conn, id, &o)
+}
+
+/// What wasn't free when a loan was asked for (or its dates or items changed).
+pub fn record_loan_shortfalls(conn: &Connection, loan_id: Id, ev: &Evaluation) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM loan_shortfalls WHERE loan_id = ?1", [loan_id])?;
+    for i in ev.items.iter().filter(|i| i.shortfall > 0) {
+        conn.execute(
+            "INSERT INTO loan_shortfalls(loan_id, kind_id, type_id, requested, short, unresolvable) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![loan_id, i.want.kind_id(), i.want.type_id(), i.requested, i.shortfall, i.unresolvable],
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

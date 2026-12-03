@@ -3177,3 +3177,36 @@ mod whatsapp_flows {
         }
     }
 }
+
+#[tokio::test]
+async fn bookings_remember_why_they_were_declined() {
+    let mut c = Client::new();
+    c.login_admin().await;
+    let hall = c.ok("POST", "/api/rooms", Some(json!({"name": "Hall"}))).await["id"].as_i64().unwrap();
+    let sunday = next_sunday();
+    c.ok("POST", "/api/events", Some(json!({"title": "Service", "room_id": hall, "group_id": null,
+        "start_date": sunday.to_string(), "start_time": "09:00", "duration_minutes": 180, "recurrence": "weekly"}))).await;
+    let book = |title: &str, s: String, e: String| json!({"room_id": hall, "title": title, "organiser_name": "Casey", "start_at": s, "end_at": e});
+    c.ok("POST", "/api/bookings", Some(book("Clashing", at(sunday, "10:00"), at(sunday, "11:00")))).await;
+    c.ok("POST", "/api/bookings", Some(book("Odd", at(sunday, "15:00"), at(sunday, "16:00")))).await;
+    let pending = c.ok("GET", "/api/bookings?status=pending", None).await;
+    let find = |t: &str| pending.as_array().unwrap().iter().find(|b| b["title"] == t).unwrap()["id"].as_i64().unwrap();
+    let (clashing, odd) = (find("Clashing"), find("Odd"));
+    let reason = |c: Value| c["booking"]["decline_reason"].as_str().unwrap().to_string();
+
+    // Staff say why; only known reasons, and only when declining.
+    let (s, _) = c.call("POST", &format!("/api/bookings/{odd}/status"), Some(json!({"status": "declined", "reason": "rude"}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = c.call("POST", &format!("/api/bookings/{odd}/status"), Some(json!({"status": "cancelled", "reason": "other"}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    c.ok("POST", &format!("/api/bookings/{odd}/status"), Some(json!({"status": "declined", "reason": "unsuitable"}))).await;
+    assert_eq!(reason(c.ok("GET", &format!("/api/bookings/{odd}"), None).await), "unsuitable");
+
+    // Not said (e.g. a WhatsApp vote): the room was taken if dates clash.
+    c.ok("POST", &format!("/api/bookings/{clashing}/status"), Some(json!({"status": "declined"}))).await;
+    assert_eq!(reason(c.ok("GET", &format!("/api/bookings/{clashing}"), None).await), "room_taken");
+
+    // Reopening clears it.
+    c.ok("POST", &format!("/api/bookings/{clashing}/status"), Some(json!({"status": "pending"}))).await;
+    assert_eq!(reason(c.ok("GET", &format!("/api/bookings/{clashing}"), None).await), "");
+}

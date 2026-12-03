@@ -1512,8 +1512,9 @@ fn insert_loan(conn: &mut Connection, b: &LoanIn, public: bool) -> Result<(Id, S
     )?;
     let id = tx.last_insert_rowid();
     db::save_lines(&tx, "loan_items", "loan_id", id, &v.items)?;
+    let ev = evaluate_request(&tx, &v, Some(id))?;
+    crate::usage::record_loan_shortfalls(&tx, id, &ev)?;
     if public && crate::whatsapp::is_on(&tx)? {
-        let ev = evaluate_request(&tx, &v, Some(id))?;
         crate::whatsapp::loan_requested(&tx, id, ev.fully_available)?;
     }
     tx.commit()?;
@@ -1697,6 +1698,8 @@ async fn patch_loan(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): J
             params![fmt_dt(v.pickup), fmt_dt(v.ret), ts, id],
         )?;
         db::save_lines(&tx, "loan_items", "loan_id", id, &v.items)?;
+        let ev = evaluate_request(&tx, &v, Some(id))?;
+        crate::usage::record_loan_shortfalls(&tx, id, &ev)?;
     }
     tx.commit()?;
     Ok(Json(json!({ "ok": true })))
