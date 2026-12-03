@@ -3059,6 +3059,18 @@ mod whatsapp_flows {
                     assert_eq!(queued, 0, "Hope never opted in");
                 }
             }
+            // The retry pass reopens just the churches it names (by key).
+            let grace_key = store
+                .all_churches()
+                .into_iter()
+                .find(|db| crate::db::get_settings(&db.conn()).unwrap().church_name != "Hope Chapel")
+                .map(|db| db.key_str().to_string())
+                .unwrap();
+            let picked = store.churches_by_key(std::slice::from_ref(&grace_key));
+            assert_eq!(picked.len(), 1);
+            assert_eq!(picked[0].key_str(), grace_key);
+            assert!(store.churches_by_key(&[]).is_empty());
+            assert!(store.churches_by_key(&["999999".to_string()]).is_empty());
             let _ = std::fs::remove_dir_all(&dir);
         }
     }

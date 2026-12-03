@@ -38,8 +38,9 @@
 //! webhook secret) or `/api/whatsapp/business/events` (Meta webhooks, signed
 //! with the church's Meta app secret).
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration as StdDuration;
 
 use axum::body::Bytes;
@@ -79,6 +80,18 @@ pub static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Wakes the sender when there's something new to send.
 static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Churches (by [`ChurchDb::key_str`]) that still had messages waiting after
+/// their last sending pass. The retry pass reopens only these, not every
+/// church this process hosts.
+static WAITING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// How often churches with messages waiting are retried, even if nothing
+/// has opened them since.
+const RETRY_EVERY: StdDuration = StdDuration::from_secs(300);
+/// How often (and at startup) every church is checked anyway: for messages
+/// left from before a restart, or a church that just moved to this node.
+const SWEEP_EVERY: StdDuration = StdDuration::from_secs(3600);
 
 pub const APPROVE: &str = "Approve";
 pub const DECLINE: &str = "Decline";
@@ -636,30 +649,30 @@ pub fn loan_update(conn: &Connection, id: Id) -> Result<(), ApiError> {
 /// Starts the background task that hands queued messages to each church's
 /// provider. It serves every church this process hosts: quickly for churches
 /// whose databases are already open (anything queued was queued by a
-/// request, which opened its church), and with a slow full pass for retries
-/// belonging to quiet churches. In a cluster, only churches this node
-/// currently serves are included (`Store::open_churches` / `all_churches`),
-/// and none while it holds no lease.
+/// request, which opened its church); every [`RETRY_EVERY`] also for
+/// churches that still had messages waiting, reopening them if they were
+/// closed; and every [`SWEEP_EVERY`] (and at startup) for every church. In a
+/// cluster, only churches this node currently serves are included, and none
+/// while it holds no lease.
 pub fn start(store: Arc<Store>, providers: Arc<Providers>) {
     if providers.unofficial.is_some() {
         ACTIVE.store(true, Ordering::Relaxed);
     }
     tokio::spawn(async move {
-        // The full pass opens every church, so it runs at most this often.
-        let mut last_full = std::time::Instant::now() - StdDuration::from_secs(300);
+        let mut last_sweep: Option<std::time::Instant> = None;
+        let mut last_retry = std::time::Instant::now();
         loop {
-            let full = last_full.elapsed() >= StdDuration::from_secs(300);
-            if full {
-                last_full = std::time::Instant::now();
+            let sweep = last_sweep.is_none_or(|t| t.elapsed() >= SWEEP_EVERY);
+            let retry = !sweep && last_retry.elapsed() >= RETRY_EVERY;
+            if sweep {
+                last_sweep = Some(std::time::Instant::now());
+            }
+            if sweep || retry {
+                last_retry = std::time::Instant::now();
             }
             let (store2, providers2) = (store.clone(), providers.clone());
             if let Err(e) = tokio::task::spawn_blocking(move || {
-                let churches = if full {
-                    store2.all_churches()
-                } else {
-                    store2.open_churches()
-                };
-                for db in churches {
+                for db in churches_to_serve(&store2, sweep, retry) {
                     send_due(&db, &providers2);
                 }
             })
@@ -673,6 +686,35 @@ pub fn start(store: Arc<Store>, providers: Arc<Providers>) {
     });
 }
 
+/// The churches one sender pass visits (see [`start`]).
+fn churches_to_serve(store: &Store, sweep: bool, retry: bool) -> Vec<Arc<ChurchDb>> {
+    if sweep {
+        return store.all_churches();
+    }
+    let mut churches = store.open_churches();
+    if retry {
+        let waiting: Vec<String> = {
+            let waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+            waiting.iter().filter(|k| !churches.iter().any(|db| db.key_str() == k.as_str())).cloned().collect()
+        };
+        churches.extend(store.churches_by_key(&waiting));
+    }
+    churches
+}
+
+/// Remembers whether a church still has messages waiting after a pass.
+fn note_waiting(db: &ChurchDb, conn: &Connection) {
+    let waiting = conn
+        .query_row("SELECT EXISTS(SELECT 1 FROM whatsapp_outbox WHERE status = 'pending')", [], |r| r.get::<_, bool>(0))
+        .unwrap_or(true);
+    let mut set = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    if waiting {
+        set.insert(db.key_str().to_string());
+    } else {
+        set.remove(db.key_str());
+    }
+}
+
 /// Sends everything that's due for one church, through its chosen provider.
 /// Blocking: the database lock is only held between sends, never while
 /// waiting for a provider.
@@ -683,12 +725,16 @@ pub fn send_due(db: &ChurchDb, providers: &Providers) {
     let provider = {
         let conn = db.conn();
         if !matches!(flag(&conn, "whatsapp_enabled", false), Ok(true)) {
+            // Nothing goes until WhatsApp is turned on again, which is a
+            // request: that opens the church, so the quick pass picks it up.
+            WAITING.lock().unwrap_or_else(|e| e.into_inner()).remove(db.key_str());
             return;
         }
         match provider_for(&conn, providers) {
             Ok(p) => p,
             Err(why) => {
                 set_problem(&conn, &why);
+                note_waiting(db, &conn);
                 return;
             }
         }
@@ -759,6 +805,7 @@ pub fn send_due(db: &ChurchDb, providers: &Providers) {
     ) {
         tracing::warn!("tidying WhatsApp windows: {e}");
     }
+    note_waiting(db, &conn);
 }
 
 /// Shows `text` in Settings → WhatsApp until sending works again. The stored
@@ -1952,6 +1999,26 @@ mod tests {
         db::set_setting(&conn, "whatsapp_business_phone_number_id", "123456789").unwrap();
         db::set_setting(&conn, "whatsapp_business_access_token", "token").unwrap();
         assert_eq!(effective_provider(&conn, false).unwrap(), Some(ProviderKind::Business));
+    }
+
+    #[test]
+    fn churches_with_messages_waiting_are_remembered() {
+        let db = ChurchDb::new("waiting-test", crate::db::open(":memory:").unwrap());
+        let conn = db.conn();
+        let waiting = || WAITING.lock().unwrap().contains("waiting-test");
+        note_waiting(&db, &conn);
+        assert!(!waiting());
+        conn.execute(
+            "INSERT INTO whatsapp_outbox(to_phone, body, next_attempt_at, created_at)
+             VALUES ('+447700900111', 'Hello', '2999-01-01T00:00:00', '2026-01-01T00:00:00')",
+            [],
+        )
+        .unwrap();
+        note_waiting(&db, &conn);
+        assert!(waiting(), "a message still to retry");
+        conn.execute("UPDATE whatsapp_outbox SET status = 'sent'", []).unwrap();
+        note_waiting(&db, &conn);
+        assert!(!waiting());
     }
 
     #[test]

@@ -145,5 +145,6 @@ server-side knob is `WHATSAPP_BUSINESS_API_BASE` (default
 `https://graph.facebook.com`), for tests or an outbound proxy — church
 admins cannot change where RoomLog calls. The sender only ever sends for
 churches this process serves (in a cluster: churches this node holds a lease
-for). Each church's Meta app points its webhook at that church's own
+for). Churches with messages waiting to be retried are reopened every five
+minutes; every church is checked once at startup and then hourly. Each church's Meta app points its webhook at that church's own
 address, so button taps land in the right database.
