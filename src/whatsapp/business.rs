@@ -26,7 +26,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
 use sha2::Sha256;
 
-use super::provider::{Outgoing, ProviderKind, SendContext, SendError, Sent, WhatsAppProvider};
+use super::provider::{Choice, Event, Outgoing, ProviderKind, Rejected, SendContext, SendError, Sent, WhatsAppProvider};
 
 pub const DEFAULT_API_BASE: &str = "https://graph.facebook.com";
 pub const DEFAULT_API_VERSION: &str = "v21.0";
@@ -36,11 +36,16 @@ pub const DEFAULT_TEMPLATE_APPROVAL: &str = "roomlog_approval_request";
 pub const DEFAULT_TEMPLATE_ASK: &str = "roomlog_manage_less_request";
 
 /// A church's Business Platform configuration, as stored in its settings.
-/// Secrets (`access_token`) are only ever held here long enough to send.
+/// Secrets are only ever held here long enough to send or check a webhook.
 #[derive(Clone, Debug)]
 pub struct BusinessConfig {
     pub phone_number_id: String,
+    /// For sending; "" while not entered yet (webhooks don't need it).
     pub access_token: String,
+    /// Meta signs webhook deliveries with the app secret.
+    pub app_secret: String,
+    /// Made up by the church and entered in Meta too, for Meta's webhook check.
+    pub verify_token: String,
     pub api_version: String,
     /// Template language code, exactly as the templates were created.
     pub language: String,
@@ -115,8 +120,8 @@ impl BusinessProvider {
         Err(classify_error(status, &v))
     }
 
-    /// The registered number's state, for the Settings page.
-    pub fn status(&self) -> Result<Value, String> {
+    /// The registered number, as Meta reports it.
+    fn number_info(&self) -> Result<Value, String> {
         let url = format!(
             "{}?fields=display_phone_number,verified_name,quality_rating,code_verification_status,name_status",
             self.url("")
@@ -206,6 +211,63 @@ impl WhatsAppProvider for BusinessProvider {
         };
         self.send_payload(payload, &to)
     }
+
+    fn status(&self) -> Result<Value, String> {
+        let v = self.number_info()?;
+        Ok(json!({ "display_phone_number": v["display_phone_number"], "verified_name": v["verified_name"],
+                   "quality_rating": v["quality_rating"], "name_status": v["name_status"] }))
+    }
+
+    /// Only deliveries signed with the church's app secret, and only about
+    /// its own number (one Meta app can serve several numbers), count.
+    fn events(&self, headers: &HeaderMap, body: &[u8], _now_unix: i64) -> Result<Vec<Event>, Rejected> {
+        if !verify_signature(&self.cfg.app_secret, headers, body) {
+            return Err(Rejected::BadSignature);
+        }
+        let root: Value = serde_json::from_slice(body).map_err(|_| Rejected::Malformed("Not JSON".into()))?;
+        let ours = |id: &str| id == self.cfg.phone_number_id;
+        let mut out = Vec::new();
+        for inbound in parse_events(&root) {
+            match inbound {
+                Inbound::InboundMessage { from, phone_number_id, .. } if ours(&phone_number_id) => {
+                    out.push(Event::Inbound { from });
+                }
+                Inbound::Choice { payload, from, sender_name, phone_number_id } if ours(&phone_number_id) => {
+                    // Taps carry the outbox row and option index we gave the button.
+                    if let Some((row, index)) = parse_button_id(&payload) {
+                        out.push(Event::Answer {
+                            message_id: String::new(),
+                            row: Some(row),
+                            choice: Choice::Index(index),
+                            from: Some(from),
+                            sender_name,
+                        });
+                    }
+                }
+                Inbound::DeliveryFailed { message_id, error } if !message_id.is_empty() => {
+                    out.push(Event::NotDelivered { message_id, error });
+                }
+                Inbound::InboundMessage { .. } | Inbound::Choice { .. } => {
+                    tracing::warn!("ignored a Business webhook event for another number");
+                }
+                Inbound::DeliveryFailed { .. } => {}
+            }
+        }
+        Ok(out)
+    }
+
+    fn confirm_subscription(&self, mode: &str, token: &str, challenge: &str) -> Option<String> {
+        let ok = mode == "subscribe" && !self.cfg.verify_token.is_empty() && constant_time_eq(token, &self.cfg.verify_token);
+        ok.then(|| challenge.to_string())
+    }
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// Reply buttons are labelled with the option text (at most 20 characters on
@@ -482,6 +544,8 @@ mod tests {
         let cfg = BusinessConfig {
             phone_number_id: "1".into(),
             access_token: "t".into(),
+            app_secret: "s".into(),
+            verify_token: "v".into(),
             api_version: "v21.0".into(),
             language: "en_GB".into(),
             template_notification: "n".into(),
@@ -586,17 +650,63 @@ mod tests {
     }
 
     #[test]
+    fn webhooks_only_count_for_the_churchs_own_number() {
+        let cfg = BusinessConfig {
+            phone_number_id: "12345".into(),
+            access_token: String::new(),
+            app_secret: "app-secret".into(),
+            verify_token: "verify-me".into(),
+            api_version: "v21.0".into(),
+            language: "en_GB".into(),
+            template_notification: "n".into(),
+            template_approval: "a".into(),
+            template_ask: "ask_t".into(),
+        };
+        let p = BusinessProvider::new("http://127.0.0.1:1", cfg);
+        let delivery = |phone_number_id: &str| {
+            json!({"entry": [{"changes": [{"value": {
+                "metadata": {"phone_number_id": phone_number_id},
+                "messages": [{"from": "447700900111", "type": "button", "button": {"payload": "outbox:9:1"}}]
+            }}]}]})
+            .to_string()
+        };
+        let signed = |body: &str| {
+            let mut mac = Hmac::<Sha256>::new_from_slice(b"app-secret").unwrap();
+            mac.update(body.as_bytes());
+            let sig: String = mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect();
+            let mut headers = HeaderMap::new();
+            headers.insert("x-hub-signature-256", format!("sha256={sig}").parse().unwrap());
+            headers
+        };
+        let ours = delivery("12345");
+        assert_eq!(
+            p.events(&signed(&ours), ours.as_bytes(), 0).unwrap(),
+            vec![
+                Event::Inbound { from: "447700900111".into() },
+                Event::Answer {
+                    message_id: String::new(),
+                    row: Some(9),
+                    choice: Choice::Index(1),
+                    from: Some("447700900111".into()),
+                    sender_name: String::new()
+                },
+            ]
+        );
+        let theirs = delivery("99999");
+        assert_eq!(p.events(&signed(&theirs), theirs.as_bytes(), 0).unwrap(), vec![]);
+        assert_eq!(p.events(&HeaderMap::new(), ours.as_bytes(), 0), Err(Rejected::BadSignature));
+        assert_eq!(p.confirm_subscription("subscribe", "verify-me", "42"), Some("42".into()));
+        assert_eq!(p.confirm_subscription("subscribe", "wrong", "42"), None);
+        assert_eq!(p.confirm_subscription("unsubscribe", "verify-me", "42"), None);
+    }
+
+    #[test]
     fn signatures_are_checked() {
         let body = br#"{"object":"whatsapp_business_account"}"#;
         let sign = |secret: &str| {
             let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
             mac.update(body);
-            let sig: String = mac
-                .finalize()
-                .into_bytes()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
+            let sig: String = mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect();
             let mut headers = HeaderMap::new();
             headers.insert(
                 "x-hub-signature-256",

@@ -2387,6 +2387,41 @@ mod whatsapp_flows {
     }
 
     #[tokio::test]
+    async fn answers_that_werent_offered_are_ignored() {
+        let mut sys = System::new().await;
+        sys.user("office", "Olive Office", "bookings", "07700 900111", true).await;
+        let hall = sys.admin.ok("POST", "/api/rooms", Some(json!({"name": "Main Hall"}))).await["id"].as_i64().unwrap();
+        let tuesday = next_sunday() + chrono::Duration::days(2);
+        let mut public = sys.admin.same_system();
+        public
+            .ok(
+                "POST",
+                "/api/public/bookings",
+                Some(json!({"room_id": hall, "title": "Choir practice", "organiser_name": "Casey", "email": "c@example.org",
+                            "start_at": at(tuesday, "19:00"), "end_at": at(tuesday, "21:00")})),
+            )
+            .await;
+        let sent = sys.deliver().await;
+        let poll_id = polls(&sent)[0]["id"].as_str().unwrap().to_string();
+
+        // Not one of the poll's options: nothing is decided, recorded or replied.
+        sys.vote(&poll_id, "Maybe").await;
+        assert_eq!(sys.admin.ok("GET", "/api/bookings/1", None).await["booking"]["status"], "pending");
+        assert_eq!(sys.answer(&poll_id), "");
+        assert!(sys.deliver().await.is_empty(), "no reply to an answer that wasn't offered");
+
+        // A real option still works afterwards.
+        sys.vote(&poll_id, "Approve").await;
+        assert_eq!(sys.admin.ok("GET", "/api/bookings/1", None).await["booking"]["status"], "approved");
+        assert_eq!(sys.answer(&poll_id), "Approve");
+        sys.deliver().await;
+
+        // Once decided, a stray answer still gets no "already approved" reply.
+        sys.vote(&poll_id, "Maybe").await;
+        assert!(sys.deliver().await.is_empty(), "no reply to an answer that wasn't offered");
+    }
+
+    #[tokio::test]
     async fn old_polls_cant_decide_a_changed_or_replaced_request() {
         let mut sys = System::new().await;
         sys.user("office", "Olive Office", "bookings", "+447700900111", true).await;
@@ -2979,6 +3014,58 @@ mod whatsapp_flows {
             assert_eq!(sent.len(), 1, "{sent:?}");
             assert_eq!(sent[0]["type"], "template");
             assert_eq!(sent[0]["template"]["name"], "roomlog_notification");
+        }
+
+        /// Meta accepting a message, then reporting it undelivered, shows it
+        /// as failed (retryable from Settings), unless it was clearly
+        /// delivered because it has been answered.
+        #[tokio::test]
+        async fn business_delivery_failures_show_as_failed() {
+            let mut sys = BizSystem::new().await;
+            sys.admin
+                .ok(
+                    "POST",
+                    "/api/users",
+                    Some(json!({"username": "office", "display_name": "Olive Office", "roles": ["bookings"],
+                                "password": "password1", "phone": "+447700900111", "whatsapp": true})),
+                )
+                .await;
+            let hall = sys.admin.ok("POST", "/api/rooms", Some(json!({"name": "Main Hall"}))).await["id"].as_i64().unwrap();
+            let tuesday = next_sunday() + chrono::Duration::days(2);
+            let mut public = sys.admin.same_system();
+            public
+                .ok(
+                    "POST",
+                    "/api/public/bookings",
+                    Some(json!({"room_id": hall, "title": "Choir practice", "organiser_name": "Casey", "email": "c@example.org",
+                                "start_at": at(tuesday, "19:00"), "end_at": at(tuesday, "21:00")})),
+                )
+                .await;
+            // wamid.1: the notification; wamid.2: the approval buttons, then tapped.
+            assert_eq!(sys.deliver().await.len(), 2);
+            assert_eq!(sys.meta(sys.tap("outbox:2:0", "447700900111"), APP_SECRET).await, StatusCode::OK);
+
+            let failed = |id: &str| {
+                json!({"object": "whatsapp_business_account", "entry": [{"changes": [{"field": "messages", "value": {
+                    "metadata": {"phone_number_id": PHONE_ID},
+                    "statuses": [{"id": id, "status": "failed", "errors": [{"code": 131026, "title": "Message undeliverable"}]}]
+                }}]}]})
+            };
+            assert_eq!(sys.meta(failed("wamid.1"), APP_SECRET).await, StatusCode::OK);
+            assert_eq!(sys.meta(failed("wamid.2"), APP_SECRET).await, StatusCode::OK);
+            let row = |id: i64| -> (String, String) {
+                sys.db
+                    .conn()
+                    .query_row("SELECT status, last_error FROM whatsapp_outbox WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .unwrap()
+            };
+            let (status, error) = row(1);
+            assert_eq!(status, "failed");
+            assert!(error.contains("131026"), "{error}");
+            assert_eq!(row(2).0, "sent", "an answered message was delivered");
+            let o = sys.admin.ok("GET", "/api/whatsapp", None).await;
+            assert_eq!(o["failed"], 1, "{o}");
+            assert_eq!(sys.admin.ok("POST", "/api/whatsapp/retry", Some(json!({}))).await["retrying"], 1);
         }
 
         /// Hosted (many churches, no helper): Grace sets up its own Meta

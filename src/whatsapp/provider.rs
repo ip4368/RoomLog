@@ -20,9 +20,13 @@
 //!   quick-reply buttons (out of window) so approvals work the same.
 //!
 //! Nothing outside this module tree should know which is in use: queueing,
-//! retries, vote handling and the Settings message list are shared.
+//! retries, vote handling, webhooks and the Settings page all go through
+//! [`WhatsAppProvider`]. What only one provider can do is an optional
+//! capability on the trait (e.g. [`LinkedDevice`]), not a branch on the kind.
 
+use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// Which WhatsApp connection a church uses. Stored per church in the
 /// `whatsapp_provider` setting; empty means "not chosen yet" (see
@@ -49,6 +53,8 @@ impl ProviderKind {
             _ => None,
         }
     }
+
+    pub const ALL: [ProviderKind; 2] = [ProviderKind::Unofficial, ProviderKind::Business];
 }
 
 /// One message waiting in the outbox, as a provider needs to see it.
@@ -106,22 +112,92 @@ pub struct SendContext {
     pub in_window: bool,
 }
 
-/// A way of sending WhatsApp messages for one church. Implementations are
-/// built per sending pass from that church's settings (plus, for the
-/// unofficial provider, the operator's helper), so they hold no state that
-/// outlives a pass.
+/// What a provider heard back from WhatsApp, in RoomLog's terms.
+#[derive(Debug, PartialEq)]
+pub enum Event {
+    /// A person wrote to us. On the Business Platform this opens their
+    /// 24-hour window for free-form messages.
+    Inbound { from: String },
+    /// An answer to a choice RoomLog offered (a poll vote or a button tap).
+    Answer {
+        /// The provider's id for the message that offered the choice ("" if
+        /// it doesn't say).
+        message_id: String,
+        /// The outbox row, when the provider hands RoomLog's reference back.
+        row: Option<i64>,
+        choice: Choice,
+        /// Who answered, when the provider reliably says so. Then only the
+        /// number the choice was sent to may answer it.
+        from: Option<String>,
+        sender_name: String,
+    },
+    /// A message the provider accepted was not delivered after all.
+    NotDelivered { message_id: String, error: String },
+    /// The connection works again: clear any problem shown in Settings.
+    Connected,
+    /// Something an admin should know about, shown in Settings → WhatsApp.
+    Problem(String),
+}
+
+/// Which option an answer picked.
+#[derive(Debug, PartialEq)]
+pub enum Choice {
+    /// The option's text, as offered.
+    Label(String),
+    /// Its position among the options offered.
+    Index(usize),
+}
+
+/// Why a webhook delivery was refused.
+#[derive(Debug, PartialEq)]
+pub enum Rejected {
+    /// Not signed by whoever this provider trusts.
+    BadSignature,
+    /// Signed, but unreadable.
+    Malformed(String),
+}
+
+/// A way of sending WhatsApp messages for one church, and of reading what
+/// comes back. Implementations are built per use from the church's settings
+/// (plus, for the unofficial provider, the operator's helper), so they hold
+/// no state that outlives a pass. Calls block: run them off the async runtime.
 pub trait WhatsAppProvider: Send + Sync {
     fn kind(&self) -> ProviderKind;
 
     /// Sends one outbox message. `reference` is RoomLog's own handle for it
     /// ("outbox:<id>"), echoed back with answers where the provider allows.
     fn send(&self, msg: &Outgoing, reference: &str, ctx: SendContext) -> Result<Sent, SendError>;
+
+    /// The connection's state for Settings → WhatsApp, as a JSON object.
+    fn status(&self) -> Result<Value, String>;
+
+    /// Checks a webhook delivery really came from this provider and reads it.
+    fn events(&self, headers: &HeaderMap, body: &[u8], now_unix: i64) -> Result<Vec<Event>, Rejected>;
+
+    /// Answers the check a webhook subscription starts with (`hub.mode`,
+    /// `hub.verify_token`, `hub.challenge`): the challenge to echo back, if
+    /// the token is this church's.
+    fn confirm_subscription(&self, _mode: &str, _token: &str, _challenge: &str) -> Option<String> {
+        None
+    }
+
+    /// Linking a number by scanning a code, if this provider works that way.
+    fn linked_device(&self) -> Option<&dyn LinkedDevice> {
+        None
+    }
 }
 
-/// Builds the provider for one church, if its choice is usable on this
-/// server. This is the single place that maps a church's stored choice to a
-/// concrete provider: the sender, the Settings page and the webhooks all go
-/// through the same resolution in `super`.
+/// A number linked the way WhatsApp Web is: by scanning a code with the
+/// phone, and unlinked again from RoomLog.
+pub trait LinkedDevice {
+    /// The current code to scan, as a PNG.
+    fn qr_png(&self) -> Result<Vec<u8>, String>;
+    fn unlink(&self) -> Result<(), String>;
+}
+
+/// What a church's provider needs from the server. Resolving a church's
+/// stored choice to a concrete provider happens in one place
+/// (`super::build`), used by the sender, the Settings page and the webhooks.
 pub struct Providers {
     /// The operator's unofficial helper, when this server has one.
     pub unofficial: Option<std::sync::Arc<super::unofficial::Helper>>,

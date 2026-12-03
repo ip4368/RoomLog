@@ -123,7 +123,9 @@ tick **Remove the saved Meta secrets** when saving.
 ## When something doesn't arrive
 
 **Settings → WhatsApp** shows recent messages with Meta's error text, and a
-banner for problems that stop everything. The common ones:
+banner for problems that stop everything. A message Meta accepted but later
+reports as undelivered is marked failed there (unless it was already
+answered), and can be retried once the cause is fixed. The common ones:
 
 | Error | Meaning |
 |---|---|
