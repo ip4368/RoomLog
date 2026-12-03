@@ -190,6 +190,7 @@ const ADMIN_NAV = [
   ['/admin/loans', 'Loans', null, 'pending_loans'],
   ['/admin/check', 'Quick check', null],
   ['/admin/schedule', 'Schedule', null],
+  ['/admin/reports', 'Reports', null],
   ['/admin/stock', 'Stock', null],
   ['/admin/equipment', 'Equipment', null],
   ['/admin/rooms', 'Rooms', null],
@@ -254,6 +255,7 @@ async function route() {
     if ((r = m(/^\/admin\/loans\/(\d+)$/))) return await pageLoan(+r[1]);
     if (path === '/admin/check') return await pageCheck();
     if (path === '/admin/schedule') return await pageSchedule();
+    if (path === '/admin/reports') return await pageReports();
     if (path === '/admin/stock') return await pageStock();
     if (path === '/admin/equipment') return await pageEquipment();
     if (path === '/admin/rooms') return await pageRooms();
@@ -1832,6 +1834,333 @@ async function pageSchedule() {
   );
 }
 
+// ----------------------------------------------------------------- reports
+
+function repShift(iso, days) {
+  const [y, m, d] = iso.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
+}
+function repShiftMonths(iso, months) {
+  const [y, m, d] = iso.split('-').map(Number);
+  const first = new Date(Date.UTC(y, m - 1 + months, 1));
+  const last = new Date(Date.UTC(first.getUTCFullYear(), first.getUTCMonth() + 1, 0)).getUTCDate();
+  return new Date(Date.UTC(first.getUTCFullYear(), first.getUTCMonth(), Math.min(d, last))).toISOString().slice(0, 10);
+}
+const repNum = (x, digits = 1) => (x === null || x === undefined
+  ? '—' : Number(x).toLocaleString(undefined, { maximumFractionDigits: digits }));
+const repPct = (x) => (x === null || x === undefined ? '—' : `${repNum(x, 1)}%`);
+const repSigned = (x, digits = 1) => (x === null || x === undefined ? '—' : `${x > 0 ? '+' : ''}${repNum(x, digits)}`);
+
+function repCsvButton(filename, rows) {
+  const btn = h('button', { class: 'small' }, 'Download CSV');
+  btn.addEventListener('click', () => {
+    const esc = (v) => {
+      const s = v === null || v === undefined ? '' : String(v);
+      return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const url = URL.createObjectURL(new Blob([rows.map((r) => r.map(esc).join(',')).join('\n') + '\n'], { type: 'text/csv' }));
+    const a = h('a', { href: url, download: filename });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+  return btn;
+}
+
+/** A table from plain rows; `nums` lists right-aligned column indexes. */
+function repTable(headers, rows, nums = []) {
+  if (!rows.length) return h('p', { class: 'muted' }, 'Nothing in this period.');
+  return h('div', { class: 'table-wrap' }, h('table', {},
+    h('thead', {}, h('tr', {}, headers.map((t, i) => h('th', { class: nums.includes(i) ? 'num' : '' }, t)))),
+    h('tbody', {}, rows.map((r) => h('tr', {}, r.map((c, i) => h('td', { class: nums.includes(i) ? 'num' : '' }, c)))))));
+}
+
+function repSvg(tag, attrs, ...children) {
+  const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === null || v === undefined) continue;
+    el.setAttribute(k, v);
+  }
+  for (const c of children.flat()) {
+    if (c === null || c === undefined) continue;
+    el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return el;
+}
+
+/** Horizontal bars: [{label, pct (0–100 of scale), text, rc, title}]. */
+function repBars(items) {
+  if (!items.length) return h('p', { class: 'muted' }, 'Nothing in this period.');
+  return h('div', { class: 'rep-bars', role: 'img', 'aria-label': items.map((i) => `${i.label}: ${i.text}`).join('; ') },
+    items.map((i) => h('div', { class: `rep-bar-row ${i.rc || ''}`, title: i.title || `${i.label}: ${i.text}` },
+      h('span', { class: 'rep-bar-label' }, i.rc ? h('span', { class: 'dot', 'aria-hidden': 'true' }) : null, i.label),
+      h('span', { class: 'rep-bar-track' }, h('span', { class: 'rep-bar-fill', style: `width:${Math.max(0, Math.min(100, i.pct))}%` })),
+      h('span', { class: 'rep-bar-value' }, i.text))));
+}
+
+/** Monthly church vs booking hours as stacked bars. */
+function repTrend(monthly) {
+  if (!monthly.length || monthly.every((m) => !m.hours)) {
+    return h('p', { class: 'muted' }, 'No room use in this period.');
+  }
+  const W = 720, H = 210, base = 180, top = 12;
+  const max = Math.max(...monthly.map((m) => m.hours), 1);
+  const slot = W / monthly.length;
+  const bw = Math.max(3, Math.min(44, slot * 0.62));
+  const labelEvery = Math.max(1, Math.ceil(monthly.length / 12));
+  const parts = [repSvg('line', { x1: 0, y1: base, x2: W, y2: base, class: 'rep-axis' })];
+  monthly.forEach((m, i) => {
+    const x = i * slot + (slot - bw) / 2;
+    const hc = (m.church_hours / max) * (base - top);
+    const hb = (m.booking_hours / max) * (base - top);
+    parts.push(repSvg('rect', { x, y: base - hc, width: bw, height: hc, class: 'rep-church' },
+      repSvg('title', {}, `${m.month}: church events ${m.church_hours} h`)));
+    parts.push(repSvg('rect', { x, y: base - hc - hb, width: bw, height: hb, class: 'rep-booking' },
+      repSvg('title', {}, `${m.month}: room bookings ${m.booking_hours} h`)));
+    if (i % labelEvery === 0) {
+      parts.push(repSvg('text', { x: x + bw / 2, y: base + 16, 'text-anchor': 'middle', class: 'rep-svg-label' }, m.month.slice(2)));
+    }
+  });
+  return h('div', {},
+    repSvg('svg', {
+      viewBox: `0 0 ${W} ${H}`, class: 'rep-svg', role: 'img',
+      'aria-label': `Monthly booked hours: ${monthly.map((m) => `${m.month} ${m.hours} hours`).join('; ')}`,
+    }, parts),
+    h('p', { class: 'small muted' },
+      h('span', { class: 'rep-swatch rep-church-bg' }), ' Church events   ',
+      h('span', { class: 'rep-swatch rep-booking-bg' }), ' Room bookings'));
+}
+
+const REP_WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+
+function repHeatmap(room) {
+  const head = h('tr', {}, h('th', {}, ''), Array.from({ length: 24 }, (_, hr) => h('th', { class: 'rep-hm-h' }, hr % 3 === 0 ? String(hr) : '')));
+  const body = room.heatmap.map((row, wd) => h('tr', {},
+    h('th', {}, REP_WEEKDAYS[wd]),
+    row.map((pct, hr) => h('td', {
+      class: 'rep-hm-cell',
+      title: `${REP_WEEKDAYS[wd]} ${pad(hr)}:00 – busy on ${repPct(pct)} of ${room.weekday_dates[wd]} dates`,
+      style: pct ? `background:color-mix(in srgb, var(--accent) ${Math.round(8 + pct * 0.77)}%, var(--card))` : '',
+    }, pct >= 50 ? Math.round(pct) : ''))));
+  return h('div', { class: 'table-wrap' },
+    h('table', { class: 'rep-hm' }, h('thead', {}, head), h('tbody', {}, body)));
+}
+
+async function pageReports() {
+  const params = new URLSearchParams(location.search);
+  const compare = params.get('compare') !== '0';
+  const qs = new URLSearchParams();
+  if (params.get('from')) qs.set('from', params.get('from'));
+  if (params.get('to')) qs.set('to', params.get('to'));
+  const d = await GET(`/api/reports/utilisation${qs.toString() ? `?${qs}` : ''}`);
+  const from = d.from, to = d.to; // `to` is exclusive; the page shows the last day included.
+  const lastDay = repShift(to, -1);
+  const stamp = `${from}_to_${lastDay}`;
+
+  // Same room colours as the calendar.
+  const colourRooms = d.rooms.map((r) => ({ id: r.room_id, bookable: r.bookable }));
+  if (typeof calColourRooms === 'function') calColourRooms(colourRooms, []);
+  const rcOf = new Map(colourRooms.map((r) => [r.id, r.rc || '']));
+
+  const go = (f, t) => navigate(`/admin/reports?from=${f}&to=${t}&compare=${compare ? 1 : 0}`);
+  const todayISO = isoDate(new Date());
+  const presets = {
+    last12: [repShift(repShiftMonths(todayISO, -12), 1), repShift(todayISO, 1)],
+    prevYear: [`${+todayISO.slice(0, 4) - 1}-01-01`, `${todayISO.slice(0, 4)}-01-01`],
+    ytd: [`${todayISO.slice(0, 4)}-01-01`, repShift(todayISO, 1)],
+    last90: [repShift(todayISO, -89), repShift(todayISO, 1)],
+  };
+  const presetSel = h('select', {},
+    h('option', { value: 'last12' }, 'Last 12 months'),
+    h('option', { value: 'prevYear' }, 'Previous calendar year'),
+    h('option', { value: 'ytd' }, 'Year to date'),
+    h('option', { value: 'last90' }, 'Last 90 days'),
+    h('option', { value: 'custom' }, 'Custom dates'));
+  presetSel.value = Object.entries(presets).find(([, [f, t]]) => f === from && t === to)?.[0] || 'custom';
+  presetSel.addEventListener('change', () => {
+    const p = presets[presetSel.value];
+    if (p) go(p[0], p[1]);
+  });
+  const fromIn = h('input', { type: 'date', value: from });
+  const toIn = h('input', { type: 'date', value: lastDay });
+  const compareIn = h('input', { type: 'checkbox', checked: compare });
+  compareIn.addEventListener('change', () => navigate(`/admin/reports?from=${from}&to=${to}&compare=${compareIn.checked ? 1 : 0}`));
+  const applyBtn = h('button', { class: 'primary' }, 'Show');
+  applyBtn.addEventListener('click', () => {
+    if (!fromIn.value || !toIn.value) return toast('Choose both dates', true);
+    go(fromIn.value, repShift(toIn.value, 1));
+  });
+
+  const prev = new Map(d.previous.rooms.map((r) => [r.room_id, r]));
+  const prevLabel = `${fmtDate(`${d.previous.from}T00:00:00`)} – ${fmtDate(`${repShift(d.previous.to, -1)}T00:00:00`)}`;
+  const delta = (nowV, prevV, suffix = '') => (nowV === null || nowV === undefined || prevV === null || prevV === undefined
+    ? '—' : `${repSigned(+(nowV - prevV).toFixed(1))}${suffix}`);
+
+  const roomHeaders = ['Room', 'Events & bookings', 'Booked hours', 'Church events', 'Room bookings', 'Days used', 'Average length (h)', `Utilisation of ${d.report_hours.start}–${d.report_hours.end}`];
+  if (compare) roomHeaders.push('Prev. booked hours', 'Change (h)', 'Prev. utilisation', 'Change (points)');
+  const roomRows = d.rooms.map((r) => {
+    const row = [r.name, r.occurrences, repNum(r.booked_hours), repNum(r.church_hours), repNum(r.booking_hours),
+      r.days_used, repNum(r.avg_occurrence_hours), repPct(r.utilisation_pct)];
+    if (compare) {
+      const p = prev.get(r.room_id) || {};
+      row.push(repNum(p.booked_hours), delta(r.booked_hours, p.booked_hours), repPct(p.utilisation_pct), delta(r.utilisation_pct, p.utilisation_pct));
+    }
+    return row;
+  });
+  const roomCsv = [roomHeaders, ...roomRows.map((r) => r.map(String))];
+  const roomBars = [...d.rooms]
+    .sort((a, b) => (b.utilisation_pct || 0) - (a.utilisation_pct || 0))
+    .map((r) => ({
+      label: r.name, rc: rcOf.get(r.room_id), pct: r.utilisation_pct || 0,
+      text: `${repPct(r.utilisation_pct)} · ${repNum(r.booked_hours)} h`,
+    }));
+
+  const capacityRows = d.rooms
+    .filter((r) => r.capacity_pressure.samples > 0)
+    .map((r) => [r.name, r.capacity, r.capacity_pressure.samples, repPct(r.capacity_pressure.avg_fill_pct),
+      repPct(r.capacity_pressure.peak_fill_pct), r.capacity_pressure.near_full]);
+
+  const monthlyRows = d.monthly.map((m) => [m.month, repNum(m.church_hours), repNum(m.booking_hours), repNum(m.hours)]);
+  const groupRows = d.groups.map((g) => [g.name, g.occurrences, repNum(g.hours)]);
+
+  const equipOut = d.equipment.out;
+  const equipRows = equipOut.map((r) => {
+    const name = '\u2003'.repeat(r.depth) + r.name + (r.is_model ? '' : ' (all below)');
+    return [r.is_model ? name : h('strong', {}, name), r.stock || '—', r.loans, repNum(r.unit_days), repPct(r.utilisation_pct)];
+  });
+  const equipCsv = [['Equipment', 'Stock now', 'Loans', 'Unit-days out', 'Utilisation %'],
+    ...equipOut.map((r) => [('  '.repeat(r.depth) + r.name + (r.is_model ? '' : ' (all below)')),
+      r.stock, r.loans, r.unit_days, r.utilisation_pct ?? ''].map(String))];
+  const topModels = equipOut.filter((r) => r.is_model && r.unit_days > 0).sort((a, b) => b.unit_days - a.unit_days).slice(0, 10);
+  const equipBars = topModels.map((r) => ({
+    label: r.name, pct: topModels[0] ? (r.unit_days / topModels[0].unit_days) * 100 : 0,
+    text: `${repNum(r.unit_days)} unit-days · ${repPct(r.utilisation_pct)}`,
+  }));
+  const inRoomRows = d.equipment.in_room.map((r) => [r.name, r.occurrences, repNum(r.quantity_hours)]);
+
+  const bookingRows = ['approved', 'pending', 'declined', 'cancelled'].map((s) => {
+    const v = d.demand.bookings.by_status[s] || { requests: 0, occurrences: 0, hours: 0 };
+    return [s, v.requests, v.occurrences, repNum(v.hours)];
+  });
+  const declinedRoomRows = Object.entries(d.demand.bookings.by_room_declined).map(([room, hrs]) => [room, repNum(hrs)]);
+  const loanRows = ['returned', 'collected', 'approved', 'pending', 'declined', 'cancelled']
+    .map((s) => [s, d.demand.loans.by_status[s] || 0]);
+  const declinedItemRows = d.demand.loans.declined_items.map((r) => [r.name, r.quantity, r.loans]);
+  const shortfallRows = d.demand.loans.shortfall_items.map((r) => [r.name, r.quantity, r.loans]);
+
+  // Heatmap for one room (the busiest first); the printed report shows the room chosen here.
+  const heatRooms = [...d.rooms].sort((a, b) => b.booked_hours - a.booked_hours);
+  const heatSel = h('select', {}, d.rooms.map((r) => h('option', { value: r.room_id }, r.name)));
+  if (heatRooms.length) heatSel.value = String(heatRooms[0].room_id);
+  const heatSlot = h('div', {});
+  const drawHeat = () => {
+    const room = d.rooms.find((r) => r.room_id === +heatSel.value);
+    heatSlot.replaceChildren(room ? repHeatmap(room) : h('p', { class: 'muted' }, 'No rooms yet.'));
+  };
+  heatSel.addEventListener('change', drawHeat);
+
+  const kpi = (label, value, sub) => h('div', { class: 'card rep-kpi' },
+    h('div', { class: 'rep-kpi-num' }, value), h('div', { class: 'rep-kpi-label' }, label),
+    sub ? h('div', { class: 'muted small' }, sub) : null);
+  const sectionHead = (title, csvBtn) => h('div', { class: 'row' },
+    h('h2', { style: 'margin:0' }, title), h('span', { class: 'spacer' }), csvBtn || null);
+
+  render(
+    h('div', { class: 'rep-head' },
+      h('h1', {}, 'Utilisation report'),
+      h('p', { class: 'muted', style: 'margin-top:0' },
+        `${d.church_name} · ${fmtDate(`${from}T00:00:00`)} – ${fmtDate(`${lastDay}T00:00:00`)} (${d.days} days) · ` +
+        `report hours ${d.report_hours.start}–${d.report_hours.end} · generated ${fmtDT(d.generated_at)}`)),
+    h('div', { class: 'card no-print' },
+      h('div', { class: 'grid' },
+        field('Period', presetSel),
+        field('From', fromIn),
+        field('To (last day included)', toIn)),
+      h('div', { class: 'row' },
+        applyBtn,
+        h('label', { class: 'check' }, compareIn, `Compare with the previous ${d.days} days`),
+        h('span', { class: 'spacer' }),
+        h('button', { onclick: () => window.print() }, 'Print / save PDF')),
+      h('p', { class: 'muted small' }, 'Printed and PDF copies are the frozen record for a meeting; this page always reflects the data as it now stands. ',
+        hasRole('admin') ? h('a', { href: '/admin/settings', 'data-link': true }, 'Report hours are in Settings.') : null)),
+
+    h('div', { class: 'grid rep-kpis' },
+      kpi('Booked room hours', repNum(d.totals.booked_hours), 'double-booked time counted once'),
+      kpi('Events & bookings', d.totals.occurrences, `in ${d.totals.rooms_used} of ${d.rooms.length} rooms`),
+      kpi('Equipment loans out', d.totals.loans_out, `${repNum(d.totals.equipment_unit_days)} unit-days`),
+      kpi('Room requests for these dates', d.totals.booking_requests, 'approved, waiting, declined and cancelled')),
+
+    h('div', { class: 'card rep-section' },
+      sectionHead('Rooms', repCsvButton(`rooms-${stamp}.csv`, roomCsv)),
+      h('p', { class: 'muted small' },
+        `Utilisation is booked time inside the report hours (${d.report_hours.start}–${d.report_hours.end}) as a share of those hours. ` +
+        'A low overall share can still hide full peak times — see “When rooms are busy” below.'),
+      repBars(roomBars),
+      repTable(roomHeaders, roomRows, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
+      compare ? h('p', { class: 'muted small' }, `Previous period: ${prevLabel}.`) : null,
+      capacityRows.length ? [
+        h('h3', {}, 'How full rooms were expected to be'),
+        h('p', { class: 'muted small' }, 'From the headcount organisers gave when booking, where the room has a capacity. Church events do not record attendance, so they are not included.'),
+        repTable(['Room', 'Capacity', 'Bookings with a headcount', 'Average fill', 'Fullest', 'At least 80% full'], capacityRows, [1, 2, 3, 4, 5]),
+      ] : h('p', { class: 'muted small' }, 'No bookings in this period recorded an expected headcount for a room with a capacity, so there is no “how full” figure. Church events do not record attendance.')),
+
+    h('div', { class: 'card rep-section' },
+      sectionHead('Month by month', repCsvButton(`monthly-${stamp}.csv`, [['Month', 'Church events (h)', 'Room bookings (h)', 'Total (h)'], ...monthlyRows.map((r) => r.map(String))])),
+      repTrend(d.monthly),
+      repTable(['Month', 'Church events (h)', 'Room bookings (h)', 'Total (h)'], monthlyRows, [1, 2, 3])),
+
+    h('div', { class: 'card rep-section' },
+      sectionHead('When rooms are busy'),
+      h('div', { class: 'row no-print', style: 'margin:0.4rem 0' }, field('Room', heatSel)),
+      h('p', { class: 'muted small' }, 'Each cell is the share of dates with that weekday on which the room was in use at some point in that hour. Hover a cell for the exact figure.'),
+      heatSlot,
+      groupRows.length ? [h('h3', {}, 'Use by regular group'),
+        repTable(['Group', 'Events & bookings', 'Hours'], groupRows, [1, 2])] : null),
+
+    h('div', { class: 'card rep-section' },
+      sectionHead('Equipment out on loan', repCsvButton(`equipment-out-${stamp}.csv`, equipCsv)),
+      h('p', { class: 'muted small' },
+        'Unit-days are units × days from pick-up to return (the turnaround buffer is not counted). Utilisation is counted against today’s stock, ' +
+        'as stock changes are not kept as history. Kind rows cover everything below them.'),
+      equipBars.length ? repBars(equipBars) : null,
+      repTable(['Equipment', 'Stock now', 'Loans', 'Unit-days out', 'Utilisation'], equipRows, [1, 2, 3, 4]),
+      h('h3', {}, 'Needed in the room'),
+      h('p', { class: 'muted small' }, 'What church events and approved bookings needed in the room, as asked for. Quantity-hours are quantity × event hours: 5 mics for a 3-hour service is 15.'),
+      repTable(['Equipment', 'Events & bookings', 'Quantity-hours'], inRoomRows, [1, 2])),
+
+    h('div', { class: 'card rep-section' },
+      sectionHead('Demand: what was asked for'),
+      h('p', { class: 'muted small' },
+        'Requests for dates in this period, by where they stand now. Declined requests have no recorded reason, so treat these as demand that did not happen, ' +
+        'not proof it was turned away for lack of space or equipment.'),
+      h('h3', {}, 'Room bookings'),
+      repTable(['Status', 'Requests', 'Dates', 'Hours asked for'], bookingRows, [1, 2, 3]),
+      declinedRoomRows.length ? [h('p', { class: 'small', style: 'margin-bottom:0.2rem' }, 'Declined hours by room:'),
+        repTable(['Room', 'Declined hours'], declinedRoomRows, [1])] : null,
+      h('h3', {}, 'Equipment loans'),
+      repTable(['Status', 'Requests'], loanRows, [1]),
+      d.demand.loans.partly_filled_loans
+        ? h('p', { class: 'small' }, `${d.demand.loans.partly_filled_loans} loan(s) were given less than was asked for:`) : null,
+      shortfallRows.length ? repTable(['Given less of', 'Units short', 'Loans affected'], shortfallRows, [1, 2]) : null,
+      declinedItemRows.length ? [h('p', { class: 'small', style: 'margin-bottom:0.2rem' }, 'Asked for on declined loans:'),
+        repTable(['Equipment', 'Quantity asked for', 'Loans'], declinedItemRows, [1, 2])] : null,
+      h('p', { class: 'muted small' },
+        'One gap: when a group agreed to “manage with less” so a loan could go ahead, that agreement is cleared once the loan comes back, ' +
+        'so past compromises like that do not appear here.')),
+
+    h('div', { class: 'card rep-section rep-notes' },
+      h('h2', { style: 'margin-top:0' }, 'How to read this report'),
+      h('ul', { class: 'small', style: 'margin:0;padding-left:1.2rem' },
+        h('li', {}, 'Booked hours count each room once even if two things were double-booked into it. Cancelled dates are left out; events that start before or end after the period are cut at its edges.'),
+        h('li', {}, 'Booked is not attended: RoomLog knows what was booked and what went out on loan, not how many people came or exactly when equipment was collected and brought back. Headcounts are the numbers organisers expected.'),
+        h('li', {}, 'Figures are worked out from the records as they now stand. Editing a regular event changes its past here, deleting a request removes it, and today’s stock and room capacities are applied to earlier periods. Save the printed copy if a meeting needs the numbers as they were.'),
+        h('li', {}, 'Anything that happened before this church used RoomLog, or was arranged without recording it, does not appear.'),
+        h('li', {}, 'No organiser names, event titles or contact details are used in these figures. Requests whose details have been removed still count, without anything about the person.'))),
+  );
+  drawHeat();
+}
+
 async function pageStock() {
   const [rooms, kinds, equipment, stock] = await Promise.all([GET('/api/rooms'), GET('/api/kinds'), GET('/api/equipment'), GET('/api/stock')]);
   if (!rooms.length || !equipment.length) {
@@ -2237,6 +2566,8 @@ async function pageSettings() {
   const useBrowserZone = browserZone && browserZone !== s.time_zone && isAdmin
     ? h('button', { type: 'button', class: 'small', onclick: () => { zone.value = browserZone; } }, `Use ${browserZone}`)
     : null;
+  const repStart = h('input', { value: s.report_day_start, placeholder: '08:00', disabled: !isAdmin, autocomplete: 'off' });
+  const repEnd = h('input', { value: s.report_day_end, placeholder: '22:00', disabled: !isAdmin, autocomplete: 'off' });
   const save = h('button', { class: 'primary', type: 'submit' }, 'Save');
   const form = h('form', { class: 'card' },
     h('h2', {}, 'Church'),
@@ -2244,9 +2575,15 @@ async function pageSettings() {
     field('Time zone', zone, { hint: h('span', {}, 'All dates and times are in this zone, e.g. Europe/London. ', useBrowserZone) }),
     zoneList,
     field('Equipment turnaround buffer (hours)', buffer, { hint: 'How long after a loan is due back before the equipment counts as available again (checking, setting back up).' }),
+    h('div', { class: 'grid' },
+      field('Report day starts', repStart, { hint: 'Utilisation reports count room use against these hours, every day.' }),
+      field('Report day ends', repEnd, { hint: 'e.g. 22:00. Use 24:00 for midnight.' })),
     isAdmin ? save : needsRoleNote('admin'));
   form.addEventListener('submit', busy(save, async () => {
-    await PUT('/api/settings', { church_name: name.value, buffer_hours: +buffer.value, time_zone: zone.value.trim() });
+    await PUT('/api/settings', {
+      church_name: name.value, buffer_hours: +buffer.value, time_zone: zone.value.trim(),
+      report_day_start: repStart.value.trim(), report_day_end: repEnd.value.trim(),
+    });
     await loadInfo();
     toast('Saved');
   }));

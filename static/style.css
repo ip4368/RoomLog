@@ -180,6 +180,36 @@ dialog::backdrop { background: rgba(0,0,0,0.45); }
   main { max-width: none; padding: 0; }
 }
 
+/* -------------------------------------------------------------- reports */
+
+.rep-kpi-num { font-size: 1.6rem; font-weight: 700; line-height: 1.15; font-variant-numeric: tabular-nums; }
+.rep-kpi-label { font-weight: 600; }
+.rep-bars { margin: 0.6rem 0; }
+.rep-bar-row { display: grid; grid-template-columns: minmax(8rem, 14rem) 1fr minmax(8rem, auto); gap: 0.6rem; align-items: center; padding: 0.18rem 0; }
+.rep-bar-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rep-bar-track { background: var(--bg); border: 1px solid var(--border); border-radius: 99px; height: 0.8rem; overflow: hidden; }
+.rep-bar-fill { display: block; height: 100%; background: var(--rc, var(--accent)); border-radius: 99px; }
+.rep-bar-value { font-variant-numeric: tabular-nums; white-space: nowrap; }
+@media (max-width: 640px) { .rep-bar-row { grid-template-columns: 1fr; gap: 0.15rem; } }
+.rep-svg { width: 100%; height: auto; display: block; }
+.rep-axis { stroke: var(--border); stroke-width: 1; }
+.rep-church { fill: var(--accent); }
+.rep-booking { fill: color-mix(in srgb, var(--accent) 35%, var(--card)); stroke: var(--accent); stroke-width: 0.5; }
+.rep-svg-label { fill: var(--muted); font-size: 11px; }
+.rep-swatch { display: inline-block; width: 0.8rem; height: 0.8rem; border-radius: 3px; vertical-align: -0.1em; }
+.rep-church-bg { background: var(--accent); }
+.rep-booking-bg { background: color-mix(in srgb, var(--accent) 35%, var(--card)); border: 1px solid var(--accent); }
+.rep-hm { min-width: 640px; table-layout: fixed; }
+.rep-hm th, .rep-hm td { padding: 0.15rem 0.2rem; text-align: center; font-size: 0.72rem; }
+.rep-hm th:first-child { width: 3.2rem; text-align: left; }
+.rep-hm-cell { width: 1.6rem; height: 1.35rem; font-variant-numeric: tabular-nums; }
+@media print {
+  .rep-section { break-inside: avoid; }
+  .rep-bar-fill, .rep-hm-cell, .rep-church, .rep-booking, .rep-swatch, .rep-bars .dot {
+    print-color-adjust: exact; -webkit-print-color-adjust: exact;
+  }
+}
+
 .nav .count { display: inline-block; min-width: 1.3em; margin-left: 0.35rem; padding: 0 0.35rem; border-radius: 99px; background: var(--warn-bg); color: var(--warn); font-size: 0.75rem; font-weight: 700; text-align: center; }
 
 .row > input:not([type=checkbox]), .row > select { width: auto; flex: 0 1 auto; }
