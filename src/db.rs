@@ -360,6 +360,10 @@ const MIGRATIONS: &[&str] = &[
         last_inbound_at TEXT NOT NULL
     );
     "#,
+    // 9: opening hours (src/hours.rs). A room's own; "" means the church's (a setting).
+    r#"
+    ALTER TABLE rooms ADD COLUMN opening_hours TEXT NOT NULL DEFAULT '';
+    "#,
 ];
 
 /// Turns a `(kind_id, type_id)` pair read from a line table into a [`Want`].
@@ -594,6 +598,8 @@ pub struct Settings {
     pub buffer_hours: i64,
     /// IANA name, e.g. "Europe/London". Empty: the server's local time zone.
     pub time_zone: String,
+    /// When rooms can be used, for utilisation (src/hours.rs). Rooms can override it.
+    pub opening_hours: String,
 }
 
 pub fn get_setting(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
@@ -606,6 +612,7 @@ pub fn get_settings(conn: &Connection) -> rusqlite::Result<Settings> {
         church_name: get("church_name")?.unwrap_or_else(|| "Our Church".into()),
         buffer_hours: get("buffer_hours")?.and_then(|v| v.parse().ok()).unwrap_or(12),
         time_zone: get("time_zone")?.unwrap_or_default(),
+        opening_hours: get("opening_hours")?.filter(|h| !h.is_empty()).unwrap_or_else(|| crate::hours::DEFAULT.into()),
     })
 }
 

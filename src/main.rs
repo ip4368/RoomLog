@@ -8,6 +8,7 @@ mod cluster;
 mod db;
 mod demo;
 mod engine;
+mod hours;
 mod limits;
 mod maintenance;
 mod mydata;

@@ -1974,17 +1974,19 @@ async function pageRooms() {
   simpleCrud({
     title: 'Rooms', rowLabel: 'room', endpoint: '/api/rooms', items: await GET('/api/rooms'),
     intro: 'Rooms people can book, and storage areas where equipment lives.',
-    blank: { name: '', notes: '', bookable: true, capacity: null, public_notes: '' },
+    blank: { name: '', notes: '', bookable: true, capacity: null, public_notes: '', opening_hours: '' },
     columns: [
       { label: 'Name', key: 'name' },
       { label: 'Bookable', render: (r) => (r.bookable ? 'Yes' : 'No') },
       { label: 'Capacity', key: 'capacity', num: true },
+      { label: 'Opening hours', render: (r) => r.opening_hours || h('span', { class: 'muted' }, "Church's") },
       { label: 'Staff notes', key: 'notes' }],
     fields: [
       { key: 'name', label: 'Name', required: true },
       { key: 'capacity', label: 'Capacity (people)', type: 'number' },
       { key: 'public_notes', label: 'Description for people booking', type: 'textarea', hint: 'e.g. "Kitchen next door, piano, seats 80"' },
       { key: 'notes', label: 'Staff notes', type: 'textarea' },
+      { key: 'opening_hours', label: 'Opening hours, if not the church\'s', hint: 'For reports: how much of the time it is available it gets used. e.g. "Mon-Fri 09:00-17:00; Sun 08:00-13:00", or "Closed" for a store room. Leave empty to use the church\'s (Settings).' },
       { key: 'bookable', label: 'Can be booked online (untick for store rooms and offices)', type: 'checkbox' }],
   });
 }
@@ -2234,6 +2236,7 @@ async function pageSettings() {
   const zones = typeof Intl.supportedValuesOf === 'function' ? Intl.supportedValuesOf('timeZone') : [];
   const zoneList = h('datalist', { id: 'time-zones' }, zones.map((z) => h('option', { value: z })));
   const zone = h('input', { value: s.time_zone, list: 'time-zones', placeholder: "The server's time zone", disabled: !isAdmin, autocomplete: 'off' });
+  const hours = h('input', { value: s.opening_hours, disabled: !isAdmin, placeholder: 'Daily 08:00-22:00' });
   const useBrowserZone = browserZone && browserZone !== s.time_zone && isAdmin
     ? h('button', { type: 'button', class: 'small', onclick: () => { zone.value = browserZone; } }, `Use ${browserZone}`)
     : null;
@@ -2244,9 +2247,11 @@ async function pageSettings() {
     field('Time zone', zone, { hint: h('span', {}, 'All dates and times are in this zone, e.g. Europe/London. ', useBrowserZone) }),
     zoneList,
     field('Equipment turnaround buffer (hours)', buffer, { hint: 'How long after a loan is due back before the equipment counts as available again (checking, setting back up).' }),
+    field('Opening hours', hours, { hint: 'When rooms can be used, so Reports measure how busy they are against the hours that count. e.g. "Mon-Fri 09:00-22:00; Sat 08:00-23:00; Sun 07:00-22:00". Rooms can have their own (Rooms page).' }),
     isAdmin ? save : needsRoleNote('admin'));
   form.addEventListener('submit', busy(save, async () => {
-    await PUT('/api/settings', { church_name: name.value, buffer_hours: +buffer.value, time_zone: zone.value.trim() });
+    const saved = await PUT('/api/settings', { church_name: name.value, buffer_hours: +buffer.value, time_zone: zone.value.trim(), opening_hours: hours.value });
+    hours.value = saved.opening_hours;
     await loadInfo();
     toast('Saved');
   }));

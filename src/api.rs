@@ -190,6 +190,9 @@ struct SettingsIn {
     /// Left as it is if not sent. "" means the server's local time zone.
     #[serde(default)]
     time_zone: Option<String>,
+    /// Left as it is if not sent (src/hours.rs). "" means the default.
+    #[serde(default)]
+    opening_hours: Option<String>,
 }
 
 async fn put_settings(
@@ -205,11 +208,15 @@ async fn put_settings(
     if let Some(tz) = &b.time_zone {
         db::parse_time_zone(tz).map_err(ApiError::bad)?;
     }
+    let hours = b.opening_hours.as_deref().map(crate::hours::normalise).transpose().map_err(ApiError::bad)?;
     let conn = church.conn();
     db::set_setting(&conn, "church_name", &required(&b.church_name, "Church name")?)?;
     db::set_setting(&conn, "buffer_hours", &b.buffer_hours.to_string())?;
     if let Some(tz) = &b.time_zone {
         db::set_setting(&conn, "time_zone", tz.trim())?;
+    }
+    if let Some(h) = &hours {
+        db::set_setting(&conn, "opening_hours", h)?;
     }
     crate::audit::record(&conn, &crate::audit::Actor::staff(&staff, &client.0), "settings changed", "church", "");
     Ok(Json(db::get_settings(&conn)?))
@@ -294,6 +301,9 @@ struct RoomDto {
     capacity: Option<i64>,
     #[serde(default)]
     public_notes: String,
+    /// When it can be used, if not the church's opening hours (src/hours.rs).
+    #[serde(default)]
+    opening_hours: String,
 }
 
 impl RoomDto {
@@ -308,13 +318,14 @@ impl RoomDto {
             bookable: self.bookable,
             capacity: self.capacity,
             public_notes: clean(&self.public_notes, "Public description")?,
+            opening_hours: crate::hours::normalise(&self.opening_hours).map_err(ApiError::bad)?,
         })
     }
 }
 
 async fn list_rooms(_: Staff, church: Church) -> ApiResult<Vec<RoomDto>> {
     let conn = church.conn();
-    let mut stmt = conn.prepare("SELECT id, name, notes, bookable, capacity, public_notes FROM rooms ORDER BY name")?;
+    let mut stmt = conn.prepare("SELECT id, name, notes, bookable, capacity, public_notes, opening_hours FROM rooms ORDER BY name")?;
     let rows = stmt.query_map([], |r| {
         Ok(RoomDto {
             id: r.get(0)?,
@@ -323,6 +334,7 @@ async fn list_rooms(_: Staff, church: Church) -> ApiResult<Vec<RoomDto>> {
             bookable: r.get(3)?,
             capacity: r.get(4)?,
             public_notes: r.get(5)?,
+            opening_hours: r.get(6)?,
         })
     })?;
     Ok(Json(rows.collect::<Result<_, _>>()?))
@@ -332,8 +344,8 @@ async fn create_room(_: Staff, church: Church, Json(b): Json<RoomDto>) -> ApiRes
     let conn = church.conn();
     let r = b.validated(0)?;
     conn.execute(
-        "INSERT INTO rooms(name, notes, bookable, capacity, public_notes) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![r.name, r.notes, r.bookable, r.capacity, r.public_notes],
+        "INSERT INTO rooms(name, notes, bookable, capacity, public_notes, opening_hours) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![r.name, r.notes, r.bookable, r.capacity, r.public_notes, r.opening_hours],
     )?;
     Ok(Json(RoomDto { id: conn.last_insert_rowid(), ..r }))
 }
@@ -342,8 +354,8 @@ async fn update_room(_: Staff, church: Church, Path(id): Path<Id>, Json(b): Json
     let conn = church.conn();
     let r = b.validated(id)?;
     if conn.execute(
-        "UPDATE rooms SET name = ?1, notes = ?2, bookable = ?3, capacity = ?4, public_notes = ?5 WHERE id = ?6",
-        params![r.name, r.notes, r.bookable, r.capacity, r.public_notes, id],
+        "UPDATE rooms SET name = ?1, notes = ?2, bookable = ?3, capacity = ?4, public_notes = ?5, opening_hours = ?6 WHERE id = ?7",
+        params![r.name, r.notes, r.bookable, r.capacity, r.public_notes, r.opening_hours, id],
     )? == 0
     {
         return Err(ApiError::not_found());
