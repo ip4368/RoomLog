@@ -532,8 +532,10 @@ DATABASE_PATH=demo.db cargo run -- seed-demo && DATABASE_PATH=demo.db ADMIN_PASS
 * `src/replica.rs`: continuous copies to S3 or a directory, and restoring them
 * `src/cluster/`: the control service, nodes and routers
 * `src/bookings.rs`: room booking API (staff + public)
+* `src/reports.rs`: utilisation reports (`/admin/reports`): room and equipment use and demand over any period
 * `src/api.rs`: the rest of the JSON API (admin + public)
 * `docs/room-booking.md`: why bookings work the way they do
+* `docs/utilisation-reports.md`: what the utilisation figures mean, and what they don't
 * `docs/equipment-kinds.md`: equipment kinds (the tree) and how availability works over it
 * `static/`: the PWA (vanilla JS, no build step), embedded into the binary at compile time
 * `deploy/`, `Dockerfile`: Docker Compose with Caddy (one church, or many in `deploy/multi/`), and a systemd unit
