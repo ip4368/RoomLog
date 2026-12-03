@@ -97,7 +97,8 @@ RoomLog's settings. Wait until all three show **Approved**.
    page then checks your credentials with Meta and shows the number's name.
    Secrets are stored in your church's database (so they're in its backups
    too — encrypt replica copies with `REPLICA_KEY`) and are never shown
-   again; the boxes just say "Saved".
+   again; the boxes just say "Saved". A data export includes them only when
+   it includes staff passwords.
 2. In your Meta app under **WhatsApp → Configuration**, edit the webhook:
    * Callback URL: `https://<your RoomLog address>/api/whatsapp/business/events`
      (hosted churches: your own address, e.g. `https://grace.rooms.example.org/api/whatsapp/business/events`)

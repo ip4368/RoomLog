@@ -1231,6 +1231,15 @@ async fn admins_can_export_a_working_copy() {
     let mut c = Client::new();
     c.login_admin().await;
     c.ok("POST", "/api/rooms", Some(json!({"name": "Main Hall"}))).await;
+    c.ok(
+        "PUT",
+        "/api/whatsapp/settings",
+        Some(json!({"enabled": false, "provider": "business", "notify_bookings": true, "notify_loans": true,
+                    "organiser_updates": true, "country_code": "", "public_url": "", "business_phone_number_id": "123456789",
+                    "business_access_token": "meta-token", "business_app_secret": "meta-app-secret",
+                    "business_verify_token": "verify-me-please"})),
+    )
+    .await;
     let export = |body: Value| {
         Request::builder()
             .method("POST")
@@ -1258,6 +1267,12 @@ async fn admins_can_export_a_working_copy() {
         assert_eq!(count("SELECT COUNT(*) FROM users"), 1);
         assert_eq!(count("SELECT COUNT(*) FROM sessions"), 0);
         assert_eq!(count("SELECT COUNT(*) FROM users WHERE password_hash = '!'"), i64::from(without_passwords));
+        // The church's Meta credentials go only with the passwords.
+        let secrets = count(
+            "SELECT COUNT(*) FROM settings WHERE key IN \
+             ('whatsapp_business_access_token', 'whatsapp_business_app_secret', 'whatsapp_business_verify_token')",
+        );
+        assert_eq!(secrets, if without_passwords { 0 } else { 3 });
         drop(conn);
         remove_db(&path);
     }

@@ -245,6 +245,10 @@ async fn export(
         copy.execute("DELETE FROM sessions", [])?;
         if b.without_passwords {
             copy.execute("UPDATE users SET password_hash = '!', totp_secret = '', totp_recovery = ''", [])?;
+            // Nor the church's Meta credentials for WhatsApp.
+            for key in crate::whatsapp::SECRET_SETTINGS {
+                copy.execute("DELETE FROM settings WHERE key = ?1", [key])?;
+            }
         }
         copy.execute_batch("VACUUM")?;
         drop(copy);

@@ -171,6 +171,11 @@ fn default_template_ask() -> String {
     business::DEFAULT_TEMPLATE_ASK.to_string()
 }
 
+/// Where the Business secrets are stored. Exports without staff passwords
+/// leave these out too (`api::export`).
+pub const SECRET_SETTINGS: [&str; 3] =
+    ["whatsapp_business_access_token", "whatsapp_business_app_secret", "whatsapp_business_verify_token"];
+
 /// The Business secrets, read only to send or to check a webhook. Kept apart
 /// from [`Settings`] so they can't be serialised to a client by accident.
 struct BusinessSecrets {
