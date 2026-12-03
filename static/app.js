@@ -195,6 +195,7 @@ const ADMIN_NAV = [
   ['/admin/rooms', 'Rooms', null],
   ['/admin/groups', 'Groups', null],
   ['/admin/events', 'Church events', null],
+  ['/admin/reports', 'Reports', null],
   ['/admin/users', 'Users', 'admin'],
   ['/admin/settings', 'Settings', null],
 ];
@@ -260,6 +261,7 @@ async function route() {
     if (path === '/admin/groups') return await pageGroups();
     if (path === '/admin/events') return await pageEvents();
     if (path === '/admin/settings') return await pageSettings();
+    if (path === '/admin/reports') return await pageReports();
     if (path === '/admin/users') return await pageUsers();
     if (path === '/admin/activity') return await pageActivity();
     if (path === '/admin/data-requests') return await pageDataRequests();

@@ -1,6 +1,6 @@
 // RoomLog service worker: offline app shell; API calls always go to the network.
-const CACHE = 'roomlog-v5';
-const SHELL = ['/', '/calendar.js', '/app.js', '/style.css', '/manifest.webmanifest', '/icon.svg', '/icon-192.png', '/icon-512.png'];
+const CACHE = 'roomlog-v6';
+const SHELL = ['/', '/calendar.js', '/reports.js', '/app.js', '/style.css', '/manifest.webmanifest', '/icon.svg', '/icon-192.png', '/icon-512.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
