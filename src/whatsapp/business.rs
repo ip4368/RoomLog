@@ -321,7 +321,8 @@ fn template_choice_payload(
         components.push(json!({
             "type": "button",
             "sub_type": "quick_reply",
-            "index": i,
+            // Meta documents the button position as a string.
+            "index": i.to_string(),
             "parameters": [{ "type": "payload", "payload": button_id(msg.id, i) }],
         }));
     }
@@ -562,6 +563,8 @@ mod tests {
         let payload = template_choice_payload("447700900123", &msg, msg.options.as_ref().unwrap(), &cfg);
         assert_eq!(payload["template"]["name"], "ask_t");
         assert_eq!(payload["template"]["components"][1]["parameters"][0]["payload"], "outbox:5:0");
+        assert_eq!(payload["template"]["components"][1]["index"], "0");
+        assert_eq!(payload["template"]["components"][2]["index"], "1");
         assert_eq!(payload["template"]["components"][2]["parameters"][0]["payload"], "outbox:5:1");
         let booking = Outgoing { purpose: "booking".into(), ..msg.clone() };
         let payload = template_choice_payload("447700900123", &booking, booking.options.as_ref().unwrap(), &cfg);
