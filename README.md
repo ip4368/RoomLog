@@ -455,6 +455,26 @@ Click an entry for details and a link to the booking or loan. Staff can also can
 a single date of an event from there. Each of these can be switched off, and store rooms start
 hidden.
 
+### Reports
+
+**Reports** (`/admin/reports`) shows how much the rooms and equipment are used, for showing
+leaders and the congregation whether there's enough space and whether equipment is worth buying:
+
+* **Rooms**: the share of opening hours booked, a week-by-hour heatmap of when rooms are busy,
+  each room side by side, month by month, the hours when no room of a given size was free,
+  whether rooms suit the size of the groups using them, and requests turned away because the room
+  was taken (choose the reason when declining a booking).
+* **Equipment**: for each kind and model, the most in use and the most asked for at the same
+  time against what you own, the days demand went over, loan shortfalls, and things nobody used.
+
+Set the church's **opening hours** under Settings (rooms can have their own on the Rooms page):
+that's what "how busy" is measured against. **Print / save as PDF** makes a report to share, and
+**Download CSV** gives the summaries or one row per event and booking.
+
+RoomLog records each date once it has happened, so changing or deleting an event later doesn't
+rewrite its history. Figures from before you upgraded are worked out from the schedule as it is,
+and say so. See [docs/utilisation-reports.md](docs/utilisation-reports.md).
+
 ### Equipment loans
 
 **When an organiser gets in touch:** send them the link from *Settings* (`/request`).

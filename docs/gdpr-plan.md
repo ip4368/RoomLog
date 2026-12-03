@@ -97,6 +97,7 @@ the public calendar matters (E1).
 | `loans`, `bookings` | Organiser name, organisation, email, phone, notes, admin notes, message, `decided_by` | **Forever**, including declined and cancelled requests |
 | `events` (approved bookings become events, `bookings.rs:626`) | Booking title, linked group | Forever |
 | `occurrence_overrides.note` | Free text ("agreed with Jane") | Forever |
+| `usage`, `usage_needs`, `loan_shortfalls` (migrations 10 and 11, `src/usage.rs`) | No personal data: room, times, group and booking ids, attendee counts, equipment quantities. Names are looked up when a report is made | Forever, as anonymous history (docs/utilisation-reports.md) |
 | `decided_by` columns | Staff display names, as text | Forever, even after the account is deleted |
 | `control.db` (hosted) | Church name and address | Until the church is deleted |
 | Rate limiter (`limits.rs`) | IP addresses | In memory only. **Logged** when someone hits a limit (`limits.rs:223`) |
