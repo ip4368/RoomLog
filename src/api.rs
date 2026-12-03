@@ -2175,6 +2175,7 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::mydata::routes())
         .merge(crate::privacy::routes())
         .merge(crate::audit::routes())
+        .merge(crate::reports::routes())
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/export", post(export))
         .route("/api/rooms", get(list_rooms).post(create_room))

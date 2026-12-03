@@ -15,6 +15,7 @@ mod platform;
 mod privacy;
 mod recurrence;
 mod replica;
+mod reports;
 mod tenancy;
 mod totp;
 #[cfg(test)]

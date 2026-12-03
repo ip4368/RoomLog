@@ -483,6 +483,108 @@ fn at(d: NaiveDate, hm: &str) -> String {
 }
 
 #[tokio::test]
+async fn utilisation_report_aggregates_rooms_equipment_and_demand() {
+    let mut admin = Client::new();
+    admin.login_admin().await;
+    let hall = admin.ok("POST", "/api/rooms", Some(json!({"name": "Main Hall", "capacity": 100}))).await["id"].as_i64().unwrap();
+    let mic = admin.ok("POST", "/api/equipment", Some(json!({"name": "SM58"}))).await["id"].as_i64().unwrap();
+    admin.ok("PUT", "/api/stock", Some(json!({"room_id": hall, "type_id": mic, "quantity": 4}))).await;
+    admin
+        .ok(
+            "POST",
+            "/api/events",
+            Some(json!({"title": "Sunday Service", "room_id": hall, "start_date": "2030-01-06",
+                        "start_time": "09:00", "duration_minutes": 180, "recurrence": "weekly",
+                        "needs": [{"type_id": mic, "quantity": 2}]})),
+        )
+        .await;
+
+    // Report hours 08:00–20:00 (12 a day); nonsense is refused, and not sending them keeps them.
+    let (s, _) = admin
+        .call("PUT", "/api/settings", Some(json!({"church_name": "St Test", "buffer_hours": 12, "report_day_start": "9am"})))
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let v = admin
+        .ok("PUT", "/api/settings", Some(json!({"church_name": "St Test", "buffer_hours": 12, "report_day_start": "08:00", "report_day_end": "20:00"})))
+        .await;
+    assert_eq!(v["report_day_end"], "20:00");
+    let v = admin.ok("PUT", "/api/settings", Some(json!({"church_name": "St Test", "buffer_hours": 12}))).await;
+    assert_eq!(v["report_day_start"], "08:00", "older clients keep the saved hours");
+
+    let booking = |title: &str, start: &str, end: &str, attendees: Value| {
+        json!({"room_id": hall, "title": title, "organiser_name": "Zelda Organiser", "email": "z@example.org",
+               "attendees": attendees, "start_at": start, "end_at": end})
+    };
+    let wedding = admin
+        .ok("POST", "/api/bookings", Some(booking("Zelda Wedding", "2030-01-12T14:00", "2030-01-12T16:00", json!(80))))
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    admin.ok("POST", &format!("/api/bookings/{wedding}/approve"), Some(json!({}))).await;
+    let refused = admin
+        .ok("POST", "/api/bookings", Some(booking("Zelda Party", "2030-01-19T10:00", "2030-01-19T12:00", Value::Null)))
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    admin.ok("POST", &format!("/api/bookings/{refused}/status"), Some(json!({"status": "declined"}))).await;
+
+    let loan = admin
+        .ok(
+            "POST",
+            "/api/loans",
+            Some(json!({"organiser_name": "Zelda Organiser", "pickup_at": "2030-01-10T10:00", "return_at": "2030-01-12T10:00",
+                        "items": [{"type_id": mic, "quantity": 1}]})),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    admin.ok("POST", &format!("/api/loans/{loan}/approve"), Some(json!({}))).await;
+    admin.ok("POST", &format!("/api/loans/{loan}/status"), Some(json!({"status": "collected"}))).await;
+    admin.ok("POST", &format!("/api/loans/{loan}/status"), Some(json!({"status": "returned"}))).await;
+
+    let mut public = admin.same_system();
+    assert_eq!(public.call("GET", "/api/reports/utilisation", None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        admin.call("GET", "/api/reports/utilisation?from=2030-02-01&to=2030-01-01", None).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        admin.call("GET", "/api/reports/utilisation?from=2020-01-01&to=2030-01-01", None).await.0,
+        StatusCode::BAD_REQUEST,
+        "over five years"
+    );
+
+    let v = admin.ok("GET", "/api/reports/utilisation?from=2030-01-01&to=2030-02-01", None).await;
+    let text = serde_json::to_string(&v).unwrap();
+    for private in ["Zelda", "Sunday Service", "Wedding", "z@example.org"] {
+        assert!(!text.contains(private), "report must not contain {private:?}: {text}");
+    }
+    let room = &v["rooms"][0];
+    assert_eq!(room["occurrences"], 5, "four Sunday services plus the wedding: {v}");
+    assert_eq!(room["booked_hours"], 14.0);
+    assert_eq!(room["church_hours"], 12.0);
+    assert_eq!(room["booking_hours"], 2.0);
+    assert_eq!(room["available_hours"], 372.0, "31 days of 08:00–20:00");
+    assert_eq!(room["utilisation_pct"], 3.8);
+    assert_eq!(room["capacity_pressure"]["samples"], 1);
+    assert_eq!(room["capacity_pressure"]["avg_fill_pct"], 80.0);
+    assert_eq!(room["capacity_pressure"]["near_full"], 1);
+    assert_eq!(v["monthly"][0]["hours"], 14.0);
+    assert_eq!(v["previous"]["rooms"][0]["occurrences"], 0);
+
+    let out = v["equipment"]["out"].as_array().unwrap().iter().find(|r| r["name"] == "SM58").unwrap().clone();
+    assert_eq!(out["unit_days"], 2.0, "one mic out for two days, now returned");
+    assert_eq!(out["loans"], 1);
+    assert_eq!(v["equipment"]["in_room"][0]["name"], "SM58");
+    assert_eq!(v["equipment"]["in_room"][0]["quantity_hours"], 24.0, "2 mics × 3 hours × 4 Sundays");
+
+    assert_eq!(v["demand"]["bookings"]["by_status"]["approved"]["requests"], 1);
+    assert_eq!(v["demand"]["bookings"]["by_status"]["declined"]["hours"], 2.0);
+    assert_eq!(v["demand"]["bookings"]["by_room_declined"]["Main Hall"], 2.0);
+    assert_eq!(v["demand"]["loans"]["by_status"]["returned"], 1);
+}
+
+#[tokio::test]
 async fn room_booking_workflow() {
     let mut admin = Client::new();
     admin.login_admin().await;
