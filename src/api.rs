@@ -364,7 +364,7 @@ async fn update_room(_: Staff, church: Church, Path(id): Path<Id>, Json(b): Json
 }
 
 async fn delete_room(_: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
-    let conn = church.conn();
+    let mut conn = church.conn();
     let active: i64 = conn.query_row(
         "SELECT COUNT(*) FROM loan_allocations a JOIN loans l ON l.id = a.loan_id
          WHERE a.room_id = ?1 AND l.status IN ('approved','collected')",
@@ -381,7 +381,11 @@ async fn delete_room(_: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<
     if booked > 0 {
         return Err(ApiError::conflict("This room has open bookings; decline or cancel them first", None));
     }
-    conn.execute("DELETE FROM rooms WHERE id = ?1", [id])?;
+    // Its events go with it; their history stays.
+    let tx = conn.transaction()?;
+    crate::usage::record_past(&tx)?;
+    tx.execute("DELETE FROM rooms WHERE id = ?1", [id])?;
+    tx.commit()?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -882,6 +886,10 @@ fn save_event(conn: &mut Connection, id: Option<Id>, b: &EventDto) -> Result<Id,
     validate_event(b)?;
     let needs: Vec<(Want, i64)> = validate_lines(conn, &b.needs, false, 0)?.into_iter().collect();
     let tx = conn.transaction()?;
+    if id.is_some() {
+        // Its past is about to change: keep what already happened.
+        crate::usage::record_past(&tx)?;
+    }
     let until = b.until.clone().filter(|u| !u.is_empty());
     let title = b.title.trim().to_string();
     let notes = clean(&b.notes, "Notes")?;
@@ -935,6 +943,7 @@ fn save_event(conn: &mut Connection, id: Option<Id>, b: &EventDto) -> Result<Id,
 async fn create_event(_: Staff, church: Church, Json(b): Json<EventDto>) -> ApiResult<Value> {
     let mut conn = church.conn();
     let id = save_event(&mut conn, None, &b)?;
+    crate::usage::record_new_event(&conn, id)?;
     Ok(Json(json!({ "id": id, "clashes": bookings::event_clashes(&conn, id)? })))
 }
 
@@ -945,14 +954,17 @@ async fn update_event(_: Staff, church: Church, Path(id): Path<Id>, Json(b): Jso
 }
 
 async fn delete_event(_: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
-    let conn = church.conn();
+    let mut conn = church.conn();
     if let Some(booking) = bookings::booking_for_event(&conn, id)? {
         return Err(ApiError::conflict(
             format!("This event comes from room booking #{booking}. Cancel the booking instead."),
             Some(json!({ "booking_id": booking })),
         ));
     }
-    conn.execute("DELETE FROM events WHERE id = ?1", [id])?;
+    let tx = conn.transaction()?;
+    crate::usage::record_past(&tx)?;
+    tx.execute("DELETE FROM events WHERE id = ?1", [id])?;
+    tx.commit()?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1161,7 +1173,9 @@ async fn create_override(staff: Staff, church: Church, Json(b): Json<OverrideIn>
         staff.require(Role::Av)?;
     }
     let start = parse_dt(&b.occurrence_start).ok_or_else(|| ApiError::bad("Invalid occurrence start"))?;
-    let id = insert_override(&church.conn(), b.event_id, start, b.kind_id, b.type_id, b.quantity, &b.note, b.loan_id)?;
+    let conn = church.conn();
+    let id = insert_override(&conn, b.event_id, start, b.kind_id, b.type_id, b.quantity, &b.note, b.loan_id)?;
+    crate::usage::refresh_occurrence(&conn, b.event_id, start)?;
     Ok(Json(json!({ "id": id })))
 }
 
@@ -1214,7 +1228,12 @@ async fn delete_override(staff: Staff, church: Church, Path(id): Path<Id>) -> Ap
     if is_equipment == Some(true) {
         staff.require(Role::Av)?;
     }
+    let date: Option<(Id, String)> =
+        conn.query_row("SELECT event_id, occurrence_start FROM occurrence_overrides WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
     conn.execute("DELETE FROM occurrence_overrides WHERE id = ?1", [id])?;
+    if let Some((event_id, start)) = date.and_then(|(e, s)| Some((e, parse_dt(&s)?))) {
+        crate::usage::refresh_occurrence(&conn, event_id, start)?;
+    }
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1873,7 +1892,9 @@ fn set_status(conn: &mut Connection, loan: &LoanDto, to: &str, message: Option<&
         tx.execute("DELETE FROM loan_allocations WHERE loan_id = ?1", [loan.id])?;
     }
     if matches!(to, "declined" | "cancelled" | "returned") {
-        // Groups only agreed to manage with less for this loan.
+        // Groups only agreed to manage with less for this loan; the dates
+        // that have happened keep it.
+        crate::usage::record_past(&tx)?;
         tx.execute("DELETE FROM occurrence_overrides WHERE loan_id = ?1", [loan.id])?;
     }
     if let Some(m) = message {

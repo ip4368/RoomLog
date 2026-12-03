@@ -18,6 +18,7 @@ mod recurrence;
 mod replica;
 mod tenancy;
 mod totp;
+mod usage;
 #[cfg(test)]
 mod tests;
 mod whatsapp;

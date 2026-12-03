@@ -573,6 +573,8 @@ fn set_status(conn: &mut Connection, b: &BookingDto, to: &str, message: Option<&
     let tx = conn.transaction()?;
     if let Some(event_id) = b.event_id {
         // Frees the room; its equipment needs and per-date changes go with it.
+        // The dates that have happened stay in the usage record.
+        crate::usage::record_past(&tx)?;
         tx.execute("DELETE FROM events WHERE id = ?1", [event_id])?;
     }
     let (by, decided_at) = if to == "pending" { ("", None) } else { (by, Some(fmt_dt(now(&tx)))) };
@@ -699,6 +701,8 @@ pub(crate) fn approve_booking(conn: &mut Connection, id: Id, b: &ApproveIn, by: 
         "UPDATE bookings SET status = 'approved', event_id = ?1, decided_by = ?2, decided_at = ?3, updated_at = ?3 WHERE id = ?4",
         params![event_id, by, fmt_dt(now(&tx)), id],
     )?;
+    // Any dates already past (bookings entered after the fact).
+    crate::usage::record_new_event(&tx, event_id)?;
     if let Some(m) = &b.message {
         tx.execute("UPDATE bookings SET message_to_organiser = ?1 WHERE id = ?2", params![clean(m, "Message")?, id])?;
     }

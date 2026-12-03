@@ -364,6 +364,40 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE rooms ADD COLUMN opening_hours TEXT NOT NULL DEFAULT '';
     "#,
+    // 10: the usage record (docs/utilisation-reports.md, src/usage.rs). Events are rules, so
+    // past room use is worked out from today's rules; editing or cancelling one rewrites its
+    // past. `usage` freezes each occurrence once it has ended. It has no foreign keys: history
+    // outlives the room, event, group and booking it came from. No personal data: no titles,
+    // only ids and counts.
+    r#"
+    CREATE TABLE usage (
+        id            INTEGER PRIMARY KEY,
+        event_id      INTEGER NOT NULL,
+        booking_id    INTEGER,
+        room_id       INTEGER NOT NULL,
+        room_name     TEXT NOT NULL,
+        group_id      INTEGER,
+        start_at      TEXT NOT NULL,
+        end_at        TEXT NOT NULL,
+        attendees     INTEGER,
+        cancelled     INTEGER NOT NULL DEFAULT 0,
+        -- Worked out later from the rules (before recording began, or entered after the fact).
+        reconstructed INTEGER NOT NULL DEFAULT 0,
+        recorded_at   TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX ux_usage_occurrence ON usage(event_id, start_at);
+    CREATE INDEX idx_usage_start ON usage(start_at);
+    CREATE TABLE usage_needs (
+        usage_id INTEGER NOT NULL REFERENCES usage(id) ON DELETE CASCADE,
+        kind_id  INTEGER,
+        type_id  INTEGER,
+        -- What it had, after any "manage with less"; and what it usually needs.
+        quantity INTEGER NOT NULL,
+        usual    INTEGER NOT NULL,
+        CHECK ((kind_id IS NULL) <> (type_id IS NULL))
+    );
+    CREATE INDEX idx_usage_needs ON usage_needs(usage_id);
+    "#,
 ];
 
 /// Turns a `(kind_id, type_id)` pair read from a line table into a [`Want`].

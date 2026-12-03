@@ -8,8 +8,10 @@
 //!   record stays. Requests an admin put on hold (`hold_reason`) are kept.
 //! * Expired login sessions are removed, and activity-log entries older than
 //!   the setting.
+//! * Room use that has happened since is frozen into the usage record
+//!   (`usage::record_past`, docs/utilisation-reports.md).
 //!
-//! It only writes when there's something to remove, so a quiet church isn't
+//! It only writes when there's something to remove or record, so a quiet church isn't
 //! copied to the replicas every day. `if_due` runs it at most once a day per
 //! church per process; servers call it from a background pass (`start_*`).
 
@@ -30,6 +32,8 @@ pub struct Summary {
     pub loans: usize,
     pub sessions: usize,
     pub activity: usize,
+    /// Occurrences frozen into the usage record.
+    pub recorded: usize,
 }
 
 /// Bookings whose organiser's details are due to go, given the cutoff (the
@@ -74,6 +78,8 @@ pub fn run(conn: &mut Connection) -> rusqlite::Result<Summary> {
     let loans = due_loans(conn, &cutoff)?;
     let mut s = Summary { bookings: bookings.len(), loans: loans.len(), ..Summary::default() };
     let tx = conn.transaction()?;
+    // Before anything else: freeze yesterday's room use (src/usage.rs).
+    s.recorded = crate::usage::record_past(&tx)?;
     for id in bookings {
         privacy::depersonalise_booking(&tx, id)?;
     }
