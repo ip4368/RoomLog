@@ -571,12 +571,14 @@ fn crunch(rooms: &[RoomInfo], free: &HashMap<Id, Vec<Iv>>, hours: &Hours, p: &Pe
     out
 }
 
-/// Booking requests for dates in the period, how they were decided, and the
-/// hours asked for in rooms that were already taken.
+/// Booking requests with dates in the period (a regular one that began
+/// earlier counts too), how they were decided, and the hours asked for in
+/// rooms that were already taken.
 fn requests(conn: &Connection, p: &Period) -> rusqlite::Result<Value> {
+    // A first cut by date range; the rule decides whether a date falls inside.
     let mut stmt = conn.prepare(
         "SELECT status, decline_reason, start_date, start_time, duration_minutes, recurrence, interval_weeks, nth, until, room_id
-         FROM bookings WHERE start_date >= ?1 AND start_date <= ?2",
+         FROM bookings WHERE start_date <= ?2 AND (start_date >= ?1 OR (recurrence != 'none' AND (until IS NULL OR until >= ?1)))",
     )?;
     let (mut by_status, mut reasons): (BTreeMap<String, i64>, BTreeMap<String, i64>) = Default::default();
     let mut taken_minutes = 0;
@@ -584,6 +586,19 @@ fn requests(conn: &Connection, p: &Period) -> rusqlite::Result<Value> {
     let window = Span::new(at(p.p0), at(mins((p.to + Duration::days(1)).and_time(NaiveTime::MIN))));
     let mut rows = stmt.query(params![p.from.to_string(), p.to.to_string()])?;
     while let Some(r) = rows.next()? {
+        let rule = Rule {
+            start_date: NaiveDate::parse_from_str(&r.get::<_, String>(2)?, "%Y-%m-%d").unwrap_or_default(),
+            start_time: NaiveTime::parse_from_str(&r.get::<_, String>(3)?, "%H:%M").unwrap_or_default(),
+            duration_minutes: r.get(4)?,
+            recurrence: db::recurrence_from_db(&r.get::<_, String>(5)?, r.get(6)?, r.get(7)?),
+            until: r.get::<_, Option<String>>(8)?.and_then(|u| NaiveDate::parse_from_str(&u, "%Y-%m-%d").ok()),
+        };
+        // Dates in the period: those starting on one of its days.
+        let dates: Vec<Span> =
+            rule.occurrences_in(&window).into_iter().filter(|s| (p.from..=p.to).contains(&s.start.date())).collect();
+        if dates.is_empty() {
+            continue;
+        }
         let status: String = r.get(0)?;
         *by_status.entry(status.clone()).or_default() += 1;
         if status != "declined" {
@@ -592,14 +607,7 @@ fn requests(conn: &Connection, p: &Period) -> rusqlite::Result<Value> {
         let reason: String = r.get(1)?;
         *reasons.entry(if reason.is_empty() { "unspecified".into() } else { reason.clone() }).or_default() += 1;
         if reason == "room_taken" {
-            let rule = Rule {
-                start_date: NaiveDate::parse_from_str(&r.get::<_, String>(2)?, "%Y-%m-%d").unwrap_or_default(),
-                start_time: NaiveTime::parse_from_str(&r.get::<_, String>(3)?, "%H:%M").unwrap_or_default(),
-                duration_minutes: r.get(4)?,
-                recurrence: db::recurrence_from_db(&r.get::<_, String>(5)?, r.get(6)?, r.get(7)?),
-                until: r.get::<_, Option<String>>(8)?.and_then(|u| NaiveDate::parse_from_str(&u, "%Y-%m-%d").ok()),
-            };
-            let m: i64 = rule.occurrences_in(&window).iter().filter_map(|s| s.clip(&window)).map(|s| (s.end - s.start).num_minutes()).sum();
+            let m: i64 = dates.iter().filter_map(|s| s.clip(&window)).map(|s| (s.end - s.start).num_minutes()).sum();
             taken_minutes += m;
             let e = taken_by_room.entry(r.get(9)?).or_default();
             e.0 += 1;
@@ -1160,5 +1168,31 @@ mod recording_tests {
         assert!(earliest >= fmt_dt(from.and_time(NaiveTime::MIN)), "{earliest}");
         // And the report didn't keep it.
         assert_eq!(recorded_until(&conn).unwrap(), None);
+    }
+
+    #[test]
+    fn requests_count_regular_bookings_that_began_earlier() {
+        let conn = db::open(":memory:").unwrap();
+        let today = db::local_now(&conn).date();
+        conn.execute("INSERT INTO rooms(id, name) VALUES (1, 'Hall')", []).unwrap();
+        let booking = |id: i64, start: NaiveDate, recurrence: &str, until: Option<NaiveDate>| {
+            conn.execute(
+                "INSERT INTO bookings(id, token, status, decline_reason, room_id, title, organiser_name, start_date, start_time,
+                                      duration_minutes, recurrence, until, created_at, updated_at)
+                 VALUES (?1, ?1, 'declined', 'room_taken', 1, 'Choir', 'Ann', ?2, '19:00', 60, ?3, ?4, ?2, ?2)",
+                params![id, start.to_string(), recurrence, until.map(|u| u.to_string())],
+            )
+            .unwrap();
+        };
+        let from = today - Duration::days(13);
+        booking(1, from - Duration::days(70), "weekly", None); // still going: two dates in the period
+        booking(2, from - Duration::days(70), "none", None); // one date, long before
+        booking(3, from - Duration::days(70), "weekly", Some(from - Duration::days(7))); // ended before
+        booking(4, from + Duration::days(1), "none", None); // in the period
+        let q = PeriodQuery { from: Some(from.to_string()), to: Some(today.to_string()) };
+        let p = Period::read(&conn, &q).unwrap();
+        let r = requests(&conn, &p).unwrap();
+        assert_eq!(r["by_status"]["declined"], 2, "{r}");
+        assert_eq!(r["room_taken_minutes"], 3 * 60, "{r}");
     }
 }

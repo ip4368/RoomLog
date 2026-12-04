@@ -81,8 +81,8 @@ All figures are per room, so the dashboard can add up any selection without aski
   "any room".
 * **Room size**: attendees against capacity for room bookings that said, in four bands
   (under a quarter, to half, to full, over capacity).
-* **Booking requests** for dates in the period, by outcome, and declines by reason, with the
-  hours asked for in rooms already taken.
+* **Booking requests** with dates in the period (including regular ones that began earlier),
+  by outcome, and declines by reason, with the hours asked for in rooms already taken.
 
 ### Equipment (`GET /api/reports/equipment?from=&to=`)
 
