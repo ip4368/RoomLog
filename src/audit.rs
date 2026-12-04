@@ -113,8 +113,7 @@ async fn list(staff: Staff, church: Church, Query(q): Query<ListQuery>) -> ApiRe
 
 /// Entries about one account, for its own download (`mydata`).
 pub fn for_user(conn: &Connection, user_id: Id) -> rusqlite::Result<Vec<Value>> {
-    let mut stmt =
-        conn.prepare("SELECT at, action, target, detail, client FROM audit_log WHERE user_id = ?1 ORDER BY id")?;
+    let mut stmt = conn.prepare("SELECT at, action, target, detail, client FROM audit_log WHERE user_id = ?1 ORDER BY id")?;
     let rows = stmt.query_map([user_id], |r| {
         Ok(json!({
             "at_utc": parse_dt(&r.get::<_, String>(0)?),

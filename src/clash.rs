@@ -33,8 +33,7 @@ pub fn find_clashes(requested: &[Span], busy: &[Busy]) -> Vec<Clash> {
     requested
         .iter()
         .filter_map(|r| {
-            let with: Vec<Busy> =
-                busy.iter().filter(|b| r.overlaps(&Span::new(b.start, b.end))).cloned().collect();
+            let with: Vec<Busy> = busy.iter().filter(|b| r.overlaps(&Span::new(b.start, b.end))).cloned().collect();
             (!with.is_empty()).then_some(Clash { start: r.start, end: r.end, with })
         })
         .collect()
@@ -73,11 +72,8 @@ mod tests {
 
     #[test]
     fn reports_each_clashing_date_and_everything_it_overlaps() {
-        let existing = [
-            busy(1, at(11, 18, 0), at(11, 20, 0)),
-            busy(2, at(11, 19, 30), at(11, 21, 0)),
-            busy(3, at(25, 9, 0), at(25, 10, 0)),
-        ];
+        let existing =
+            [busy(1, at(11, 18, 0), at(11, 20, 0)), busy(2, at(11, 19, 30), at(11, 21, 0)), busy(3, at(25, 9, 0), at(25, 10, 0))];
         // Weekly Tuesday 19:00–20:00 on the 4th, 11th, 18th and 25th.
         let requested: Vec<Span> = [4, 11, 18, 25].iter().map(|&d| Span::new(at(d, 19, 0), at(d, 20, 0))).collect();
         let c = find_clashes(&requested, &existing);

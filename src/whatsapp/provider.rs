@@ -209,14 +209,8 @@ pub struct Providers {
 }
 
 impl Providers {
-    pub fn new(
-        unofficial: Option<std::sync::Arc<super::unofficial::Helper>>,
-        business_base: String,
-    ) -> Providers {
-        Providers {
-            unofficial,
-            business_base,
-        }
+    pub fn new(unofficial: Option<std::sync::Arc<super::unofficial::Helper>>, business_base: String) -> Providers {
+        Providers { unofficial, business_base }
     }
 
     /// The default Business API base, overridable by the operator (tests, or

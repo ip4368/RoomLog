@@ -18,10 +18,10 @@
 //! (staff's own words and names; a church can still give them out on request),
 //! status-link and session tokens, and anyone else's details.
 
+use axum::Router;
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::Router;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
@@ -159,18 +159,15 @@ async fn my_data(staff: Staff, church: Church) -> Result<Response, ApiError> {
         })?;
         rows.collect()
     };
-    let mut decisions = decided(
-        "SELECT id, status, decided_at, decided_by FROM bookings WHERE decided_by IN (?1, ?2) ORDER BY id",
-        "Room booking",
-    )?;
+    let mut decisions =
+        decided("SELECT id, status, decided_at, decided_by FROM bookings WHERE decided_by IN (?1, ?2) ORDER BY id", "Room booking")?;
     decisions.extend(decided(
         "SELECT id, status, updated_at, decided_by FROM loans WHERE decided_by IN (?1, ?2) ORDER BY id",
         "Equipment loan",
     )?);
 
-    let mut stmt = conn.prepare(
-        "SELECT to_phone, body, status, answer, created_at, sent_at FROM whatsapp_outbox WHERE user_id = ?1 ORDER BY id",
-    )?;
+    let mut stmt =
+        conn.prepare("SELECT to_phone, body, status, answer, created_at, sent_at FROM whatsapp_outbox WHERE user_id = ?1 ORDER BY id")?;
     let messages: Vec<Value> = stmt
         .query_map([staff.id], |r| {
             Ok(json!({

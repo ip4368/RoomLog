@@ -42,8 +42,8 @@ pub fn mode_from_env() -> Result<Mode, String> {
     if var("DATABASE_PATH").is_some() {
         return Err("Set DATABASE_PATH (one church) or DATA_DIR (many churches), not both".into());
     }
-    let base_domain = var("BASE_DOMAIN")
-        .ok_or("DATA_DIR is set, so RoomLog hosts many churches: set BASE_DOMAIN too (e.g. roomlog.example.org)")?;
+    let base_domain =
+        var("BASE_DOMAIN").ok_or("DATA_DIR is set, so RoomLog hosts many churches: set BASE_DOMAIN too (e.g. roomlog.example.org)")?;
     let max_open = match var("MAX_OPEN_CHURCHES") {
         Some(v) => v.trim().parse().map_err(|_| format!("MAX_OPEN_CHURCHES must be a number, not {v:?}"))?,
         None => DEFAULT_MAX_OPEN,
@@ -318,8 +318,8 @@ pub fn reapply_erasures(dest: &Path, live: &Path, rep: &Replicator, name: &str) 
         }
     };
     let result = (|| {
-        let source = rusqlite::Connection::open_with_flags(&source_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|e| e.to_string())?;
+        let source =
+            rusqlite::Connection::open_with_flags(&source_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
         let has_journal: bool = source
             .query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'erasures')", [], |r| r.get(0))
             .map_err(|e| e.to_string())?;
@@ -372,7 +372,8 @@ fn replica_command(mode: &Mode, cmd: &str, args: &[String], church: Option<&str>
             if Path::new(dest).exists() {
                 fail(format!("{dest} already exists; restore to a new file, then put it in place with RoomLog stopped"));
             }
-            let at = at.map(|t| parse_at(t).unwrap_or_else(|| usage_error(&format!("--at {t:?}: use a UTC time like \"2026-11-20 14:00\""))));
+            let at =
+                at.map(|t| parse_at(t).unwrap_or_else(|| usage_error(&format!("--at {t:?}: use a UTC time like \"2026-11-20 14:00\""))));
             match rep.restore(&name, None, at, Path::new(dest)).unwrap_or_else(|e| fail(e)) {
                 Some(s) => println!("Restored the copy from {} UTC to {dest}", s.at.format("%Y-%m-%d %H:%M:%S")),
                 None => fail(format!("No copy of {name} in {}{}", rep.describe(), if at.is_some() { " from then" } else { "" })),
@@ -385,7 +386,8 @@ fn replica_command(mode: &Mode, cmd: &str, args: &[String], church: Option<&str>
             }
         }
         "restore-drill" => {
-            let at = at.map(|t| parse_at(t).unwrap_or_else(|| usage_error(&format!("--at {t:?}: use a UTC time like \"2026-11-20 14:00\""))));
+            let at =
+                at.map(|t| parse_at(t).unwrap_or_else(|| usage_error(&format!("--at {t:?}: use a UTC time like \"2026-11-20 14:00\""))));
             let label = church.map_or_else(|| path.display().to_string(), str::to_string);
             match restore_drill(rep, &name, &path, at) {
                 Ok(report) => println!("Restore drill passed for {label}\n{report}"),
@@ -550,7 +552,13 @@ fn church_command(cmd: &str, args: &[String], db: &ChurchDb, label: &str) {
             let password = read_password(&format!("New password for {username}: "));
             match auth::reset_password(&conn, username, &password) {
                 Ok(true) => {
-                    crate::audit::record(&conn, &crate::audit::Actor::operator(), "password reset", &format!("username {username}"), "account enabled, two-factor sign-in off");
+                    crate::audit::record(
+                        &conn,
+                        &crate::audit::Actor::operator(),
+                        "password reset",
+                        &format!("username {username}"),
+                        "account enabled, two-factor sign-in off",
+                    );
                     println!("Password reset for {username}; the account is enabled and two-factor sign-in is off.");
                 }
                 Ok(false) => fail(format!("No account called {username}")),
@@ -575,8 +583,14 @@ fn person_command(conn: &rusqlite::Connection, args: &[String]) {
     match sub.as_str() {
         "find" => {
             for f in &found {
-                let flags: Vec<&str> = [(!f.status.is_empty()).then_some(f.status.as_str()), f.paused.then_some("paused"),
-                    (!f.held.is_empty()).then_some("held")].into_iter().flatten().collect();
+                let flags: Vec<&str> = [
+                    (!f.status.is_empty()).then_some(f.status.as_str()),
+                    f.paused.then_some("paused"),
+                    (!f.held.is_empty()).then_some("held"),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
                 println!("{}:{:<6} {}  [{}]  matched {}", f.kind, f.id, f.label, flags.join(", "), f.matched.join(", "));
             }
             eprintln!("{} records", found.len());
@@ -722,7 +736,8 @@ fn cluster_admin(mut args: Vec<String>, rep: Option<Arc<Replicator>>) {
     let to = take_opt(&mut args, "--to");
     let client = ControlClient::from_env().unwrap_or_else(|e| fail(e));
     let sub = args.first().map(String::as_str).unwrap_or("");
-    let arg = |i: usize| args.get(i).map(String::as_str).unwrap_or_else(|| usage_error(&format!("roomlog cluster {sub}: missing argument")));
+    let arg =
+        |i: usize| args.get(i).map(String::as_str).unwrap_or_else(|| usage_error(&format!("roomlog cluster {sub}: missing argument")));
     let find = |slug: &str| client.find(slug).unwrap_or_else(|e| fail(e)).unwrap_or_else(|| fail(format!("No church called {slug}")));
     let need_rep = || rep.clone().unwrap_or_else(|| fail("Set REPLICA_URL: new churches start as a copy there"));
     let tmp = std::env::temp_dir().join("roomlog-cluster");
@@ -758,9 +773,17 @@ fn cluster_admin(mut args: Vec<String>, rep: Option<Arc<Replicator>>) {
             let mut map = client.map(0).unwrap_or_else(|e| fail(e));
             map.churches.sort_by(|a, b| a.slug.cmp(&b.slug));
             for c in &map.churches {
-                let flags = [(c.status != "active").then_some(c.status.as_str()), c.suspended.then_some("suspended"), c.moving.then_some("moving")];
+                let flags =
+                    [(c.status != "active").then_some(c.status.as_str()), c.suspended.then_some("suspended"), c.moving.then_some("moving")];
                 let flags: Vec<&str> = flags.into_iter().flatten().collect();
-                println!("{:<24} {:<16} epoch {:<4} {}  {}", c.slug.as_deref().unwrap_or("?"), c.node.as_deref().unwrap_or("-"), c.epoch, flags.join(","), c.name);
+                println!(
+                    "{:<24} {:<16} epoch {:<4} {}  {}",
+                    c.slug.as_deref().unwrap_or("?"),
+                    c.node.as_deref().unwrap_or("-"),
+                    c.epoch,
+                    flags.join(","),
+                    c.name
+                );
             }
             eprintln!("{} churches", map.churches.len());
         }
@@ -798,11 +821,13 @@ fn cluster_admin(mut args: Vec<String>, rep: Option<Arc<Replicator>>) {
             db::check_file(Path::new(file)).unwrap_or_else(|e| fail(e));
             let rep = need_rep();
             let c = create_church(&client, &rep, &tmp, slug, &name, |path| {
-                let src = rusqlite::Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
+                let src =
+                    rusqlite::Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
                 src.execute("VACUUM INTO ?1", [path]).map_err(|e| format!("Copying {file}: {e}"))?;
                 let conn = db::open(path).map_err(|e| e.to_string())?;
                 conn.execute("DELETE FROM sessions", []).map_err(|e| e.to_string())?;
-                conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES ('church_name', ?1)", [name.trim()]).map_err(|e| e.to_string())?;
+                conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES ('church_name', ?1)", [name.trim()])
+                    .map_err(|e| e.to_string())?;
                 conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").map_err(|e| e.to_string())
             })
             .unwrap_or_else(|e| fail(e));
@@ -816,7 +841,10 @@ fn cluster_admin(mut args: Vec<String>, rep: Option<Arc<Replicator>>) {
         "delete" => {
             let c = find(arg(1));
             if !yes {
-                fail(format!("This removes {} from the cluster. Add --yes if you're sure (its copies in the replica storage are kept).", arg(1)));
+                fail(format!(
+                    "This removes {} from the cluster. Add --yes if you're sure (its copies in the replica storage are kept).",
+                    arg(1)
+                ));
             }
             client.delete(c.id).unwrap_or_else(|e| fail(e));
             println!("Deleted {}", arg(1));

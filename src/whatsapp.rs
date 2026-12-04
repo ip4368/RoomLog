@@ -173,8 +173,7 @@ fn default_template_ask() -> String {
 
 /// Where the Business secrets are stored. Exports without staff passwords
 /// leave these out too (`api::export`).
-pub const SECRET_SETTINGS: [&str; 3] =
-    ["whatsapp_business_access_token", "whatsapp_business_app_secret", "whatsapp_business_verify_token"];
+pub const SECRET_SETTINGS: [&str; 3] = ["whatsapp_business_access_token", "whatsapp_business_app_secret", "whatsapp_business_verify_token"];
 
 /// The Business secrets, read only to send or to check a webhook. Kept apart
 /// from [`Settings`] so they can't be serialised to a client by accident.
@@ -189,9 +188,7 @@ fn flag(conn: &Connection, key: &str, default: bool) -> rusqlite::Result<bool> {
 }
 
 fn setting_or(conn: &Connection, key: &str, default: &str) -> rusqlite::Result<String> {
-    Ok(db::get_setting(conn, key)?
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| default.to_string()))
+    Ok(db::get_setting(conn, key)?.filter(|v| !v.trim().is_empty()).unwrap_or_else(|| default.to_string()))
 }
 
 fn business_secrets(conn: &Connection) -> rusqlite::Result<BusinessSecrets> {
@@ -212,33 +209,16 @@ pub fn settings(conn: &Connection) -> rusqlite::Result<Settings> {
         organiser_updates: flag(conn, "whatsapp_organiser_updates", true)?,
         country_code: db::get_setting(conn, "whatsapp_country_code")?.unwrap_or_default(),
         public_url: db::get_setting(conn, "public_url")?.unwrap_or_default(),
-        business_phone_number_id: db::get_setting(conn, "whatsapp_business_phone_number_id")?
-            .unwrap_or_default(),
-        business_api_version: setting_or(
-            conn,
-            "whatsapp_business_api_version",
-            business::DEFAULT_API_VERSION,
-        )?,
-        business_language: setting_or(
-            conn,
-            "whatsapp_business_language",
-            business::DEFAULT_LANGUAGE,
-        )?,
+        business_phone_number_id: db::get_setting(conn, "whatsapp_business_phone_number_id")?.unwrap_or_default(),
+        business_api_version: setting_or(conn, "whatsapp_business_api_version", business::DEFAULT_API_VERSION)?,
+        business_language: setting_or(conn, "whatsapp_business_language", business::DEFAULT_LANGUAGE)?,
         business_template_notification: setting_or(
             conn,
             "whatsapp_business_template_notification",
             business::DEFAULT_TEMPLATE_NOTIFICATION,
         )?,
-        business_template_approval: setting_or(
-            conn,
-            "whatsapp_business_template_approval",
-            business::DEFAULT_TEMPLATE_APPROVAL,
-        )?,
-        business_template_ask: setting_or(
-            conn,
-            "whatsapp_business_template_ask",
-            business::DEFAULT_TEMPLATE_ASK,
-        )?,
+        business_template_approval: setting_or(conn, "whatsapp_business_template_approval", business::DEFAULT_TEMPLATE_APPROVAL)?,
+        business_template_ask: setting_or(conn, "whatsapp_business_template_ask", business::DEFAULT_TEMPLATE_ASK)?,
         business_access_token_set: !secrets.access_token.is_empty(),
         business_app_secret_set: !secrets.app_secret.is_empty(),
         business_verify_token_set: !secrets.verify_token.is_empty(),
@@ -249,10 +229,7 @@ pub fn settings(conn: &Connection) -> rusqlite::Result<Settings> {
 /// from before the choice existed keep working: on a server with a helper
 /// they mean "unofficial" (exactly what they always sent through); elsewhere
 /// they mean "business" if credentials are stored, else none yet.
-pub fn effective_provider(
-    conn: &Connection,
-    unofficial_available: bool,
-) -> rusqlite::Result<Option<ProviderKind>> {
+pub fn effective_provider(conn: &Connection, unofficial_available: bool) -> rusqlite::Result<Option<ProviderKind>> {
     let s = settings(conn)?;
     if let Some(kind) = ProviderKind::parse(s.provider.trim()) {
         return Ok(Some(kind));
@@ -310,7 +287,10 @@ fn build(conn: &Connection, providers: &Providers, kind: ProviderKind) -> Result
             let s = settings(conn).map_err(|e| e.to_string())?;
             match business_config(conn, &s).map_err(|e| e.to_string())? {
                 Some(cfg) => Ok(Arc::new(business::BusinessProvider::new(&providers.business_base, cfg))),
-                None => Err("WhatsApp is set to the Business Platform, but the phone number ID isn't filled in under Settings → WhatsApp.".into()),
+                None => {
+                    Err("WhatsApp is set to the Business Platform, but the phone number ID isn't filled in under Settings → WhatsApp."
+                        .into())
+                }
             }
         }
     }
@@ -337,13 +317,11 @@ pub fn is_on(conn: &Connection) -> rusqlite::Result<bool> {
         return Ok(false);
     }
     let s = settings(conn)?;
-    Ok(
-        match effective_provider(conn, ACTIVE.load(Ordering::Relaxed))? {
-            Some(ProviderKind::Unofficial) => ACTIVE.load(Ordering::Relaxed),
-            Some(ProviderKind::Business) => business_configured(&s),
-            None => false,
-        },
-    )
+    Ok(match effective_provider(conn, ACTIVE.load(Ordering::Relaxed))? {
+        Some(ProviderKind::Unofficial) => ACTIVE.load(Ordering::Relaxed),
+        Some(ProviderKind::Business) => business_configured(&s),
+        None => false,
+    })
 }
 
 /// Should the public forms offer updates on WhatsApp?
@@ -461,8 +439,7 @@ struct Recipient {
 
 /// Staff who opted in to WhatsApp and can decide `role` requests.
 fn staff_for(conn: &Connection, role: Role) -> rusqlite::Result<Vec<Recipient>> {
-    let mut stmt =
-        conn.prepare("SELECT id, phone, roles FROM users WHERE active = 1 AND whatsapp = 1 AND phone <> '' ORDER BY id")?;
+    let mut stmt = conn.prepare("SELECT id, phone, roles FROM users WHERE active = 1 AND whatsapp = 1 AND phone <> '' ORDER BY id")?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, Id>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
     let mut out = Vec::new();
     for row in rows {
@@ -504,8 +481,7 @@ fn with_link(text: String, url: &str) -> String {
 /// changed (any edit, decision or move back to pending). `None` if it no longer exists.
 fn request_version(conn: &Connection, purpose: &str, id: Id) -> rusqlite::Result<Option<(String, String)>> {
     let table = if purpose == "booking" { "bookings" } else { "loans" };
-    conn.query_row(&format!("SELECT token, updated_at FROM {table} WHERE id = ?1"), [id], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()
+    conn.query_row(&format!("SELECT token, updated_at FROM {table} WHERE id = ?1"), [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()
 }
 
 fn version_string(conn: &Connection, purpose: &str, id: Id) -> rusqlite::Result<String> {
@@ -533,16 +509,19 @@ pub fn booking_requested(conn: &Connection, id: Id, clashes: usize) -> Result<()
     for r in staff_for(conn, Role::Bookings)? {
         queue(conn, Msg { to: &r.phone, body: text.clone(), user_id: Some(r.user_id), ..Msg::default() })?;
         if clashes == 0 {
-            queue(conn, Msg {
-                to: &r.phone,
-                body: question.clone(),
-                options: Some(&[APPROVE, DECLINE]),
-                purpose: "booking",
-                target_id: Some(id),
-                user_id: Some(r.user_id),
-                target_version: version.clone(),
-                ..Msg::default()
-            })?;
+            queue(
+                conn,
+                Msg {
+                    to: &r.phone,
+                    body: question.clone(),
+                    options: Some(&[APPROVE, DECLINE]),
+                    purpose: "booking",
+                    target_id: Some(id),
+                    user_id: Some(r.user_id),
+                    target_version: version.clone(),
+                    ..Msg::default()
+                },
+            )?;
         }
     }
     Ok(())
@@ -559,13 +538,7 @@ pub fn loan_requested(conn: &Connection, id: Id, available: bool) -> Result<(), 
         return Ok(());
     }
     let l = api::loan_brief(conn, id)?;
-    let mut text = format!(
-        "🎤 New equipment loan request #{id}\n{}\n{} → {}\n{}",
-        l.name,
-        when(l.pickup_at),
-        when(l.return_at),
-        l.items
-    );
+    let mut text = format!("🎤 New equipment loan request #{id}\n{}\n{} → {}\n{}", l.name, when(l.pickup_at), when(l.return_at), l.items);
     text.push_str(if available {
         "\n✅ Everything can be lent without affecting church events."
     } else {
@@ -577,16 +550,19 @@ pub fn loan_requested(conn: &Connection, id: Id, available: bool) -> Result<(), 
     for r in staff_for(conn, Role::Av)? {
         queue(conn, Msg { to: &r.phone, body: text.clone(), user_id: Some(r.user_id), ..Msg::default() })?;
         if available {
-            queue(conn, Msg {
-                to: &r.phone,
-                body: question.clone(),
-                options: Some(&[APPROVE, DECLINE]),
-                purpose: "loan",
-                target_id: Some(id),
-                user_id: Some(r.user_id),
-                target_version: version.clone(),
-                ..Msg::default()
-            })?;
+            queue(
+                conn,
+                Msg {
+                    to: &r.phone,
+                    body: question.clone(),
+                    options: Some(&[APPROVE, DECLINE]),
+                    purpose: "loan",
+                    target_id: Some(id),
+                    user_id: Some(r.user_id),
+                    target_version: version.clone(),
+                    ..Msg::default()
+                },
+            )?;
         }
     }
     Ok(())
@@ -774,18 +750,13 @@ pub fn send_due(db: &ChurchDb, providers: &Providers) {
                 options: m.options.clone(),
                 purpose: m.purpose.clone(),
             };
-            let result = provider
-                .send(&outgoing, &reference, SendContext { in_window })
-                .map(|s| (s.message_id, s.chat));
+            let result = provider.send(&outgoing, &reference, SendContext { in_window }).map(|s| (s.message_id, s.chat));
             // Meta told us the window we believed in is closed: forget it so
             // the retry (a moment from now) sends a template instead.
             let result = match result {
                 Err(SendError::WindowClosed(e)) => {
                     let conn = db.conn();
-                    let _ = conn.execute(
-                        "DELETE FROM whatsapp_windows WHERE phone = ?1",
-                        [business::to_wa_id(&m.to)],
-                    );
+                    let _ = conn.execute("DELETE FROM whatsapp_windows WHERE phone = ?1", [business::to_wa_id(&m.to)]);
                     Err(SendError::Later(e))
                 }
                 other => other,
@@ -799,18 +770,12 @@ pub fn send_due(db: &ChurchDb, providers: &Providers) {
     }
     let conn = db.conn();
     let cutoff = fmt_dt(utc_now() - Duration::days(KEEP_DAYS));
-    if let Err(e) = conn.execute(
-        "DELETE FROM whatsapp_outbox WHERE status <> 'pending' AND created_at < ?1",
-        [cutoff],
-    ) {
+    if let Err(e) = conn.execute("DELETE FROM whatsapp_outbox WHERE status <> 'pending' AND created_at < ?1", [cutoff]) {
         tracing::warn!("tidying the WhatsApp outbox: {e}");
     }
     // Windows older than a day are closed by definition; keep a little slack.
     let stale = fmt_dt(utc_now() - Duration::days(2));
-    if let Err(e) = conn.execute(
-        "DELETE FROM whatsapp_windows WHERE last_inbound_at < ?1",
-        [stale],
-    ) {
+    if let Err(e) = conn.execute("DELETE FROM whatsapp_windows WHERE last_inbound_at < ?1", [stale]) {
         tracing::warn!("tidying WhatsApp windows: {e}");
     }
     note_waiting(db, &conn);
@@ -821,18 +786,11 @@ pub fn send_due(db: &ChurchDb, providers: &Providers) {
 /// is skipped, so a church that can't send isn't rewritten (and replicated)
 /// on every pass.
 fn set_problem(conn: &Connection, text: &str) {
-    let current = db::get_setting(conn, "whatsapp_problem")
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    let current = db::get_setting(conn, "whatsapp_problem").ok().flatten().unwrap_or_default();
     if current.split_once('|').map_or(current.as_str(), |(_, t)| t) == text {
         return;
     }
-    if let Err(e) = db::set_setting(
-        conn,
-        "whatsapp_problem",
-        &format!("{}|{text}", fmt_dt(utc_now())),
-    ) {
+    if let Err(e) = db::set_setting(conn, "whatsapp_problem", &format!("{}|{text}", fmt_dt(utc_now()))) {
         tracing::warn!("recording a WhatsApp problem: {e}");
     }
 }
@@ -841,15 +799,11 @@ fn set_problem(conn: &Connection, text: &str) {
 /// are keyed by digits only, as Meta reports senders.
 fn window_open(conn: &Connection, phone: &str) -> bool {
     let since = fmt_dt(utc_now() - Duration::hours(24));
-    conn.query_row(
-        "SELECT last_inbound_at FROM whatsapp_windows WHERE phone = ?1",
-        [business::to_wa_id(phone)],
-        |r| r.get::<_, String>(0),
-    )
-    .optional()
-    .ok()
-    .flatten()
-    .is_some_and(|at| at >= since)
+    conn.query_row("SELECT last_inbound_at FROM whatsapp_windows WHERE phone = ?1", [business::to_wa_id(phone)], |r| r.get::<_, String>(0))
+        .optional()
+        .ok()
+        .flatten()
+        .is_some_and(|at| at >= since)
 }
 
 /// Forgets a person's 24-hour window (their phone number is personal data):
@@ -911,12 +865,7 @@ fn due(conn: &Connection) -> rusqlite::Result<Vec<Outgoing>> {
     rows.collect()
 }
 
-fn record(
-    conn: &Connection,
-    m: &Outgoing,
-    kind: ProviderKind,
-    result: Result<(String, String), SendError>,
-) -> rusqlite::Result<()> {
+fn record(conn: &Connection, m: &Outgoing, kind: ProviderKind, result: Result<(String, String), SendError>) -> rusqlite::Result<()> {
     let now = utc_now();
     let attempts = m.attempts + 1;
     match result {
@@ -1196,7 +1145,10 @@ fn staff_vote(conn: &mut Connection, poll: &Poll, choice: &str) -> Result<(), Ap
         reply(
             conn,
             &poll.to,
-            with_link(format!("{noun} #{id} has changed since this poll was sent, so nothing was changed. Please decide in RoomLog."), &url),
+            with_link(
+                format!("{noun} #{id} has changed since this poll was sent, so nothing was changed. Please decide in RoomLog."),
+                &url,
+            ),
         )?;
         mark_answered(conn, poll, choice)?;
         return Ok(());
@@ -1224,7 +1176,11 @@ fn staff_vote(conn: &mut Connection, poll: &Poll, choice: &str) -> Result<(), Ap
         Err(e) if e.is_server_error() => return Err(e),
         Err(e) => {
             let verb = if choice == APPROVE { "approve" } else { "decline" };
-            reply(conn, &poll.to, with_link(format!("Couldn't {verb} {} #{id} here: {e}. Please decide in RoomLog.", noun.to_lowercase()), &url))?;
+            reply(
+                conn,
+                &poll.to,
+                with_link(format!("Couldn't {verb} {} #{id} here: {e}. Please decide in RoomLog.", noun.to_lowercase()), &url),
+            )?;
         }
     }
     Ok(())
@@ -1243,7 +1199,11 @@ pub struct AskLine {
 fn group_answer(conn: &mut Connection, poll: &Poll, choice: &str, sender_name: &str) -> Result<(), ApiError> {
     if !poll.answer.is_empty() {
         if poll.answer != choice {
-            reply(conn, &poll.to, "Thanks! We already have your earlier answer. If something has changed, please contact the AV team.".into())?;
+            reply(
+                conn,
+                &poll.to,
+                "Thanks! We already have your earlier answer. If something has changed, please contact the AV team.".into(),
+            )?;
         }
         return Ok(());
     }
@@ -1256,9 +1216,7 @@ fn group_answer(conn: &mut Connection, poll: &Poll, choice: &str, sender_name: &
     let group = if group.is_empty() { "The group".to_string() } else { group };
     // A different token: the loan asked about was deleted and its id reused.
     let same_loan = request_version(conn, "loan", loan_id)?.is_some_and(|(token, _)| token == poll.token());
-    let Some(loan) = api::loan_brief(conn, loan_id)
-        .ok()
-        .filter(|l| same_loan && matches!(l.status.as_str(), "pending" | "approved"))
+    let Some(loan) = api::loan_brief(conn, loan_id).ok().filter(|l| same_loan && matches!(l.status.as_str(), "pending" | "approved"))
     else {
         mark_answered(conn, poll, choice)?;
         reply(conn, &poll.to, "Thank you! That request has since been closed, so nothing more is needed.".into())?;
@@ -1402,11 +1360,10 @@ async fn overview(State(st): State<AppState>, staff: Staff, church: Church) -> A
         return Ok(Json(json!({ "available": available, "enabled": on, "provider": effective.map(|k| k.as_str()) })));
     }
     // Asking a provider may take a moment; the database isn't locked meanwhile.
-    let statuses = tokio::task::spawn_blocking(move || {
-        reporting.iter().map(|p| (p.kind(), connection_status(p.as_ref()))).collect::<Vec<_>>()
-    })
-    .await
-    .map_err(|e| ApiError::unavailable(e.to_string()))?;
+    let statuses =
+        tokio::task::spawn_blocking(move || reporting.iter().map(|p| (p.kind(), connection_status(p.as_ref()))).collect::<Vec<_>>())
+            .await
+            .map_err(|e| ApiError::unavailable(e.to_string()))?;
     let status_of = |kind| statuses.iter().find(|(k, _)| *k == kind).map_or(Value::Null, |(_, v)| v.clone());
     let (problem_at, problem) = problem.split_once('|').map_or((String::new(), problem.clone()), |(a, b)| (a.into(), b.into()));
     Ok(Json(json!({
@@ -1444,19 +1401,10 @@ struct PutSettingsIn {
 }
 
 fn valid_template_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 512
-        && name
-            .bytes()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+    !name.is_empty() && name.len() <= 512 && name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
 }
 
-async fn put_settings(
-    State(st): State<AppState>,
-    staff: Staff,
-    church: Church,
-    Json(input): Json<PutSettingsIn>,
-) -> ApiResult<Settings> {
+async fn put_settings(State(st): State<AppState>, staff: Staff, church: Church, Json(input): Json<PutSettingsIn>) -> ApiResult<Settings> {
     staff.require(Role::Admin)?;
     let b = input.settings;
     let conn = church.conn();
@@ -1464,41 +1412,32 @@ async fn put_settings(
     let secrets = business_secrets(&conn)?;
 
     // Keep the stored choice when the client didn't send one (older clients).
-    let provider_text = if b.provider.trim().is_empty() {
-        current.provider.clone()
-    } else {
-        b.provider.trim().to_string()
-    };
+    let provider_text = if b.provider.trim().is_empty() { current.provider.clone() } else { b.provider.trim().to_string() };
     let provider = if provider_text.is_empty() {
         None
     } else {
-        Some(ProviderKind::parse(&provider_text).ok_or_else(|| {
-            ApiError::bad("Choose the unofficial helper or the WhatsApp Business Platform")
-        })?)
+        Some(
+            ProviderKind::parse(&provider_text)
+                .ok_or_else(|| ApiError::bad("Choose the unofficial helper or the WhatsApp Business Platform"))?,
+        )
     };
 
     let country_code = b.country_code.trim().trim_start_matches('+').to_string();
-    if !country_code.is_empty() && (country_code.len() > 4 || !country_code.bytes().all(|c| c.is_ascii_digit()) || country_code.starts_with('0')) {
-        return Err(ApiError::bad(
-            "The country code is digits only, e.g. 44 for the UK or 1 for the US",
-        ));
+    if !country_code.is_empty()
+        && (country_code.len() > 4 || !country_code.bytes().all(|c| c.is_ascii_digit()) || country_code.starts_with('0'))
+    {
+        return Err(ApiError::bad("The country code is digits only, e.g. 44 for the UK or 1 for the US"));
     }
     let public_url = b.public_url.trim().trim_end_matches('/').to_string();
     if !public_url.is_empty() && !(public_url.starts_with("https://") || public_url.starts_with("http://")) {
-        return Err(ApiError::bad(
-            "RoomLog's address should start with https://",
-        ));
+        return Err(ApiError::bad("RoomLog's address should start with https://"));
     }
 
     let secret_after = |new: &Option<String>, old: &str| -> String {
         if input.business_clear_secrets {
             String::new()
         } else {
-            new.as_deref()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .unwrap_or(old)
-                .to_string()
+            new.as_deref().map(str::trim).filter(|v| !v.is_empty()).unwrap_or(old).to_string()
         }
     };
     let access_token = secret_after(&input.business_access_token, &secrets.access_token);
@@ -1506,37 +1445,21 @@ async fn put_settings(
     let verify_token = secret_after(&input.business_verify_token, &secrets.verify_token);
 
     let phone_number_id = b.business_phone_number_id.trim().to_string();
-    if !phone_number_id.is_empty()
-        && (!(5..=20).contains(&phone_number_id.len())
-            || !phone_number_id.bytes().all(|c| c.is_ascii_digit()))
-    {
+    if !phone_number_id.is_empty() && (!(5..=20).contains(&phone_number_id.len()) || !phone_number_id.bytes().all(|c| c.is_ascii_digit())) {
         return Err(ApiError::bad(
             "The phone number ID is the long number Meta gives the sender number (digits only), not the phone number itself",
         ));
     }
     let api_version = b.business_api_version.trim().to_string();
-    let version_ok = api_version
-        .strip_prefix('v')
-        .and_then(|rest| rest.split_once('.'))
-        .is_some_and(|(a, rest)| {
-            !a.is_empty()
-                && a.bytes().all(|c| c.is_ascii_digit())
-                && !rest.is_empty()
-                && rest.bytes().all(|c| c.is_ascii_digit())
-        });
+    let version_ok = api_version.strip_prefix('v').and_then(|rest| rest.split_once('.')).is_some_and(|(a, rest)| {
+        !a.is_empty() && a.bytes().all(|c| c.is_ascii_digit()) && !rest.is_empty() && rest.bytes().all(|c| c.is_ascii_digit())
+    });
     if !version_ok {
         return Err(ApiError::bad("The API version looks like v21.0"));
     }
     let language = b.business_language.trim().to_string();
-    if language.is_empty()
-        || language.len() > 20
-        || !language
-            .bytes()
-            .all(|c| c.is_ascii_alphabetic() || c == b'_')
-    {
-        return Err(ApiError::bad(
-            "The template language is a code like en_GB, exactly as the templates were created",
-        ));
+    if language.is_empty() || language.len() > 20 || !language.bytes().all(|c| c.is_ascii_alphabetic() || c == b'_') {
+        return Err(ApiError::bad("The template language is a code like en_GB, exactly as the templates were created"));
     }
     for (what, name) in [
         ("notification", &b.business_template_notification),
@@ -1552,25 +1475,19 @@ async fn put_settings(
 
     if b.enabled {
         // What would this church send through after saving?
-        let chosen = provider.or(
-            match (
-                st.whatsapp_providers.unofficial.is_some(),
-                !phone_number_id.is_empty() && !access_token.is_empty(),
-            ) {
+        let chosen =
+            provider.or(match (st.whatsapp_providers.unofficial.is_some(), !phone_number_id.is_empty() && !access_token.is_empty()) {
                 (true, _) => Some(ProviderKind::Unofficial),
                 (false, true) => Some(ProviderKind::Business),
                 (false, false) => None,
-            },
-        );
+            });
         match chosen {
             Some(ProviderKind::Unofficial) => {
                 unofficial_or_404(&st)?;
             }
             Some(ProviderKind::Business) => {
                 if phone_number_id.is_empty() || access_token.is_empty() {
-                    return Err(ApiError::bad(
-                        "Add the Meta phone number ID and access token to use the WhatsApp Business Platform",
-                    ));
+                    return Err(ApiError::bad("Add the Meta phone number ID and access token to use the WhatsApp Business Platform"));
                 }
                 if app_secret.is_empty() || verify_token.is_empty() {
                     return Err(ApiError::bad(
@@ -1596,35 +1513,15 @@ async fn put_settings(
     db::set_setting(&conn, "whatsapp_provider", &provider_text)?;
     db::set_setting(&conn, "whatsapp_notify_bookings", bit(b.notify_bookings))?;
     db::set_setting(&conn, "whatsapp_notify_loans", bit(b.notify_loans))?;
-    db::set_setting(
-        &conn,
-        "whatsapp_organiser_updates",
-        bit(b.organiser_updates),
-    )?;
+    db::set_setting(&conn, "whatsapp_organiser_updates", bit(b.organiser_updates))?;
     db::set_setting(&conn, "whatsapp_country_code", &country_code)?;
     db::set_setting(&conn, "public_url", &clean(&public_url, "Address")?)?;
-    db::set_setting(
-        &conn,
-        "whatsapp_business_phone_number_id",
-        &clean(&phone_number_id, "Phone number ID")?,
-    )?;
+    db::set_setting(&conn, "whatsapp_business_phone_number_id", &clean(&phone_number_id, "Phone number ID")?)?;
     db::set_setting(&conn, "whatsapp_business_api_version", &api_version)?;
     db::set_setting(&conn, "whatsapp_business_language", &language)?;
-    db::set_setting(
-        &conn,
-        "whatsapp_business_template_notification",
-        b.business_template_notification.trim(),
-    )?;
-    db::set_setting(
-        &conn,
-        "whatsapp_business_template_approval",
-        b.business_template_approval.trim(),
-    )?;
-    db::set_setting(
-        &conn,
-        "whatsapp_business_template_ask",
-        b.business_template_ask.trim(),
-    )?;
+    db::set_setting(&conn, "whatsapp_business_template_notification", b.business_template_notification.trim())?;
+    db::set_setting(&conn, "whatsapp_business_template_approval", b.business_template_approval.trim())?;
+    db::set_setting(&conn, "whatsapp_business_template_ask", b.business_template_ask.trim())?;
     db::set_setting(&conn, "whatsapp_business_access_token", &access_token)?;
     db::set_setting(&conn, "whatsapp_business_app_secret", &app_secret)?;
     db::set_setting(&conn, "whatsapp_business_verify_token", &verify_token)?;
@@ -1751,17 +1648,20 @@ async fn ask_group(staff: Staff, church: Church, Path(loan_id): Path<Id>, Json(b
         return Err(ApiError::bad("The message is empty"));
     }
     queue(&conn, Msg { to: &to, body: message, group_id: Some(b.group_id), ..Msg::default() })?;
-    queue(&conn, Msg {
-        to: &to,
-        body: format!("Could {group} manage with less on those dates?"),
-        options: Some(&[YES, NO]),
-        purpose: "ask",
-        target_id: Some(loan_id),
-        group_id: Some(b.group_id),
-        payload: serde_json::to_string(&b.asks).unwrap_or_default(),
-        target_version: version_string(&conn, "loan", loan_id)?,
-        ..Msg::default()
-    })?;
+    queue(
+        &conn,
+        Msg {
+            to: &to,
+            body: format!("Could {group} manage with less on those dates?"),
+            options: Some(&[YES, NO]),
+            purpose: "ask",
+            target_id: Some(loan_id),
+            group_id: Some(b.group_id),
+            payload: serde_json::to_string(&b.asks).unwrap_or_default(),
+            target_version: version_string(&conn, "loan", loan_id)?,
+            ..Msg::default()
+        },
+    )?;
     Ok(Json(json!({ "ok": true, "to": to })))
 }
 
@@ -1811,7 +1711,9 @@ mod tests {
         assert_eq!(ok("(+1) 555.010.9999", ""), "+15550109999");
         assert_eq!(ok("+44 (0)7700 900123", ""), "+447700900123");
         assert_eq!(ok("0044 (0)7700 900123", ""), "+447700900123");
-        for (raw, cc) in [("07700 900123", ""), ("7700900123", "44"), ("+44 7700 abc", ""), ("+12", ""), ("++44770090012", ""), ("+0 1234567", "")] {
+        for (raw, cc) in
+            [("07700 900123", ""), ("7700900123", "44"), ("+44 7700 abc", ""), ("+12", ""), ("++44770090012", ""), ("+0 1234567", "")]
+        {
             assert!(normalize_phone(raw, cc).is_err(), "{raw}");
         }
     }

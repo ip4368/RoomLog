@@ -139,17 +139,18 @@ impl IntoResponse for ApiError {
 impl From<rusqlite::Error> for ApiError {
     fn from(e: rusqlite::Error) -> Self {
         if let rusqlite::Error::SqliteFailure(f, msg) = &e
-            && f.code == rusqlite::ErrorCode::ConstraintViolation {
-                let m = msg.clone().unwrap_or_default();
-                let friendly = if m.contains("UNIQUE") {
-                    "That name is already in use".to_string()
-                } else if m.contains("FOREIGN KEY") {
-                    "Refers to something that doesn't exist".to_string()
-                } else {
-                    format!("Invalid data: {m}")
-                };
-                return ApiError(StatusCode::CONFLICT, friendly, None);
-            }
+            && f.code == rusqlite::ErrorCode::ConstraintViolation
+        {
+            let m = msg.clone().unwrap_or_default();
+            let friendly = if m.contains("UNIQUE") {
+                "That name is already in use".to_string()
+            } else if m.contains("FOREIGN KEY") {
+                "Refers to something that doesn't exist".to_string()
+            } else {
+                format!("Invalid data: {m}")
+            };
+            return ApiError(StatusCode::CONFLICT, friendly, None);
+        }
         tracing::error!("database error: {e}");
         ApiError(StatusCode::INTERNAL_SERVER_ERROR, "Database error".into(), None)
     }
@@ -375,9 +376,7 @@ async fn delete_room(_: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<
         return Err(ApiError::conflict("This room has equipment on active loans; finish those first", None));
     }
     let booked: i64 =
-        conn.query_row("SELECT COUNT(*) FROM bookings WHERE room_id = ?1 AND status IN ('pending','approved')", [id], |r| {
-            r.get(0)
-        })?;
+        conn.query_row("SELECT COUNT(*) FROM bookings WHERE room_id = ?1 AND status IN ('pending','approved')", [id], |r| r.get(0))?;
     if booked > 0 {
         return Err(ApiError::conflict("This room has open bookings; decline or cancel them first", None));
     }
@@ -482,7 +481,10 @@ async fn delete_kind(staff: Staff, church: Church, Path(id): Path<Id>) -> ApiRes
     staff.require(Role::Av)?;
     let conn = church.conn();
     let count = |sql: &str| conn.query_row(sql, [id], |r| r.get::<_, i64>(0));
-    if count("SELECT (SELECT COUNT(*) FROM equipment_kinds WHERE parent_id = ?1) + (SELECT COUNT(*) FROM equipment_types WHERE kind_id = ?1)")? > 0 {
+    if count(
+        "SELECT (SELECT COUNT(*) FROM equipment_kinds WHERE parent_id = ?1) + (SELECT COUNT(*) FROM equipment_types WHERE kind_id = ?1)",
+    )? > 0
+    {
         return Err(ApiError::conflict("This kind still has sub-kinds or models; move or delete them first", None));
     }
     if count(
@@ -527,14 +529,7 @@ fn list_equipment_rows(conn: &Connection) -> rusqlite::Result<Vec<EquipmentDto>>
          GROUP BY t.id ORDER BY t.name",
     )?;
     let rows = stmt.query_map([], |r| {
-        Ok(EquipmentDto {
-            id: r.get(0)?,
-            name: r.get(1)?,
-            kind_id: r.get(2)?,
-            notes: r.get(3)?,
-            lendable: r.get(4)?,
-            total: r.get(5)?,
-        })
+        Ok(EquipmentDto { id: r.get(0)?, name: r.get(1)?, kind_id: r.get(2)?, notes: r.get(3)?, lendable: r.get(4)?, total: r.get(5)? })
     })?;
     rows.collect()
 }
@@ -545,9 +540,10 @@ async fn list_equipment(_: Staff, church: Church) -> ApiResult<Vec<EquipmentDto>
 
 fn clean_equipment(conn: &Connection, b: &EquipmentDto) -> Result<(String, String), ApiError> {
     if let Some(k) = b.kind_id
-        && !kind_exists(conn, k)? {
-            return Err(ApiError::bad("That kind doesn't exist"));
-        }
+        && !kind_exists(conn, k)?
+    {
+        return Err(ApiError::bad("That kind doesn't exist"));
+    }
     Ok((required(&b.name, "Name")?, clean(&b.notes, "Notes")?))
 }
 
@@ -562,12 +558,7 @@ async fn create_equipment(staff: Staff, church: Church, Json(b): Json<EquipmentD
     Ok(Json(EquipmentDto { id: conn.last_insert_rowid(), name, notes, total: 0, ..b }))
 }
 
-async fn update_equipment(
-    staff: Staff,
-    church: Church,
-    Path(id): Path<Id>,
-    Json(b): Json<EquipmentDto>,
-) -> ApiResult<Value> {
+async fn update_equipment(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): Json<EquipmentDto>) -> ApiResult<Value> {
     staff.require(Role::Av)?;
     let conn = church.conn();
     let (name, notes) = clean_equipment(&conn, &b)?;
@@ -602,12 +593,7 @@ async fn delete_equipment(staff: Staff, church: Church, Path(id): Path<Id>) -> A
 /// Validates request lines (loan items, booking or event needs) and merges
 /// duplicates. Kinds must exist and be requestable; models must exist, and on
 /// public forms be lendable. `min_qty` is 0 for event needs (0 = remove).
-pub fn validate_lines(
-    conn: &Connection,
-    lines: &[Line],
-    public: bool,
-    min_qty: i64,
-) -> Result<BTreeMap<Want, i64>, ApiError> {
+pub fn validate_lines(conn: &Connection, lines: &[Line], public: bool, min_qty: i64) -> Result<BTreeMap<Want, i64>, ApiError> {
     if lines.len() > MAX_ITEMS {
         return Err(ApiError::bad("Too many equipment items"));
     }
@@ -619,9 +605,8 @@ pub fn validate_lines(
         }
         match l.want {
             Want::Model(t) => {
-                let lendable: Option<bool> = conn
-                    .query_row("SELECT lendable FROM equipment_types WHERE id = ?1", [t], |r| r.get(0))
-                    .optional()?;
+                let lendable: Option<bool> =
+                    conn.query_row("SELECT lendable FROM equipment_types WHERE id = ?1", [t], |r| r.get(0)).optional()?;
                 match lendable {
                     None => return Err(ApiError::bad("Unknown equipment type")),
                     Some(false) if public => return Err(ApiError::bad("That equipment is not available for loan")),
@@ -708,8 +693,9 @@ pub struct GroupDto {
 }
 
 fn list_group_rows(conn: &Connection) -> rusqlite::Result<Vec<GroupDto>> {
-    let mut stmt =
-        conn.prepare("SELECT id, name, contact_name, contact_phone, contact_email, notes, contact_informed_at IS NOT NULL FROM groups ORDER BY name")?;
+    let mut stmt = conn.prepare(
+        "SELECT id, name, contact_name, contact_phone, contact_email, notes, contact_informed_at IS NOT NULL FROM groups ORDER BY name",
+    )?;
     let rows = stmt.query_map([], |r| {
         Ok(GroupDto {
             id: r.get(0)?,
@@ -852,10 +838,8 @@ fn event_to_dto(e: &db::EventRow) -> EventDto {
 async fn list_events(_: Staff, church: Church) -> ApiResult<Vec<EventDto>> {
     let conn = church.conn();
     let booked = db::booked_events(&conn)?;
-    let events = db::load_events(&conn)?
-        .iter()
-        .map(|e| EventDto { booking_id: booked.get(&e.id).map(|b| b.0), ..event_to_dto(e) })
-        .collect();
+    let events =
+        db::load_events(&conn)?.iter().map(|e| EventDto { booking_id: booked.get(&e.id).map(|b| b.0), ..event_to_dto(e) }).collect();
     Ok(Json(events))
 }
 
@@ -1061,11 +1045,7 @@ struct ScheduleQuery {
 
 async fn schedule(staff: Staff, church: Church, Query(q): Query<ScheduleQuery>) -> ApiResult<Value> {
     let conn = church.conn();
-    let from = q
-        .from
-        .as_deref()
-        .and_then(|f| NaiveDate::parse_from_str(f, "%Y-%m-%d").ok())
-        .unwrap_or_else(|| now(&conn).date());
+    let from = q.from.as_deref().and_then(|f| NaiveDate::parse_from_str(f, "%Y-%m-%d").ok()).unwrap_or_else(|| now(&conn).date());
     let days = q.days.unwrap_or(14).clamp(1, 366);
     let start = from.and_time(NaiveTime::MIN);
     let window = Span::new(start, start + Duration::days(days));
@@ -1083,11 +1063,7 @@ async fn schedule(staff: Staff, church: Church, Query(q): Query<ScheduleQuery>) 
 async fn calendar(_: Staff, church: Church, Query(q): Query<ScheduleQuery>) -> ApiResult<Value> {
     let conn = church.conn();
     let today = now(&conn);
-    let from = q
-        .from
-        .as_deref()
-        .and_then(|f| NaiveDate::parse_from_str(f, "%Y-%m-%d").ok())
-        .unwrap_or_else(|| today.date());
+    let from = q.from.as_deref().and_then(|f| NaiveDate::parse_from_str(f, "%Y-%m-%d").ok()).unwrap_or_else(|| today.date());
     let days = q.days.unwrap_or(7).clamp(1, 62);
     let start = from.and_time(NaiveTime::MIN);
     let window = Span::new(start, start + Duration::days(days));
@@ -1128,9 +1104,8 @@ async fn calendar(_: Staff, church: Church, Query(q): Query<ScheduleQuery>) -> A
         .map(|p| {
             let s = span(p.start, p.end);
             let clash = occ.iter().any(|o| !o.cancelled && o.room_id == p.room_id && s.overlaps(&span(o.start, o.end)));
-            let competing = pending
-                .iter()
-                .any(|x| x.booking_id != p.booking_id && x.room_id == p.room_id && s.overlaps(&span(x.start, x.end)));
+            let competing =
+                pending.iter().any(|x| x.booking_id != p.booking_id && x.room_id == p.room_id && s.overlaps(&span(x.start, x.end)));
             let mut v = serde_json::to_value(p).unwrap_or(Value::Null);
             v["clash"] = json!(clash);
             v["competing"] = json!(competing);
@@ -1219,17 +1194,14 @@ pub(crate) fn insert_override(
 async fn delete_override(staff: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
     let conn = church.conn();
     let is_equipment: Option<bool> = conn
-        .query_row(
-            "SELECT type_id IS NOT NULL OR kind_id IS NOT NULL FROM occurrence_overrides WHERE id = ?1",
-            [id],
-            |r| r.get(0),
-        )
+        .query_row("SELECT type_id IS NOT NULL OR kind_id IS NOT NULL FROM occurrence_overrides WHERE id = ?1", [id], |r| r.get(0))
         .optional()?;
     if is_equipment == Some(true) {
         staff.require(Role::Av)?;
     }
-    let date: Option<(Id, String)> =
-        conn.query_row("SELECT event_id, occurrence_start FROM occurrence_overrides WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let date: Option<(Id, String)> = conn
+        .query_row("SELECT event_id, occurrence_start FROM occurrence_overrides WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
     conn.execute("DELETE FROM occurrence_overrides WHERE id = ?1", [id])?;
     if let Some((event_id, start)) = date.and_then(|(e, s)| Some((e, parse_dt(&s)?))) {
         crate::usage::refresh_occurrence(&conn, event_id, start)?;
@@ -1361,9 +1333,7 @@ fn loan_finished(status: &str) -> bool {
 
 fn fill_loan(conn: &Connection, mut l: LoanDto) -> rusqlite::Result<LoanDto> {
     l.items = db::load_lines(conn, "loan_items", "loan_id", l.id)?;
-    let mut stmt = conn.prepare(
-        "SELECT room_id, type_id, quantity FROM loan_allocations WHERE loan_id = ?1 ORDER BY room_id, type_id",
-    )?;
+    let mut stmt = conn.prepare("SELECT room_id, type_id, quantity FROM loan_allocations WHERE loan_id = ?1 ORDER BY room_id, type_id")?;
     l.allocations = stmt
         .query_map([l.id], |r| Ok(AllocDto { room_id: r.get(0)?, type_id: r.get(1)?, quantity: r.get(2)? }))?
         .collect::<Result<_, _>>()?;
@@ -1578,12 +1548,7 @@ fn public_check(conn: &Connection, ev: &Evaluation) -> rusqlite::Result<PublicCh
         items: ev
             .items
             .iter()
-            .map(|i| PublicItem {
-                want: i.want,
-                name: refs.want_name(i.want),
-                requested: i.requested,
-                available: i.available,
-            })
+            .map(|i| PublicItem { want: i.want, name: refs.want_name(i.want), requested: i.requested, available: i.available })
             .collect(),
     })
 }
@@ -1676,10 +1641,7 @@ async fn patch_loan(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): J
         tx.execute("UPDATE loans SET admin_notes = ?1, updated_at = ?2 WHERE id = ?3", params![clean(n, "Notes")?, ts, id])?;
     }
     if let Some(m) = &b.message_to_organiser {
-        tx.execute(
-            "UPDATE loans SET message_to_organiser = ?1, updated_at = ?2 WHERE id = ?3",
-            params![clean(m, "Message")?, ts, id],
-        )?;
+        tx.execute("UPDATE loans SET message_to_organiser = ?1, updated_at = ?2 WHERE id = ?3", params![clean(m, "Message")?, ts, id])?;
     }
     if b.pickup_at.is_some() || b.return_at.is_some() || b.items.is_some() {
         if loan.status != "pending" {
@@ -1754,8 +1716,7 @@ fn check_chosen_allocation(
             return Err(ApiError::bad(format!("{room} only has {owned} × {}", refs.type_name(t))));
         }
     }
-    let picks: Vec<engine::Pick> =
-        allocations.iter().map(|&(room_id, type_id, qty)| engine::Pick { room_id, type_id, qty }).collect();
+    let picks: Vec<engine::Pick> = allocations.iter().map(|&(room_id, type_id, qty)| engine::Pick { room_id, type_id, qty }).collect();
     let given = engine::match_allocation(&world.catalog, items, &picks);
     let mut used: HashMap<(Id, Id), i64> = HashMap::new();
     for p in given.iter().flatten() {
@@ -1837,24 +1798,15 @@ pub(crate) fn approve_loan_as(conn: &mut Connection, id: Id, b: &ApproveIn, by: 
     // Only an explicit `force` may overbook; approving a partial loan never does.
     let problems = engine::check_allocation(&world, window, &allocations);
     if !problems.is_empty() && !b.force {
-        return Err(ApiError::conflict(
-            "Some rooms can't spare that many during this period",
-            Some(json!(problems)),
-        ));
+        return Err(ApiError::conflict("Some rooms can't spare that many during this period", Some(json!(problems))));
     }
 
     let tx = conn.transaction()?;
     tx.execute("DELETE FROM loan_allocations WHERE loan_id = ?1", [id])?;
     for (r, t, q) in &allocations {
-        tx.execute(
-            "INSERT INTO loan_allocations(loan_id, room_id, type_id, quantity) VALUES (?1, ?2, ?3, ?4)",
-            params![id, r, t, q],
-        )?;
+        tx.execute("INSERT INTO loan_allocations(loan_id, room_id, type_id, quantity) VALUES (?1, ?2, ?3, ?4)", params![id, r, t, q])?;
     }
-    tx.execute(
-        "UPDATE loans SET status = 'approved', decided_by = ?1, updated_at = ?2 WHERE id = ?3",
-        params![by, fmt_dt(now), id],
-    )?;
+    tx.execute("UPDATE loans SET status = 'approved', decided_by = ?1, updated_at = ?2 WHERE id = ?3", params![by, fmt_dt(now), id])?;
     if let Some(m) = &b.message {
         tx.execute("UPDATE loans SET message_to_organiser = ?1 WHERE id = ?2", params![clean(m, "Message")?, id])?;
     }
@@ -1887,10 +1839,7 @@ fn set_status(conn: &mut Connection, loan: &LoanDto, to: &str, message: Option<&
     }
     let tx = conn.transaction()?;
     let by = if to == "pending" { "" } else { by };
-    tx.execute(
-        "UPDATE loans SET status = ?1, decided_by = ?2, updated_at = ?3 WHERE id = ?4",
-        params![to, by, fmt_dt(now(&tx)), loan.id],
-    )?;
+    tx.execute("UPDATE loans SET status = ?1, decided_by = ?2, updated_at = ?3 WHERE id = ?4", params![to, by, fmt_dt(now(&tx)), loan.id])?;
     if to == "pending" {
         tx.execute("DELETE FROM loan_allocations WHERE loan_id = ?1", [loan.id])?;
     }
@@ -1934,7 +1883,12 @@ async fn change_status(staff: Staff, church: Church, Path(id): Path<Id>, Json(b)
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn delete_loan(staff: Staff, church: Church, Extension(client): Extension<crate::limits::Client>, Path(id): Path<Id>) -> ApiResult<Value> {
+async fn delete_loan(
+    staff: Staff,
+    church: Church,
+    Extension(client): Extension<crate::limits::Client>,
+    Path(id): Path<Id>,
+) -> ApiResult<Value> {
     staff.require(Role::Av)?;
     let conn = church.conn();
     crate::privacy::forget_loan(&conn, id)?;
@@ -1977,21 +1931,17 @@ async fn public_catalog(church: Church) -> ApiResult<Value> {
     let conn = church.conn();
     let cat = db::load_catalog(&conn)?;
     let models: Vec<EquipmentDto> = list_equipment_rows(&conn)?.into_iter().filter(|e| e.lendable && e.total > 0).collect();
-    let used: HashSet<Id> = models
-        .iter()
-        .flat_map(|m| cat.path(Want::Model(m.id)))
-        .filter_map(Want::kind_id)
-        .collect();
+    let used: HashSet<Id> = models.iter().flat_map(|m| cat.path(Want::Model(m.id))).filter_map(Want::kind_id).collect();
     let kinds: Vec<Value> = list_kind_rows(&conn)?
         .into_iter()
         .filter(|k| used.contains(&k.id))
-        .map(|k| json!({ "id": k.id, "name": k.name, "parent_id": k.parent_id, "requestable": k.requestable,
-                         "sort_order": k.sort_order, "notes": k.notes }))
+        .map(|k| {
+            json!({ "id": k.id, "name": k.name, "parent_id": k.parent_id, "requestable": k.requestable,
+                         "sort_order": k.sort_order, "notes": k.notes })
+        })
         .collect();
-    let models: Vec<Value> = models
-        .into_iter()
-        .map(|e| json!({ "id": e.id, "name": e.name, "kind_id": e.kind_id, "notes": e.notes }))
-        .collect();
+    let models: Vec<Value> =
+        models.into_iter().map(|e| json!({ "id": e.id, "name": e.name, "kind_id": e.kind_id, "notes": e.notes })).collect();
     Ok(Json(json!({ "kinds": kinds, "models": models })))
 }
 
@@ -2165,10 +2115,7 @@ async fn public_loan_delete(
             ));
         }
         Delete::No => {
-            return Err(ApiError::conflict(
-                "You have the equipment at the moment. Your details can be deleted once it's back.",
-                None,
-            ));
+            return Err(ApiError::conflict("You have the equipment at the moment. Your details can be deleted once it's back.", None));
         }
     }
     if matches!(loan.status.as_str(), "pending" | "approved") {

@@ -9,8 +9,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use axum::extract::{Path, Query};
-use axum::routing::{get, post, put};
 use axum::response::Response;
+use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -119,11 +119,8 @@ fn rule_from_input(b: &BookingIn) -> Result<Rule, ApiError> {
         if minutes > MAX_REPEATING_MINUTES {
             return Err(ApiError::bad("Each date of a repeating booking can be at most 24 hours"));
         }
-        let until = b
-            .until
-            .as_deref()
-            .filter(|u| !u.is_empty())
-            .ok_or_else(|| ApiError::bad("Please say when the repeating booking ends"))?;
+        let until =
+            b.until.as_deref().filter(|u| !u.is_empty()).ok_or_else(|| ApiError::bad("Please say when the repeating booking ends"))?;
         let until = NaiveDate::parse_from_str(until, "%Y-%m-%d").map_err(|_| ApiError::bad("'Until' date is invalid"))?;
         if until < start.date() {
             return Err(ApiError::bad("'Until' must be on or after the first date"));
@@ -158,9 +155,8 @@ fn room_stock_under(conn: &Connection, cat: &engine::Catalog, room_id: Id) -> ru
 }
 
 fn validate_slot(conn: &Connection, b: &BookingIn, public: bool) -> Result<Slot, ApiError> {
-    let room: Option<(String, bool)> = conn
-        .query_row("SELECT name, bookable FROM rooms WHERE id = ?1", [b.room_id], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()?;
+    let room: Option<(String, bool)> =
+        conn.query_row("SELECT name, bookable FROM rooms WHERE id = ?1", [b.room_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
     let Some((room_name, bookable)) = room else {
         return Err(ApiError::bad("Please choose a room"));
     };
@@ -772,11 +768,9 @@ async fn list(staff: Staff, church: Church, Query(q): Query<ListQuery>) -> ApiRe
     let today = now(&conn).date().format("%Y-%m-%d").to_string();
     let rows = match q.status.as_deref().filter(|s| !s.is_empty() && *s != "all") {
         // Waiting for a decision, or approved and not over yet.
-        Some("open") => load_bookings(
-            &conn,
-            "WHERE status = 'pending' OR (status = 'approved' AND COALESCE(until, start_date) >= ?1)",
-            &[&today],
-        )?,
+        Some("open") => {
+            load_bookings(&conn, "WHERE status = 'pending' OR (status = 'approved' AND COALESCE(until, start_date) >= ?1)", &[&today])?
+        }
         Some(s) => load_bookings(&conn, "WHERE status = ?1", &[&s])?,
         None => load_bookings(&conn, "", &[])?,
     };
@@ -854,11 +848,9 @@ async fn detail(staff: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<V
     let impact = if pending { equipment_impact(&conn, bk.room_id, &check.dates, &needs)? } else { vec![] };
     // Dates staff cancelled on the live event (e.g. skipped clashes, holidays).
     let cancelled_dates: Vec<NaiveDateTime> = match bk.event_id {
-        Some(e) => db::load_overrides(&conn)?
-            .into_iter()
-            .filter(|o| o.event_id == e && o.want().is_none())
-            .map(|o| o.occurrence_start)
-            .collect(),
+        Some(e) => {
+            db::load_overrides(&conn)?.into_iter().filter(|o| o.event_id == e && o.want().is_none()).map(|o| o.occurrence_start).collect()
+        }
         None => vec![],
     };
     let booked: HashMap<Id, Id> = db::booked_events(&conn)?.into_iter().map(|(e, (b, _))| (e, b)).collect();
@@ -928,8 +920,7 @@ async fn public_rooms(church: Church) -> ApiResult<Value> {
             .map(|k| PublicKind { id: k.0, name: k.1.clone(), parent_id: k.2, requestable: k.3, sort_order: k.4, quantity: qty[&k.0] })
             .collect()
     };
-    let mut stmt =
-        conn.prepare("SELECT id, name, capacity, public_notes FROM rooms WHERE bookable = 1 ORDER BY name")?;
+    let mut stmt = conn.prepare("SELECT id, name, capacity, public_notes FROM rooms WHERE bookable = 1 ORDER BY name")?;
     let rooms: Vec<Value> = stmt
         .query_map([], |r| Ok((r.get::<_, Id>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, String>(3)?)))?
         .collect::<Result<Vec<_>, _>>()?
@@ -952,11 +943,7 @@ struct AvailabilityQuery {
 /// Busy times per bookable room: the public replacement for the old spreadsheet.
 async fn public_availability(church: Church, Query(q): Query<AvailabilityQuery>) -> ApiResult<Value> {
     let conn = church.conn();
-    let from = q
-        .from
-        .as_deref()
-        .and_then(|f| NaiveDate::parse_from_str(f, "%Y-%m-%d").ok())
-        .unwrap_or_else(|| now(&conn).date());
+    let from = q.from.as_deref().and_then(|f| NaiveDate::parse_from_str(f, "%Y-%m-%d").ok()).unwrap_or_else(|| now(&conn).date());
     let days = q.days.unwrap_or(7).clamp(1, 42);
     let start = from.and_time(NaiveTime::MIN);
     let window = Span::new(start, start + Duration::days(days));
@@ -970,8 +957,10 @@ async fn public_availability(church: Church, Query(q): Query<AvailabilityQuery>)
     let busy: Vec<Value> = db::expand_occurrences(&conn, &window)?
         .into_iter()
         .filter(|o| !o.cancelled && bookable.contains_key(&o.room_id))
-        .map(|o| json!({ "room_id": o.room_id, "start": o.start, "end": o.end,
-                         "title": public_title(o.event_id, &o.title, &booked, &private) }))
+        .map(|o| {
+            json!({ "room_id": o.room_id, "start": o.start, "end": o.end,
+                         "title": public_title(o.event_id, &o.title, &booked, &private) })
+        })
         .collect();
     Ok(Json(json!({ "from": from, "days": days, "now": now(&conn), "busy": busy })))
 }
@@ -1004,11 +993,9 @@ fn current_slot(conn: &Connection, bk: &BookingDto) -> rusqlite::Result<(Rule, I
     };
     let (rule, room_id) = live.map_or((bk.rule.clone(), bk.room_id), |e| (e.rule, e.room_id));
     let cancelled_dates: Vec<NaiveDateTime> = match bk.event_id {
-        Some(e) => db::load_overrides(conn)?
-            .into_iter()
-            .filter(|o| o.event_id == e && o.want().is_none())
-            .map(|o| o.occurrence_start)
-            .collect(),
+        Some(e) => {
+            db::load_overrides(conn)?.into_iter().filter(|o| o.event_id == e && o.want().is_none()).map(|o| o.occurrence_start).collect()
+        }
         None => vec![],
     };
     Ok((rule, room_id, cancelled_dates))
@@ -1195,8 +1182,7 @@ pub fn event_clashes(conn: &Connection, event_id: Id) -> Result<Vec<Clash>, ApiE
     let occupancy = db::room_occupancy(conn, ev.room_id, &window, None)?;
     let (own, others): (Vec<_>, Vec<_>) = occupancy.into_iter().partition(|o| o.event_id == event_id);
     let dates: Vec<Span> = own.iter().map(|o| Span::new(o.start, o.end)).collect();
-    let busy: Vec<Busy> =
-        others.into_iter().map(|o| Busy { event_id: o.event_id, title: o.title, start: o.start, end: o.end }).collect();
+    let busy: Vec<Busy> = others.into_iter().map(|o| Busy { event_id: o.event_id, title: o.title, start: o.start, end: o.end }).collect();
     Ok(clash::find_clashes(&dates, &busy))
 }
 

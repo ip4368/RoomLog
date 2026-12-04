@@ -204,7 +204,13 @@ impl Store {
 
     fn served_where(&self, keep: impl Fn(&str) -> bool) -> Vec<Arc<ChurchDb>> {
         match self {
-            Store::Single(db) => if keep(db.key_str()) { vec![db.clone()] } else { vec![] },
+            Store::Single(db) => {
+                if keep(db.key_str()) {
+                    vec![db.clone()]
+                } else {
+                    vec![]
+                }
+            }
             Store::Multi(m) => match m.list() {
                 Ok(rows) => rows
                     .into_iter()
@@ -246,11 +252,7 @@ fn no_church() -> ApiError {
 
 /// The host the client asked for: the URI authority (HTTP/2) or `Host`.
 pub fn request_host(parts: &Parts) -> &str {
-    parts
-        .uri
-        .host()
-        .or_else(|| parts.headers.get(header::HOST).and_then(|h| h.to_str().ok()))
-        .unwrap_or("")
+    parts.uri.host().or_else(|| parts.headers.get(header::HOST).and_then(|h| h.to_str().ok())).unwrap_or("")
 }
 
 /// What a host name points at, in multi mode.
@@ -281,17 +283,58 @@ pub fn site_for_host(host: &str, base_domain: &str) -> Site {
 
 /// Subdomains that aren't churches, now or later.
 const RESERVED_SLUGS: &[&str] = &[
-    "www", "api", "app", "admin", "administrator", "root", "mail", "email", "smtp", "imap", "pop", "ftp", "static",
-    "assets", "cdn", "media", "status", "docs", "help", "support", "blog", "news", "about", "login", "logout",
-    "signup", "register", "account", "accounts", "billing", "pay", "dashboard", "console", "control", "internal",
-    "dev", "test", "staging", "demo", "example", "roomlog", "router", "node", "ns1", "ns2", "localhost",
+    "www",
+    "api",
+    "app",
+    "admin",
+    "administrator",
+    "root",
+    "mail",
+    "email",
+    "smtp",
+    "imap",
+    "pop",
+    "ftp",
+    "static",
+    "assets",
+    "cdn",
+    "media",
+    "status",
+    "docs",
+    "help",
+    "support",
+    "blog",
+    "news",
+    "about",
+    "login",
+    "logout",
+    "signup",
+    "register",
+    "account",
+    "accounts",
+    "billing",
+    "pay",
+    "dashboard",
+    "console",
+    "control",
+    "internal",
+    "dev",
+    "test",
+    "staging",
+    "demo",
+    "example",
+    "roomlog",
+    "router",
+    "node",
+    "ns1",
+    "ns2",
+    "localhost",
 ];
 
 /// Subdomain rules: 3–40 of a–z, 0–9 and single hyphens, not at the ends.
 pub fn check_slug(slug: &str) -> Result<(), String> {
     let ok_chars = slug.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-    if !(3..=40).contains(&slug.len()) || !ok_chars || slug.starts_with('-') || slug.ends_with('-') || slug.contains("--")
-    {
+    if !(3..=40).contains(&slug.len()) || !ok_chars || slug.starts_with('-') || slug.ends_with('-') || slug.contains("--") {
         return Err("The address must be 3 to 40 lowercase letters, digits and single hyphens (e.g. st-marys)".into());
     }
     if RESERVED_SLUGS.contains(&slug) {
@@ -418,8 +461,7 @@ impl<K: std::hash::Hash + Eq + Copy> OpenCache<K> {
         }
         // Evict down to 90%, so this runs once per many opens.
         let target = self.max_open * 9 / 10;
-        let mut idle: Vec<(u64, K)> =
-            open.by_key.iter().filter(|(_, e)| e.is_idle()).map(|(&k, e)| (e.last_used, k)).collect();
+        let mut idle: Vec<(u64, K)> = open.by_key.iter().filter(|(_, e)| e.is_idle()).map(|(&k, e)| (e.last_used, k)).collect();
         idle.sort_unstable_by_key(|(t, _)| *t);
         let excess = open.by_key.len().saturating_sub(target);
         let closing: Vec<Entry> = idle.into_iter().take(excess).filter_map(|(_, k)| open.by_key.remove(&k)).collect();
@@ -518,14 +560,7 @@ impl Multi {
         if base_domain.is_empty() {
             return Err("BASE_DOMAIN must be set in multi-church mode (e.g. roomlog.example.org)".into());
         }
-        Ok(Multi {
-            data_dir,
-            base_domain,
-            control: Mutex::new(control),
-            open: OpenCache::new(max_open),
-            signup_open: false,
-            replicator,
-        })
+        Ok(Multi { data_dir, base_domain, control: Mutex::new(control), open: OpenCache::new(max_open), signup_open: false, replicator })
     }
 
     /// Let anyone create a church on the main domain.
@@ -555,11 +590,7 @@ impl Multi {
 
     pub fn find(&self, slug: &str) -> rusqlite::Result<Option<ChurchRow>> {
         self.control()
-            .query_row(
-                "SELECT id, slug, name, status, created_at FROM churches WHERE slug = ?1",
-                [slug],
-                row_to_church,
-            )
+            .query_row("SELECT id, slug, name, status, created_at FROM churches WHERE slug = ?1", [slug], row_to_church)
             .optional()
     }
 
@@ -647,12 +678,7 @@ impl Multi {
 
     /// Adds a church: its control row and a fresh database, which `setup` fills
     /// in (first admin, settings). Keep `setup` quick: hash passwords first.
-    pub fn create(
-        &self,
-        slug: &str,
-        name: &str,
-        setup: impl FnOnce(&Connection) -> Result<(), String>,
-    ) -> Result<ChurchRow, String> {
+    pub fn create(&self, slug: &str, name: &str, setup: impl FnOnce(&Connection) -> Result<(), String>) -> Result<ChurchRow, String> {
         self.add(slug, name, |path| {
             let conn = db::open(path).map_err(|e| e.to_string())?;
             db::set_setting(&conn, "church_name", name.trim()).map_err(|e| e.to_string())?;
@@ -692,9 +718,8 @@ impl Multi {
             return Err("The church name is required".into());
         }
         let created_at = db::fmt_dt(chrono::Utc::now().naive_utc());
-        let inserted = self
-            .control()
-            .execute("INSERT INTO churches(slug, name, created_at) VALUES (?1, ?2, ?3)", params![slug, name, created_at]);
+        let inserted =
+            self.control().execute("INSERT INTO churches(slug, name, created_at) VALUES (?1, ?2, ?3)", params![slug, name, created_at]);
         let id = match inserted {
             Ok(_) => self.control().query_row("SELECT id FROM churches WHERE slug = ?1", [slug], |r| r.get::<_, i64>(0)),
             Err(rusqlite::Error::SqliteFailure(f, _)) if f.code == rusqlite::ErrorCode::ConstraintViolation => {
@@ -706,10 +731,7 @@ impl Multi {
         let path = self.church_path(id);
         let made = if path.exists() { Err(format!("{} already exists", path.display())) } else { make(&path.to_string_lossy()) };
         let activated = made.and_then(|()| {
-            self.control()
-                .execute("UPDATE churches SET status = 'active' WHERE id = ?1", [id])
-                .map(|_| ())
-                .map_err(|e| e.to_string())
+            self.control().execute("UPDATE churches SET status = 'active' WHERE id = ?1", [id]).map(|_| ()).map_err(|e| e.to_string())
         });
         if let Err(e) = activated {
             let _ = self.control().execute("DELETE FROM churches WHERE id = ?1", [id]);
@@ -724,20 +746,15 @@ impl Multi {
     }
 
     pub fn set_status(&self, slug: &str, status: &str) -> Result<(), String> {
-        let n = self
-            .control()
-            .execute("UPDATE churches SET status = ?1 WHERE slug = ?2", params![status, slug])
-            .map_err(|e| e.to_string())?;
+        let n =
+            self.control().execute("UPDATE churches SET status = ?1 WHERE slug = ?2", params![status, slug]).map_err(|e| e.to_string())?;
         if n == 0 {
             return Err(format!("No church called {slug}"));
         }
         if status == "active" {
             // Resuming a closing church keeps it.
             self.control()
-                .execute(
-                    "UPDATE lifecycle SET delete_after = NULL WHERE church_id = (SELECT id FROM churches WHERE slug = ?1)",
-                    [slug],
-                )
+                .execute("UPDATE lifecycle SET delete_after = NULL WHERE church_id = (SELECT id FROM churches WHERE slug = ?1)", [slug])
                 .map_err(|e| e.to_string())?;
         }
         Ok(())
@@ -972,9 +989,13 @@ mod tests {
         // A failing setup leaves neither a row nor a file.
         assert!(m.create("broken", "Broken", |_| Err("nope".into())).is_err());
         assert!(m.find("broken").unwrap().is_none());
-        assert_eq!(std::fs::read_dir(dir.join("churches")).unwrap().filter(|e| {
-            e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".db")
-        }).count(), 1);
+        assert_eq!(
+            std::fs::read_dir(dir.join("churches"))
+                .unwrap()
+                .filter(|e| { e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".db") })
+                .count(),
+            1
+        );
 
         m.set_status("grace", "suspended").unwrap();
         assert_eq!(m.find("grace").unwrap().unwrap().status, "suspended");

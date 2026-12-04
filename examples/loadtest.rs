@@ -81,10 +81,8 @@ fn roomlog(o: &Opts) -> Command {
 /// demo data) and clones of it.
 fn populate(o: &Opts) {
     let control = rusqlite::Connection::open(o.data.join("control.db")).ok();
-    let existing: usize = control
-        .as_ref()
-        .and_then(|c| c.query_row("SELECT COUNT(*) FROM churches", [], |r| r.get::<_, i64>(0)).ok())
-        .unwrap_or(0) as usize;
+    let existing: usize =
+        control.as_ref().and_then(|c| c.query_row("SELECT COUNT(*) FROM churches", [], |r| r.get::<_, i64>(0)).ok()).unwrap_or(0) as usize;
     if existing >= o.churches {
         println!("Using {existing} existing churches in {}", o.data.display());
         return;
@@ -220,9 +218,11 @@ fn request(op: Op, church: usize, ip: u32, room: i64, model: i64) -> Vec<u8> {
             "/api/public/check".into(),
             format!(r#"{{"pickup_at":"{day}T10:00","return_at":"{day}T18:00","items":[{{"type_id":{model},"quantity":2}}]}}"#),
         ),
-        Op::RoomCheck => {
-            ("POST", "/api/public/bookings/check".into(), format!(r#"{{"room_id":{room},"start_at":"{day}T19:00","end_at":"{day}T21:00"}}"#))
-        }
+        Op::RoomCheck => (
+            "POST",
+            "/api/public/bookings/check".into(),
+            format!(r#"{{"room_id":{room},"start_at":"{day}T19:00","end_at":"{day}T21:00"}}"#),
+        ),
         Op::BookingRequest => (
             "POST",
             "/api/public/bookings".into(),

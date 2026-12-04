@@ -111,7 +111,13 @@ pub fn record_new_event(conn: &Connection, event_id: Id) -> rusqlite::Result<usi
 }
 
 /// Records occurrences ending in `(from, to]` (one event's, if `only`).
-fn record_window(conn: &Connection, from: NaiveDateTime, to: NaiveDateTime, reconstructed: bool, only: Option<Id>) -> rusqlite::Result<usize> {
+fn record_window(
+    conn: &Connection,
+    from: NaiveDateTime,
+    to: NaiveDateTime,
+    reconstructed: bool,
+    only: Option<Id>,
+) -> rusqlite::Result<usize> {
     if from >= to {
         return Ok(0);
     }
@@ -327,7 +333,9 @@ impl Period {
         let date = |s: &Option<String>, field: &str| -> Result<Option<NaiveDate>, ApiError> {
             match s.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 None => Ok(None),
-                Some(s) => NaiveDate::parse_from_str(s, "%Y-%m-%d").map(Some).map_err(|_| ApiError::bad(format!("{field} date is invalid"))),
+                Some(s) => {
+                    NaiveDate::parse_from_str(s, "%Y-%m-%d").map(Some).map_err(|_| ApiError::bad(format!("{field} date is invalid")))
+                }
             }
         };
         let to = date(&q.to, "End")?.unwrap_or_else(|| now.date());
@@ -499,7 +507,15 @@ fn rooms_report(conn: &Connection, p: &Period) -> Result<Value, ApiError> {
             for u in mine.iter().filter(|u| !u.cancelled) {
                 if let Some(a) = u.attendees {
                     let share = a as f64 / cap as f64;
-                    fill[if share < 0.25 { 0 } else if share < 0.5 { 1 } else if share <= 1.0 { 2 } else { 3 }] += 1;
+                    fill[if share < 0.25 {
+                        0
+                    } else if share < 0.5 {
+                        1
+                    } else if share <= 1.0 {
+                        2
+                    } else {
+                        3
+                    }] += 1;
                 }
             }
         }
@@ -594,8 +610,7 @@ fn requests(conn: &Connection, p: &Period) -> rusqlite::Result<Value> {
             until: r.get::<_, Option<String>>(8)?.and_then(|u| NaiveDate::parse_from_str(&u, "%Y-%m-%d").ok()),
         };
         // Dates in the period: those starting on one of its days.
-        let dates: Vec<Span> =
-            rule.occurrences_in(&window).into_iter().filter(|s| (p.from..=p.to).contains(&s.start.date())).collect();
+        let dates: Vec<Span> = rule.occurrences_in(&window).into_iter().filter(|s| (p.from..=p.to).contains(&s.start.date())).collect();
         if dates.is_empty() {
             continue;
         }
@@ -718,7 +733,13 @@ fn tree(conn: &Connection) -> rusqlite::Result<Vec<Node>> {
         .prepare("SELECT id, name, kind_id FROM equipment_types ORDER BY name")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<Result<_, _>>()?;
-    fn walk(parent: Option<Id>, depth: usize, kinds: &[(Id, String, Option<Id>)], models: &[(Id, String, Option<Id>)], out: &mut Vec<Node>) {
+    fn walk(
+        parent: Option<Id>,
+        depth: usize,
+        kinds: &[(Id, String, Option<Id>)],
+        models: &[(Id, String, Option<Id>)],
+        out: &mut Vec<Node>,
+    ) {
         if depth > 32 {
             return;
         }
@@ -847,7 +868,10 @@ fn equipment_report(conn: &Connection, p: &Period) -> Result<Value, ApiError> {
         }
     }
     let mut stock: HashMap<Want, i64> = HashMap::new();
-    for row in conn.prepare("SELECT type_id, SUM(quantity) FROM stock GROUP BY type_id")?.query_map([], |r| Ok((r.get::<_, Id>(0)?, r.get::<_, i64>(1)?)))? {
+    for row in conn
+        .prepare("SELECT type_id, SUM(quantity) FROM stock GROUP BY type_id")?
+        .query_map([], |r| Ok((r.get::<_, Id>(0)?, r.get::<_, i64>(1)?)))?
+    {
         let (t, q) = row?;
         for n in path(Want::Model(t)) {
             *stock.entry(n).or_default() += q;
@@ -990,7 +1014,8 @@ async fn equipment(_: Staff, church: Church, Query(q): Query<PeriodQuery>) -> Ap
 }
 
 async fn csv(_: Staff, church: Church, Query(q): Query<PeriodQuery>) -> Result<Response, ApiError> {
-    let (body, name) = with_recent(&church.conn(), &q, |conn, p| Ok((usage_csv(conn, p)?, format!("room-use-{}-to-{}.csv", p.from, p.to))))?;
+    let (body, name) =
+        with_recent(&church.conn(), &q, |conn, p| Ok((usage_csv(conn, p)?, format!("room-use-{}-to-{}.csv", p.from, p.to))))?;
     Ok((
         [
             (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
@@ -1160,10 +1185,13 @@ mod recording_tests {
         event(&conn, 1, today - Duration::days(3 * 365), "weekly");
         let from = today - Duration::days(28);
         let q = PeriodQuery { from: Some(from.to_string()), to: Some(today.to_string()) };
-        let (n, earliest): (i64, String) = with_recent(&conn, &q, |c, _| {
-            Ok(c.query_row("SELECT COUNT(*), MIN(start_at) FROM usage", [], |r| Ok((r.get(0)?, r.get(1)?)))?)
-        })
-        .unwrap();
+        let (n, earliest): (i64, String) =
+            with_recent(
+                &conn,
+                &q,
+                |c, _| Ok(c.query_row("SELECT COUNT(*), MIN(start_at) FROM usage", [], |r| Ok((r.get(0)?, r.get(1)?)))?),
+            )
+            .unwrap();
         assert!((4..=5).contains(&n), "{n}");
         assert!(earliest >= fmt_dt(from.and_time(NaiveTime::MIN)), "{earliest}");
         // And the report didn't keep it.

@@ -57,11 +57,7 @@ pub struct BusinessConfig {
 impl BusinessConfig {
     /// The template for a choice message with this purpose.
     fn choice_template(&self, purpose: &str) -> &str {
-        if purpose == "ask" {
-            &self.template_ask
-        } else {
-            &self.template_approval
-        }
+        if purpose == "ask" { &self.template_ask } else { &self.template_approval }
     }
 }
 
@@ -76,43 +72,26 @@ impl BusinessProvider {
     pub fn new(base: &str, cfg: BusinessConfig) -> BusinessProvider {
         let agent = |secs| {
             ureq::Agent::new_with_config(
-                ureq::Agent::config_builder()
-                    .timeout_global(Some(StdDuration::from_secs(secs)))
-                    .http_status_as_error(false)
-                    .build(),
+                ureq::Agent::config_builder().timeout_global(Some(StdDuration::from_secs(secs))).http_status_as_error(false).build(),
             )
         };
-        BusinessProvider {
-            base: base.trim().trim_end_matches('/').to_string(),
-            cfg,
-            agent: agent(60),
-            quick: agent(5),
-        }
+        BusinessProvider { base: base.trim().trim_end_matches('/').to_string(), cfg, agent: agent(60), quick: agent(5) }
     }
 
     fn url(&self, path: &str) -> String {
-        format!(
-            "{}/{}/{}{path}",
-            self.base, self.cfg.api_version, self.cfg.phone_number_id
-        )
+        format!("{}/{}/{}{path}", self.base, self.cfg.api_version, self.cfg.phone_number_id)
     }
 
     fn post_messages(&self, payload: &Value) -> Result<Value, SendError> {
         let resp = self
             .agent
             .post(&self.url("/messages"))
-            .header(
-                header::AUTHORIZATION.as_str(),
-                &format!("Bearer {}", self.cfg.access_token),
-            )
+            .header(header::AUTHORIZATION.as_str(), &format!("Bearer {}", self.cfg.access_token))
             .header(header::CONTENT_TYPE.as_str(), "application/json")
             .send(payload.to_string())
             .map_err(|e| SendError::Later(format!("Can't reach the WhatsApp Business API: {e}")))?;
         let status = resp.status().as_u16();
-        let bytes = resp
-            .into_body()
-            .read_to_vec()
-            .map_err(|e| SendError::Later(e.to_string()))?;
+        let bytes = resp.into_body().read_to_vec().map_err(|e| SendError::Later(e.to_string()))?;
         let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         if (200..=299).contains(&status) {
             return Ok(v);
@@ -122,52 +101,27 @@ impl BusinessProvider {
 
     /// The registered number, as Meta reports it.
     fn number_info(&self) -> Result<Value, String> {
-        let url = format!(
-            "{}?fields=display_phone_number,verified_name,quality_rating,code_verification_status,name_status",
-            self.url("")
-        );
+        let url = format!("{}?fields=display_phone_number,verified_name,quality_rating,code_verification_status,name_status", self.url(""));
         let resp = self
             .quick
             .get(&url)
-            .header(
-                header::AUTHORIZATION.as_str(),
-                &format!("Bearer {}", self.cfg.access_token),
-            )
+            .header(header::AUTHORIZATION.as_str(), &format!("Bearer {}", self.cfg.access_token))
             .call()
             .map_err(|e| format!("Can't reach the WhatsApp Business API: {e}"))?;
         let status = resp.status().as_u16();
         let bytes = resp.into_body().read_to_vec().map_err(|e| e.to_string())?;
         let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        if (200..=299).contains(&status) {
-            Ok(v)
-        } else {
-            Err(classify_error(status, &v).message().to_string())
-        }
+        if (200..=299).contains(&status) { Ok(v) } else { Err(classify_error(status, &v).message().to_string()) }
     }
 
     fn send_payload(&self, payload: Value, to_digits: &str) -> Result<Sent, SendError> {
         let v = self.post_messages(&payload)?;
-        let id = v["messages"]
-            .as_array()
-            .and_then(|m| m.first())
-            .and_then(|m| m["id"].as_str())
-            .unwrap_or_default()
-            .to_string();
+        let id = v["messages"].as_array().and_then(|m| m.first()).and_then(|m| m["id"].as_str()).unwrap_or_default().to_string();
         if id.is_empty() {
-            return Err(SendError::Later(
-                "the WhatsApp Business API didn't say what it sent".into(),
-            ));
+            return Err(SendError::Later("the WhatsApp Business API didn't say what it sent".into()));
         }
-        let chat = v["contacts"]
-            .as_array()
-            .and_then(|c| c.first())
-            .and_then(|c| c["wa_id"].as_str())
-            .unwrap_or(to_digits)
-            .to_string();
-        Ok(Sent {
-            message_id: id,
-            chat,
-        })
+        let chat = v["contacts"].as_array().and_then(|c| c.first()).and_then(|c| c["wa_id"].as_str()).unwrap_or(to_digits).to_string();
+        Ok(Sent { message_id: id, chat })
     }
 }
 
@@ -179,10 +133,7 @@ impl WhatsAppProvider for BusinessProvider {
     fn send(&self, msg: &Outgoing, _reference: &str, ctx: SendContext) -> Result<Sent, SendError> {
         let to = to_wa_id(&msg.to);
         if to.is_empty() {
-            return Err(SendError::Never(format!(
-                "\"{}\" isn't a phone number",
-                msg.to
-            )));
+            return Err(SendError::Never(format!("\"{}\" isn't a phone number", msg.to)));
         }
         let payload = match &msg.options {
             Some(options) if ctx.in_window => interactive_payload(&to, msg, options)?,
@@ -285,9 +236,7 @@ pub fn parse_button_id(s: &str) -> Option<(i64, usize)> {
 
 fn interactive_payload(to: &str, msg: &Outgoing, options: &[String]) -> Result<Value, SendError> {
     if options.len() > 3 {
-        return Err(SendError::Never(
-            "WhatsApp allows at most 3 reply buttons".into(),
-        ));
+        return Err(SendError::Never("WhatsApp allows at most 3 reply buttons".into()));
     }
     let buttons: Vec<Value> = options
         .iter()
@@ -307,12 +256,7 @@ fn interactive_payload(to: &str, msg: &Outgoing, options: &[String]) -> Result<V
     }))
 }
 
-fn template_choice_payload(
-    to: &str,
-    msg: &Outgoing,
-    options: &[String],
-    cfg: &BusinessConfig,
-) -> Value {
+fn template_choice_payload(to: &str, msg: &Outgoing, options: &[String], cfg: &BusinessConfig) -> Value {
     let mut components = vec![json!({
         "type": "body",
         "parameters": [{ "type": "text", "text": sanitize_param(&msg.body) }],
@@ -347,19 +291,10 @@ pub fn to_wa_id(phone: &str) -> String {
 /// Template parameters may not contain newlines, tabs or long space runs.
 /// Lines become one readable sentence-ish string.
 pub fn sanitize_param(s: &str) -> String {
-    let joined = s
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join(" — ");
+    let joined = s.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" — ");
     let collapsed = joined.split_whitespace().collect::<Vec<_>>().join(" ");
     let out = truncate_chars(&collapsed, 1000);
-    if out.is_empty() {
-        "RoomLog update".to_string()
-    } else {
-        out
-    }
+    if out.is_empty() { "RoomLog update".to_string() } else { out }
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -383,9 +318,7 @@ pub fn classify_error(status: u16, v: &Value) -> SendError {
     };
     let hint = match code {
         190 | 102 | 104 => " — check the access token under Settings → WhatsApp",
-        132_000..=132_999 => {
-            " — check the template name, language and approval in Meta's WhatsApp Manager"
-        }
+        132_000..=132_999 => " — check the template name, language and approval in Meta's WhatsApp Manager",
         131_030 => " — in a Meta test app, recipients must be added to the allowed list first",
         _ => "",
     };
@@ -408,11 +341,8 @@ pub fn verify_signature(app_secret: &str, headers: &HeaderMap, body: &[u8]) -> b
     if app_secret.is_empty() {
         return false;
     }
-    let Some(sig) = headers
-        .get("x-hub-signature-256")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("sha256="))
-        .and_then(from_hex)
+    let Some(sig) =
+        headers.get("x-hub-signature-256").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("sha256=")).and_then(from_hex)
     else {
         return false;
     };
@@ -434,18 +364,9 @@ fn from_hex(s: &str) -> Option<Vec<u8>> {
 #[derive(Debug, PartialEq)]
 pub enum Inbound {
     /// Any inbound message from a person: their 24-hour window is open.
-    InboundMessage {
-        from: String,
-        sender_name: String,
-        phone_number_id: String,
-    },
+    InboundMessage { from: String, sender_name: String, phone_number_id: String },
     /// A reply-button tap (interactive or template quick reply).
-    Choice {
-        payload: String,
-        from: String,
-        sender_name: String,
-        phone_number_id: String,
-    },
+    Choice { payload: String, from: String, sender_name: String, phone_number_id: String },
     /// A message we sent failed to be delivered.
     DeliveryFailed { message_id: String, error: String },
 }
@@ -464,10 +385,7 @@ pub fn parse_events(root: &Value) -> Vec<Inbound> {
         };
         for change in changes {
             let value = &change["value"];
-            let phone_number_id = value["metadata"]["phone_number_id"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string();
+            let phone_number_id = value["metadata"]["phone_number_id"].as_str().unwrap_or_default().to_string();
             let name_of = |wa_id: &str| -> String {
                 value["contacts"]
                     .as_array()
@@ -489,19 +407,12 @@ pub fn parse_events(root: &Value) -> Vec<Inbound> {
                         phone_number_id: phone_number_id.clone(),
                     });
                     let payload = match m["type"].as_str() {
-                        Some("interactive") => m["interactive"]["button_reply"]["id"]
-                            .as_str()
-                            .map(str::to_string),
+                        Some("interactive") => m["interactive"]["button_reply"]["id"].as_str().map(str::to_string),
                         Some("button") => m["button"]["payload"].as_str().map(str::to_string),
                         _ => None,
                     };
                     if let Some(payload) = payload {
-                        out.push(Inbound::Choice {
-                            payload,
-                            from,
-                            sender_name,
-                            phone_number_id: phone_number_id.clone(),
-                        });
+                        out.push(Inbound::Choice { payload, from, sender_name, phone_number_id: phone_number_id.clone() });
                     }
                 }
             }
@@ -509,17 +420,11 @@ pub fn parse_events(root: &Value) -> Vec<Inbound> {
                 for s in statuses {
                     if s["status"].as_str() == Some("failed") {
                         let err = s["errors"].as_array().and_then(|e| e.first());
-                        let title = err
-                            .and_then(|e| e["title"].as_str())
-                            .unwrap_or("delivery failed");
+                        let title = err.and_then(|e| e["title"].as_str()).unwrap_or("delivery failed");
                         let code = err.and_then(|e| e["code"].as_i64()).unwrap_or_default();
                         out.push(Inbound::DeliveryFailed {
                             message_id: s["id"].as_str().unwrap_or_default().to_string(),
-                            error: if code != 0 {
-                                format!("WhatsApp error {code}: {title}")
-                            } else {
-                                title.to_string()
-                            },
+                            error: if code != 0 { format!("WhatsApp error {code}: {title}") } else { title.to_string() },
                         });
                     }
                 }
@@ -577,36 +482,21 @@ mod tests {
 
     #[test]
     fn template_parameters_are_flattened() {
-        assert_eq!(
-            sanitize_param("Line one\n\nLine  two\tend"),
-            "Line one — Line two end"
-        );
+        assert_eq!(sanitize_param("Line one\n\nLine  two\tend"), "Line one — Line two end");
         assert_eq!(sanitize_param("  \n "), "RoomLog update");
     }
 
     #[test]
     fn errors_are_classified() {
         let window = json!({"error": {"code": 131047, "message": "Re-engagement message"}});
-        assert!(matches!(
-            classify_error(400, &window),
-            SendError::WindowClosed(_)
-        ));
+        assert!(matches!(classify_error(400, &window), SendError::WindowClosed(_)));
         let auth = json!({"error": {"code": 190, "message": "bad token"}});
         assert!(matches!(classify_error(401, &auth), SendError::Later(_)));
         let template = json!({"error": {"code": 132001, "message": "template does not exist"}});
-        assert!(matches!(
-            classify_error(400, &template),
-            SendError::Later(_)
-        ));
+        assert!(matches!(classify_error(400, &template), SendError::Later(_)));
         let bad_number = json!({"error": {"code": 131026, "message": "undeliverable"}});
-        assert!(matches!(
-            classify_error(400, &bad_number),
-            SendError::Never(_)
-        ));
-        assert!(matches!(
-            classify_error(500, &json!({})),
-            SendError::Later(_)
-        ));
+        assert!(matches!(classify_error(400, &bad_number), SendError::Never(_)));
+        assert!(matches!(classify_error(500, &json!({})), SendError::Later(_)));
     }
 
     #[test]
@@ -626,30 +516,21 @@ mod tests {
         assert_eq!(
             parse_events(&body),
             vec![
-                Inbound::InboundMessage {
-                    from: "447700900111".into(),
-                    sender_name: "Olive".into(),
-                    phone_number_id: "12345".into()
-                },
+                Inbound::InboundMessage { from: "447700900111".into(), sender_name: "Olive".into(), phone_number_id: "12345".into() },
                 Inbound::Choice {
                     payload: "outbox:7:0".into(),
                     from: "447700900111".into(),
                     sender_name: "Olive".into(),
                     phone_number_id: "12345".into()
                 },
-                Inbound::DeliveryFailed {
-                    message_id: "wamid.0".into(),
-                    error: "WhatsApp error 131026: Undeliverable".into()
-                },
+                Inbound::DeliveryFailed { message_id: "wamid.0".into(), error: "WhatsApp error 131026: Undeliverable".into() },
             ]
         );
         let template = json!({"entry": [{"changes": [{"value": {
             "metadata": {"phone_number_id": "1"},
             "messages": [{"from": "44", "type": "button", "button": {"payload": "outbox:9:1", "text": "Decline"}}]
         }}]}]});
-        assert!(
-            matches!(parse_events(&template)[1], Inbound::Choice { ref payload, .. } if payload == "outbox:9:1")
-        );
+        assert!(matches!(parse_events(&template)[1], Inbound::Choice { ref payload, .. } if payload == "outbox:9:1"));
     }
 
     #[test]
@@ -711,10 +592,7 @@ mod tests {
             mac.update(body);
             let sig: String = mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect();
             let mut headers = HeaderMap::new();
-            headers.insert(
-                "x-hub-signature-256",
-                format!("sha256={sig}").parse().unwrap(),
-            );
+            headers.insert("x-hub-signature-256", format!("sha256={sig}").parse().unwrap());
             headers
         };
         assert!(verify_signature("app-secret", &sign("app-secret"), body));

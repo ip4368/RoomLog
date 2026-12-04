@@ -136,23 +136,15 @@ async fn full_loan_workflow_with_negotiation() {
     let hall = c.ok("POST", "/api/rooms", Some(json!({"name": "Main Hall"}))).await["id"].as_i64().unwrap();
     let youth = c.ok("POST", "/api/rooms", Some(json!({"name": "Youth Room"}))).await["id"].as_i64().unwrap();
     let mic = c.ok("POST", "/api/equipment", Some(json!({"name": "SM58", "category": "Mics"}))).await["id"].as_i64().unwrap();
-    let fixed = c
-        .ok("POST", "/api/equipment", Some(json!({"name": "Installed projector", "lendable": false})))
-        .await["id"]
-        .as_i64()
-        .unwrap();
+    let fixed =
+        c.ok("POST", "/api/equipment", Some(json!({"name": "Installed projector", "lendable": false}))).await["id"].as_i64().unwrap();
     c.ok("PUT", "/api/stock", Some(json!({"room_id": hall, "type_id": mic, "quantity": 6}))).await;
     c.ok("PUT", "/api/stock", Some(json!({"room_id": youth, "type_id": mic, "quantity": 2}))).await;
     c.ok("PUT", "/api/stock", Some(json!({"room_id": hall, "type_id": fixed, "quantity": 1}))).await;
-    let group = c
-        .ok(
-            "POST",
-            "/api/groups",
-            Some(json!({"name": "Sunday Team", "contact_name": "Sam", "contact_phone": "0400"})),
-        )
-        .await["id"]
-        .as_i64()
-        .unwrap();
+    let group =
+        c.ok("POST", "/api/groups", Some(json!({"name": "Sunday Team", "contact_name": "Sam", "contact_phone": "0400"}))).await["id"]
+            .as_i64()
+            .unwrap();
     let sunday = next_sunday();
     let event = c
         .ok(
@@ -249,22 +241,14 @@ async fn full_loan_workflow_with_negotiation() {
 
     // A second organiser for the same weekend finds nothing left.
     let check = c
-        .ok(
-            "POST",
-            "/api/public/check",
-            Some(json!({"pickup_at": pickup, "return_at": ret, "items": [{"type_id": mic, "quantity": 1}]})),
-        )
+        .ok("POST", "/api/public/check", Some(json!({"pickup_at": pickup, "return_at": ret, "items": [{"type_id": mic, "quantity": 1}]})))
         .await;
     assert_eq!(check["items"][0]["available"], 0);
 
     // Cancelling releases both the equipment and the group's agreement.
     c.ok("POST", &format!("/api/public/requests/{token}/cancel"), None).await;
     let check = c
-        .ok(
-            "POST",
-            "/api/public/check",
-            Some(json!({"pickup_at": pickup, "return_at": ret, "items": [{"type_id": mic, "quantity": 4}]})),
-        )
+        .ok("POST", "/api/public/check", Some(json!({"pickup_at": pickup, "return_at": ret, "items": [{"type_id": mic, "quantity": 4}]})))
         .await;
     assert_eq!(check["items"][0]["available"], 3);
     let detail = c.ok("GET", &format!("/api/loans/{loan_id}"), None).await;
@@ -373,9 +357,8 @@ async fn staff_roles_are_enforced() {
             Some(json!({"username": "sound", "display_name": "Sam Sound", "roles": ["av"], "password": "sound-pass"})),
         )
         .await;
-    let (s, _) = admin
-        .call("POST", "/api/users", Some(json!({"username": "x", "display_name": "X", "roles": [], "password": "long-enough"})))
-        .await;
+    let (s, _) =
+        admin.call("POST", "/api/users", Some(json!({"username": "x", "display_name": "X", "roles": [], "password": "long-enough"}))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "an account needs a role");
 
     let mut av = admin.same_system();
@@ -409,13 +392,10 @@ async fn staff_roles_are_enforced() {
     assert_eq!(detail["loan"]["decided_by"], "Sam Sound");
 
     // Changing your own password keeps you logged in and the old password stops working.
-    let (s, _) = office
-        .call("POST", "/api/me/password", Some(json!({"current_password": "wrong", "new_password": "new-office-pass"})))
-        .await;
+    let (s, _) =
+        office.call("POST", "/api/me/password", Some(json!({"current_password": "wrong", "new_password": "new-office-pass"}))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
-    office
-        .ok("POST", "/api/me/password", Some(json!({"current_password": "office-pass", "new_password": "new-office-pass"})))
-        .await;
+    office.ok("POST", "/api/me/password", Some(json!({"current_password": "office-pass", "new_password": "new-office-pass"}))).await;
     office.ok("GET", "/api/me", None).await;
     let mut again = admin.same_system();
     let (s, _) = again.call("POST", "/api/login", Some(json!({"username": "office", "password": "office-pass"}))).await;
@@ -438,11 +418,7 @@ async fn staff_roles_are_enforced() {
     let me = admin.ok("GET", "/api/me", None).await;
     let admin_id = me["id"].as_i64().unwrap();
     let (s, _) = admin
-        .call(
-            "PUT",
-            &format!("/api/users/{admin_id}"),
-            Some(json!({"username": "admin", "display_name": "Admin", "roles": ["av"]})),
-        )
+        .call("PUT", &format!("/api/users/{admin_id}"), Some(json!({"username": "admin", "display_name": "Admin", "roles": ["av"]})))
         .await;
     assert_eq!(s, StatusCode::CONFLICT);
     let (s, _) = admin.call("DELETE", &format!("/api/users/{admin_id}"), None).await;
@@ -491,9 +467,7 @@ async fn room_booking_workflow() {
     let mic = admin.ok("POST", "/api/equipment", Some(json!({"name": "SM58", "category": "Mics"}))).await["id"].as_i64().unwrap();
     admin.ok("PUT", "/api/stock", Some(json!({"room_id": hall, "type_id": mic, "quantity": 4}))).await;
     for (u, n, r) in [("office", "Olive Office", "bookings"), ("sound", "Sam Sound", "av")] {
-        admin
-            .ok("POST", "/api/users", Some(json!({"username": u, "display_name": n, "roles": [r], "password": "password1"})))
-            .await;
+        admin.ok("POST", "/api/users", Some(json!({"username": u, "display_name": n, "roles": [r], "password": "password1"}))).await;
     }
     let mut office = admin.same_system();
     office.login("office", "password1").await;
@@ -532,9 +506,8 @@ async fn room_booking_workflow() {
         b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         b
     };
-    let (s, _) = public
-        .call("POST", "/api/public/bookings", Some(request(store, "X", at(tuesday, "19:00"), at(tuesday, "21:00"), json!({}))))
-        .await;
+    let (s, _) =
+        public.call("POST", "/api/public/bookings", Some(request(store, "X", at(tuesday, "19:00"), at(tuesday, "21:00"), json!({})))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "store room isn't bookable");
     let (s, _) = public
         .call(
@@ -589,7 +562,11 @@ async fn room_booking_workflow() {
     let (s, _) = av.call("POST", &format!("/api/bookings/{choir_id}/approve"), Some(json!({}))).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
     let approved = office
-        .ok("POST", &format!("/api/bookings/{choir_id}/approve"), Some(json!({"create_group": true, "contact_agreed": true, "message": "See you then"})))
+        .ok(
+            "POST",
+            &format!("/api/bookings/{choir_id}/approve"),
+            Some(json!({"create_group": true, "contact_agreed": true, "message": "See you then"})),
+        )
         .await;
     let choir_event = approved["event_id"].as_i64().unwrap();
     let detail = office.ok("GET", &format!("/api/bookings/{choir_id}"), None).await;
@@ -640,8 +617,13 @@ async fn room_booking_workflow() {
         .ok(
             "POST",
             "/api/bookings",
-            Some(request(hall, "Youth band", at(week3, "20:00"), at(week3, "21:30"),
-                         json!({"recurrence": "weekly", "until": (week3 + Duration::days(14)).to_string()}))),
+            Some(request(
+                hall,
+                "Youth band",
+                at(week3, "20:00"),
+                at(week3, "21:30"),
+                json!({"recurrence": "weekly", "until": (week3 + Duration::days(14)).to_string()}),
+            )),
         )
         .await;
     let band_id = office.ok("GET", "/api/bookings?status=pending", None).await[0]["id"].as_i64().unwrap();
@@ -691,8 +673,13 @@ async fn room_booking_workflow() {
         .ok(
             "POST",
             "/api/bookings",
-            Some(request(hall, "Wedding", at(saturday, "10:00"), at(saturday, "16:00"),
-                         json!({"needs": [{"type_id": mic, "quantity": 4}]}))),
+            Some(request(
+                hall,
+                "Wedding",
+                at(saturday, "10:00"),
+                at(saturday, "16:00"),
+                json!({"needs": [{"type_id": mic, "quantity": 4}]}),
+            )),
         )
         .await;
     let pending = office.ok("GET", "/api/bookings?status=pending", None).await;
@@ -859,11 +846,16 @@ async fn equipment_kinds_workflow() {
     let (s, _) = c.call("DELETE", &format!("/api/kinds/{wired}"), None).await;
     assert_eq!(s, StatusCode::CONFLICT, "still has models");
     let spare = id(c.ok("POST", "/api/kinds", Some(json!({"name": "Spare", "parent_id": mics}))).await);
-    c.ok("PUT", &format!("/api/events/{event}"), Some(json!({
-        "title": "Service", "room_id": hall, "group_id": null,
-        "start_date": sunday.to_string(), "start_time": "09:00", "duration_minutes": 180,
-        "recurrence": "weekly", "needs": [{"kind_id": spare, "quantity": 0}, {"kind_id": vocal, "quantity": 1}]
-    }))).await;
+    c.ok(
+        "PUT",
+        &format!("/api/events/{event}"),
+        Some(json!({
+            "title": "Service", "room_id": hall, "group_id": null,
+            "start_date": sunday.to_string(), "start_time": "09:00", "duration_minutes": 180,
+            "recurrence": "weekly", "needs": [{"kind_id": spare, "quantity": 0}, {"kind_id": vocal, "quantity": 1}]
+        })),
+    )
+    .await;
     c.ok("DELETE", &format!("/api/kinds/{spare}"), None).await;
 
     // Booking needs must fit the room together, at every level of the tree.
@@ -878,11 +870,19 @@ async fn equipment_kinds_workflow() {
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
     assert!(v["error"].as_str().unwrap().contains("only has 5"), "{v}");
     let (s, _) = c
-        .call("POST", "/api/public/bookings/check", Some(booking(json!([{"kind_id": vocal, "quantity": 2}, {"type_id": e835, "quantity": 2}]))))
+        .call(
+            "POST",
+            "/api/public/bookings/check",
+            Some(booking(json!([{"kind_id": vocal, "quantity": 2}, {"type_id": e835, "quantity": 2}]))),
+        )
         .await;
     assert_eq!(s, StatusCode::OK);
     let (s, _) = c
-        .call("POST", "/api/public/bookings/check", Some(booking(json!([{"kind_id": vocal, "quantity": 4}, {"type_id": e835, "quantity": 2}]))))
+        .call(
+            "POST",
+            "/api/public/bookings/check",
+            Some(booking(json!([{"kind_id": vocal, "quantity": 4}, {"type_id": e835, "quantity": 2}]))),
+        )
         .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "4 any + 2 e835 is more than the 5 vocal mics");
 }
@@ -909,7 +909,8 @@ async fn staff_choose_which_models_go_out() {
     let (pickup, ret) = (at(sunday + Duration::days(2), "10:00"), at(sunday + Duration::days(3), "10:00"));
 
     // The public can't ask for a kind with nothing lendable under it; staff can.
-    let request = |items: Value| json!({"organiser_name": "Pat", "email": "p@example.org", "pickup_at": pickup, "return_at": ret, "items": items});
+    let request =
+        |items: Value| json!({"organiser_name": "Pat", "email": "p@example.org", "pickup_at": pickup, "return_at": ret, "items": items});
     let (s, v) = c.call("POST", "/api/public/check", Some(request(json!([{"kind_id": ceiling, "quantity": 1}])))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
     assert!(v["error"].as_str().unwrap().contains("Ceiling mic"), "{v}");
@@ -1253,7 +1254,8 @@ async fn admins_can_export_a_working_copy() {
     let resp = c.app.clone().oneshot(export(json!({"password": "wrong"}))).await.unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     for without_passwords in [false, true] {
-        let resp = c.app.clone().oneshot(export(json!({"password": "correct horse", "without_passwords": without_passwords}))).await.unwrap();
+        let resp =
+            c.app.clone().oneshot(export(json!({"password": "correct horse", "without_passwords": without_passwords}))).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(resp.headers()[header::CONTENT_DISPOSITION].to_str().unwrap().starts_with("attachment; filename=\"roomlog-"));
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
@@ -1280,7 +1282,12 @@ async fn admins_can_export_a_working_copy() {
     assert!(log.contains("church data downloaded") && log.contains("without staff passwords"), "{log}");
 
     // Only admins.
-    c.ok("POST", "/api/users", Some(json!({"username": "av", "display_name": "AV", "password": "long enough", "roles": ["av"], "active": true}))).await;
+    c.ok(
+        "POST",
+        "/api/users",
+        Some(json!({"username": "av", "display_name": "AV", "password": "long enough", "roles": ["av"], "active": true})),
+    )
+    .await;
     let mut av = c.same_system();
     av.login("av", "long enough").await;
     assert_eq!(av.call("POST", "/api/export", Some(json!({"password": "long enough"}))).await.0, StatusCode::FORBIDDEN);
@@ -1323,7 +1330,11 @@ async fn people_can_download_what_is_held_about_them() {
     let booking_id = office.ok("GET", "/api/bookings", None).await[0]["id"].as_i64().unwrap();
     office.ok("PATCH", &format!("/api/bookings/{booking_id}"), Some(json!({"admin_notes": "Staff-only remark"}))).await;
     office
-        .ok("POST", &format!("/api/bookings/{booking_id}/status"), Some(json!({"status": "declined", "message": "Sorry, the hall is being painted"})))
+        .ok(
+            "POST",
+            &format!("/api/bookings/{booking_id}/status"),
+            Some(json!({"status": "declined", "message": "Sorry, the hall is being painted"})),
+        )
         .await;
 
     let (s, h, file) = public.call_with("GET", &format!("/api/public/bookings/{booking}/data"), None, &[]).await;
@@ -1433,10 +1444,17 @@ async fn organisers_correct_and_delete_their_details_and_admins_pause_them() {
     let (st, _) = public.call("PUT", &format!("{base}/contact"), Some(json!({"organiser_name": "Casey", "email": "", "phone": ""}))).await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "still needs a way to reach them");
     public
-        .ok("PUT", &format!("{base}/contact"), Some(json!({"organiser_name": "Casey Jones", "organisation": "Choir", "phone": "07700 900123"})))
+        .ok(
+            "PUT",
+            &format!("{base}/contact"),
+            Some(json!({"organiser_name": "Casey Jones", "organisation": "Choir", "phone": "07700 900123"})),
+        )
         .await;
     let b = staff_view(&office.ok("GET", &format!("/api/bookings/{id}"), None).await);
-    assert_eq!((b["organiser_name"].as_str(), b["email"].as_str(), b["phone"].as_str()), (Some("Casey Jones"), Some(""), Some("07700 900123")));
+    assert_eq!(
+        (b["organiser_name"].as_str(), b["email"].as_str(), b["phone"].as_str()),
+        (Some("Casey Jones"), Some(""), Some("07700 900123"))
+    );
 
     // Paused by an admin, as the organiser asked: staff see the request but not who it's from,
     // and can't decide it.
@@ -1544,7 +1562,9 @@ async fn privacy_notice_settings_and_public_names() {
     // The notice RoomLog writes, from the church's settings.
     let p = admin.ok("GET", "/api/settings/data-protection", None).await;
     assert_eq!((p["retention_months"].as_i64(), p["contact_email"].as_str()), (Some(12), Some("")));
-    for (field, value) in [("retention_months", json!(0)), ("retention_months", json!(73)), ("audit_months", json!(3)), ("contact_email", json!("nope"))] {
+    for (field, value) in
+        [("retention_months", json!(0)), ("retention_months", json!(73)), ("audit_months", json!(3)), ("contact_email", json!("nope"))]
+    {
         let mut b = p.clone();
         b[field] = value;
         assert_eq!(admin.call("PUT", "/api/settings/data-protection", Some(b)).await.0, StatusCode::BAD_REQUEST, "{field}");
@@ -1680,7 +1700,8 @@ async fn two_factor_sign_in_devices_and_the_activity_log() {
     // The activity log has it all, with shortened addresses and nobody's details; admins only.
     let log = admin.ok("GET", "/api/audit", None).await;
     let actions: Vec<&str> = log.as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap()).collect();
-    for a in ["login", "login failed", "logout", "two-factor sign-in on", "account created", "account changed", "logged out other devices"] {
+    for a in ["login", "login failed", "logout", "two-factor sign-in on", "account created", "account changed", "logged out other devices"]
+    {
         assert!(actions.contains(&a), "{a} in {actions:?}");
     }
     assert!(log.to_string().contains("two-factor sign-in turned off"));
@@ -1830,13 +1851,21 @@ async fn admins_answer_data_requests_for_people_without_a_link() {
     let mut public = admin.same_system();
     let day = next_sunday() + Duration::days(2);
     public
-        .ok("POST", "/api/public/bookings", Some(json!({"room_id": hall, "title": "Choir", "organiser_name": "Sam Jones",
-            "email": "sam@example.org", "phone": "07700 900123", "start_at": at(day, "10:00"), "end_at": at(day, "11:00")})))
+        .ok(
+            "POST",
+            "/api/public/bookings",
+            Some(json!({"room_id": hall, "title": "Choir", "organiser_name": "Sam Jones",
+            "email": "sam@example.org", "phone": "07700 900123", "start_at": at(day, "10:00"), "end_at": at(day, "11:00")})),
+        )
         .await;
     public
-        .ok("POST", "/api/public/requests", Some(json!({"organiser_name": "Sam Jones", "phone": "+44 7700 900123", "event_name": "Camp",
+        .ok(
+            "POST",
+            "/api/public/requests",
+            Some(json!({"organiser_name": "Sam Jones", "phone": "+44 7700 900123", "event_name": "Camp",
             "pickup_at": at(day + Duration::days(1), "10:00"), "return_at": at(day + Duration::days(2), "10:00"),
-            "items": [{"type_id": mic, "quantity": 1}]})))
+            "items": [{"type_id": mic, "quantity": 1}]})),
+        )
         .await;
     admin.ok("POST", "/api/groups", Some(json!({"name": "Youth", "contact_name": "Sam Jones", "contact_email": "SAM@example.org"}))).await;
     admin.ok("PATCH", "/api/bookings/1", Some(json!({"admin_notes": "Sam asked for the piano"}))).await;
@@ -1894,17 +1923,31 @@ async fn staff_see_contact_details_only_for_their_role() {
     let (mut office, mut sound) = (admin.same_system(), admin.same_system());
     office.login("office", "password1").await;
     sound.login("sound", "password1").await;
-    let g = admin.ok("POST", "/api/groups", Some(json!({"name": "Youth", "contact_name": "Sam", "contact_phone": "0700 111", "contact_email": "sam@example.org"}))).await;
+    let g = admin
+        .ok(
+            "POST",
+            "/api/groups",
+            Some(json!({"name": "Youth", "contact_name": "Sam", "contact_phone": "0700 111", "contact_email": "sam@example.org"})),
+        )
+        .await;
     let mut public = admin.same_system();
     let day = next_sunday() + Duration::days(2);
     public
-        .ok("POST", "/api/public/bookings", Some(json!({"room_id": hall, "title": "Talk", "organiser_name": "Kim", "organisation": "Club",
-            "email": "kim@example.org", "start_at": at(day, "10:00"), "end_at": at(day, "11:00")})))
+        .ok(
+            "POST",
+            "/api/public/bookings",
+            Some(json!({"room_id": hall, "title": "Talk", "organiser_name": "Kim", "organisation": "Club",
+            "email": "kim@example.org", "start_at": at(day, "10:00"), "end_at": at(day, "11:00")})),
+        )
         .await;
     public
-        .ok("POST", "/api/public/requests", Some(json!({"organiser_name": "Pat", "email": "pat@example.org", "event_name": "Camp",
+        .ok(
+            "POST",
+            "/api/public/requests",
+            Some(json!({"organiser_name": "Pat", "email": "pat@example.org", "event_name": "Camp",
             "pickup_at": at(day + Duration::days(1), "10:00"), "return_at": at(day + Duration::days(2), "10:00"),
-            "items": [{"type_id": mic, "quantity": 1}]})))
+            "items": [{"type_id": mic, "quantity": 1}]})),
+        )
         .await;
 
     // Room bookings: the office sees how to reach the organiser; the AV team sees who it is.
@@ -2004,7 +2047,9 @@ async fn staff_manage_their_own_account() {
     admin.login_admin().await;
     let room = admin.ok("POST", "/api/rooms", Some(json!({"name": "Hall"}))).await["id"].as_i64().unwrap();
     for (u, n) in [("olive", "Olive Office"), ("sam", "Sam Sound")] {
-        admin.ok("POST", "/api/users", Some(json!({"username": u, "display_name": n, "roles": ["bookings"], "password": "password1"}))).await;
+        admin
+            .ok("POST", "/api/users", Some(json!({"username": u, "display_name": n, "roles": ["bookings"], "password": "password1"})))
+            .await;
     }
     let mut olive = admin.same_system();
     olive.login("olive", "password1").await;
@@ -2034,7 +2079,10 @@ async fn staff_manage_their_own_account() {
     assert_eq!(olive.call("POST", "/api/me/delete", Some(json!({"password": "wrong"}))).await.0, StatusCode::BAD_REQUEST);
     olive.ok("POST", "/api/me/delete", Some(json!({"password": "password1"}))).await;
     assert_eq!(olive.call("GET", "/api/me", None).await.0, StatusCode::UNAUTHORIZED);
-    assert_eq!(olive.call("POST", "/api/login", Some(json!({"username": "olive", "password": "password1"}))).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        olive.call("POST", "/api/login", Some(json!({"username": "olive", "password": "password1"}))).await.0,
+        StatusCode::UNAUTHORIZED
+    );
     let b = admin.ok("GET", &format!("/api/bookings/{id}"), None).await;
     assert_eq!(b["booking"]["decided_by"], "Former staff member", "her name goes from what she decided");
     assert!(!admin.ok("GET", "/api/users", None).await.to_string().contains("olive"));
@@ -2122,9 +2170,7 @@ async fn calendar_shows_events_pending_requests_and_clashes() {
         .unwrap();
     // Staff cancel next week's service; it stays on the calendar, marked.
     let next = sunday + Duration::days(7);
-    admin
-        .ok("POST", "/api/overrides", Some(json!({"event_id": service, "occurrence_start": at(next, "09:00"), "note": "Away day"})))
-        .await;
+    admin.ok("POST", "/api/overrides", Some(json!({"event_id": service, "occurrence_start": at(next, "09:00"), "note": "Away day"}))).await;
 
     let mut public = admin.same_system();
     let request = |room: i64, title: &str, start: String, end: String| {
@@ -2238,10 +2284,8 @@ mod whatsapp_flows {
             let fake = FakeHelper::default();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
-            let router = axum::Router::new()
-                .route("/send/text", post(fake_send))
-                .route("/send/poll", post(fake_send))
-                .with_state(fake.clone());
+            let router =
+                axum::Router::new().route("/send/text", post(fake_send)).route("/send/poll", post(fake_send)).with_state(fake.clone());
             tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
             let conn = db::open(":memory:").unwrap();
@@ -2525,9 +2569,7 @@ mod whatsapp_flows {
             )
             .await;
         let mut public = sys.admin.same_system();
-        let request = |title: &str, start: String, end: String| {
-            json!({"room_id": hall, "title": title, "organiser_name": "Casey", "email": "c@example.org", "start_at": start, "end_at": end})
-        };
+        let request = |title: &str, start: String, end: String| json!({"room_id": hall, "title": title, "organiser_name": "Casey", "email": "c@example.org", "start_at": start, "end_at": end});
         // Clashes: a message to decide in RoomLog, but no poll.
         public.ok("POST", "/api/public/bookings", Some(request("Clash", at(sunday, "10:00"), at(sunday, "11:00")))).await;
         let sent = sys.deliver().await;
@@ -2539,8 +2581,12 @@ mod whatsapp_flows {
         let poll_id = polls(&sent)[0]["id"].as_str().unwrap().to_string();
         // Olive moves to the AV team before voting.
         sys.admin
-            .ok("PUT", &format!("/api/users/{office}"), Some(json!({"username": "office", "display_name": "Olive Office",
-                                                                     "roles": ["av"], "phone": "+447700900111", "whatsapp": true})))
+            .ok(
+                "PUT",
+                &format!("/api/users/{office}"),
+                Some(json!({"username": "office", "display_name": "Olive Office",
+                                                                     "roles": ["av"], "phone": "+447700900111", "whatsapp": true})),
+            )
             .await;
         sys.vote(&poll_id, "Approve").await;
         assert_eq!(sys.admin.ok("GET", "/api/bookings/2", None).await["booking"]["status"], "pending");
@@ -2693,9 +2739,7 @@ mod whatsapp_flows {
         // No Business credentials either: Meta webhooks have nowhere to go.
         let (s, _) = c.call("POST", "/api/whatsapp/business/events", Some(json!({"object": "whatsapp_business_account"}))).await;
         assert_eq!(s, StatusCode::NOT_FOUND);
-        let (s, _) = c
-            .call("GET", "/api/whatsapp/business/events?hub.mode=subscribe&hub.verify_token=x&hub.challenge=42", None)
-            .await;
+        let (s, _) = c.call("GET", "/api/whatsapp/business/events?hub.mode=subscribe&hub.verify_token=x&hub.challenge=42", None).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED);
         // Choosing the unofficial helper explicitly is refused without one…
         let (s, v) = c
@@ -2756,10 +2800,7 @@ mod whatsapp_flows {
             Json(mut body): Json<Value>,
         ) -> (StatusCode, Json<Value>) {
             if *f.reject_freeform.lock().unwrap() && body["type"] != "template" {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": { "code": 131047, "message": "Re-engagement message" } })),
-                );
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": { "code": 131047, "message": "Re-engagement message" } })));
             }
             let mut sent = f.sent.lock().unwrap();
             let id = format!("wamid.{}", sent.len() + 1);
@@ -2769,9 +2810,7 @@ mod whatsapp_flows {
         }
 
         async fn fake_phone(Path((_v, _p)): Path<(String, String)>) -> Json<Value> {
-            Json(
-                json!({ "display_phone_number": "+44 7700 900000", "verified_name": "Grace Church", "quality_rating": "GREEN" }),
-            )
+            Json(json!({ "display_phone_number": "+44 7700 900000", "verified_name": "Grace Church", "quality_rating": "GREEN" }))
         }
 
         struct BizSystem {
@@ -2793,17 +2832,11 @@ mod whatsapp_flows {
                 tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
                 let conn = db::open(":memory:").unwrap();
-                auth::create_user(&conn, "admin", "Admin", "correct horse", &[Role::Admin])
-                    .unwrap();
+                auth::create_user(&conn, "admin", "Admin", "correct horse", &[Role::Admin]).unwrap();
                 let db = Arc::new(ChurchDb::new("", conn));
                 let providers = Arc::new(Providers::new(None, base));
-                let state = api::AppState::with_store(Store::Single(db.clone()), false)
-                    .with_whatsapp_providers(providers.clone());
-                let mut admin = Client {
-                    app: app(state),
-                    cookie: None,
-                    host: None,
-                };
+                let state = api::AppState::with_store(Store::Single(db.clone()), false).with_whatsapp_providers(providers.clone());
+                let mut admin = Client { app: app(state), cookie: None, host: None };
                 admin.login_admin().await;
                 let saved = admin
                     .ok(
@@ -2818,20 +2851,13 @@ mod whatsapp_flows {
                 // Secrets come back only as "set", never as values.
                 assert_eq!(saved["business_access_token_set"], true);
                 assert!(saved.get("business_access_token").is_none(), "{saved}");
-                BizSystem {
-                    admin,
-                    db,
-                    providers,
-                    fake,
-                }
+                BizSystem { admin, db, providers, fake }
             }
 
             async fn deliver(&self) -> Vec<Value> {
                 let before = self.fake.sent.lock().unwrap().len();
                 let (db, providers) = (self.db.clone(), self.providers.clone());
-                tokio::task::spawn_blocking(move || whatsapp::send_due(&db, &providers))
-                    .await
-                    .unwrap();
+                tokio::task::spawn_blocking(move || whatsapp::send_due(&db, &providers)).await.unwrap();
                 self.fake.sent.lock().unwrap()[before..].to_vec()
             }
 
@@ -2839,22 +2865,10 @@ mod whatsapp_flows {
             async fn meta(&mut self, ev: Value, secret: &str) -> StatusCode {
                 let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
                 mac.update(ev.to_string().as_bytes());
-                let sig: String = mac
-                    .finalize()
-                    .into_bytes()
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect();
+                let sig: String = mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect();
                 let sig = format!("sha256={sig}");
                 let mut anon = self.admin.same_system();
-                let (s, _, _) = anon
-                    .call_with(
-                        "POST",
-                        "/api/whatsapp/business/events",
-                        Some(ev),
-                        &[("x-hub-signature-256", &sig)],
-                    )
-                    .await;
+                let (s, _, _) = anon.call_with("POST", "/api/whatsapp/business/events", Some(ev), &[("x-hub-signature-256", &sig)]).await;
                 s
             }
 
@@ -2877,9 +2891,8 @@ mod whatsapp_flows {
                 .call("GET", "/api/whatsapp/business/events?hub.mode=subscribe&hub.verify_token=verify-me-please&hub.challenge=42", None)
                 .await;
             assert_eq!(s, StatusCode::OK);
-            let (s, _) = anon
-                .call("GET", "/api/whatsapp/business/events?hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=42", None)
-                .await;
+            let (s, _) =
+                anon.call("GET", "/api/whatsapp/business/events?hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=42", None).await;
             assert_eq!(s, StatusCode::UNAUTHORIZED);
 
             let o = sys.admin.ok("GET", "/api/whatsapp", None).await;
@@ -2894,12 +2907,7 @@ mod whatsapp_flows {
                                 "password": "password1", "phone": "+447700900111", "whatsapp": true})),
                 )
                 .await;
-            let hall = sys
-                .admin
-                .ok("POST", "/api/rooms", Some(json!({"name": "Main Hall"})))
-                .await["id"]
-                .as_i64()
-                .unwrap();
+            let hall = sys.admin.ok("POST", "/api/rooms", Some(json!({"name": "Main Hall"}))).await["id"].as_i64().unwrap();
             let tuesday = next_sunday() + chrono::Duration::days(2);
             let mut public = sys.admin.same_system();
             public
@@ -2915,45 +2923,21 @@ mod whatsapp_flows {
             // templates: a notification, then an approval with quick replies.
             let sent = sys.deliver().await;
             assert_eq!(sent.len(), 2, "{sent:?}");
-            assert!(
-                sent.iter()
-                    .all(|m| m["type"] == "template" && m["to"] == "447700900111"),
-                "{sent:?}"
-            );
+            assert!(sent.iter().all(|m| m["type"] == "template" && m["to"] == "447700900111"), "{sent:?}");
             assert_eq!(sent[0]["template"]["name"], "roomlog_notification");
-            assert!(
-                sent[0]["template"]["components"][0]["parameters"][0]["text"]
-                    .as_str()
-                    .unwrap()
-                    .contains("Choir practice")
-            );
+            assert!(sent[0]["template"]["components"][0]["parameters"][0]["text"].as_str().unwrap().contains("Choir practice"));
             assert_eq!(sent[1]["template"]["name"], "roomlog_approval_request");
             let buttons = sent[1]["template"]["components"].as_array().unwrap();
             assert_eq!(buttons[1]["parameters"][0]["payload"], "outbox:2:0");
             assert_eq!(buttons[2]["parameters"][0]["payload"], "outbox:2:1");
 
             // A badly signed tap is ignored, and so is one from another number.
-            assert_eq!(
-                sys.meta(sys.tap("outbox:2:0", "447700900111"), "not-the-secret")
-                    .await,
-                StatusCode::UNAUTHORIZED
-            );
-            assert_eq!(
-                sys.meta(sys.tap("outbox:2:0", "447700900222"), APP_SECRET)
-                    .await,
-                StatusCode::OK
-            );
-            assert_eq!(
-                sys.admin.ok("GET", "/api/bookings/1", None).await["booking"]["status"],
-                "pending"
-            );
+            assert_eq!(sys.meta(sys.tap("outbox:2:0", "447700900111"), "not-the-secret").await, StatusCode::UNAUTHORIZED);
+            assert_eq!(sys.meta(sys.tap("outbox:2:0", "447700900222"), APP_SECRET).await, StatusCode::OK);
+            assert_eq!(sys.admin.ok("GET", "/api/bookings/1", None).await["booking"]["status"], "pending");
 
             // Olive's own tap approves, exactly as an unofficial poll vote does.
-            assert_eq!(
-                sys.meta(sys.tap("outbox:2:0", "447700900111"), APP_SECRET)
-                    .await,
-                StatusCode::OK
-            );
+            assert_eq!(sys.meta(sys.tap("outbox:2:0", "447700900111"), APP_SECRET).await, StatusCode::OK);
             let b = sys.admin.ok("GET", "/api/bookings/1", None).await;
             assert_eq!(b["booking"]["status"], "approved");
             assert_eq!(b["booking"]["decided_by"], "Olive Office (WhatsApp)");
@@ -2963,28 +2947,12 @@ mod whatsapp_flows {
             // template again.
             let sent = sys.deliver().await;
             assert_eq!(sent.len(), 2, "{sent:?}");
-            let to_olive = sent
-                .iter()
-                .filter(|m| m["to"] == "447700900111")
-                .collect::<Vec<_>>();
-            let to_casey = sent
-                .iter()
-                .filter(|m| m["to"] == "447700900999")
-                .collect::<Vec<_>>();
+            let to_olive = sent.iter().filter(|m| m["to"] == "447700900111").collect::<Vec<_>>();
+            let to_casey = sent.iter().filter(|m| m["to"] == "447700900999").collect::<Vec<_>>();
             assert_eq!(to_olive[0]["type"], "text");
-            assert!(
-                to_olive[0]["text"]["body"]
-                    .as_str()
-                    .unwrap()
-                    .starts_with("✅ Approved booking #1")
-            );
+            assert!(to_olive[0]["text"]["body"].as_str().unwrap().starts_with("✅ Approved booking #1"));
             assert_eq!(to_casey[0]["type"], "template");
-            assert!(
-                to_casey[0]["template"]["components"][0]["parameters"][0]["text"]
-                    .as_str()
-                    .unwrap()
-                    .contains("is approved")
-            );
+            assert!(to_casey[0]["template"]["components"][0]["parameters"][0]["text"].as_str().unwrap().contains("is approved"));
 
             // Inside the window, a new request's approval arrives as reply
             // buttons on a free-form interactive message, not a template.
@@ -2998,26 +2966,13 @@ mod whatsapp_flows {
                 )
                 .await;
             let sent = sys.deliver().await;
-            let interactive = sent
-                .iter()
-                .find(|m| m["type"] == "interactive")
-                .expect("reply buttons in-window");
-            assert_eq!(
-                interactive["interactive"]["action"]["buttons"][0]["reply"]["title"],
-                "Approve"
-            );
-            assert!(
-                interactive["interactive"]["action"]["buttons"][0]["reply"]["id"]
-                    .as_str()
-                    .unwrap()
-                    .starts_with("outbox:")
-            );
+            let interactive = sent.iter().find(|m| m["type"] == "interactive").expect("reply buttons in-window");
+            assert_eq!(interactive["interactive"]["action"]["buttons"][0]["reply"]["title"], "Approve");
+            assert!(interactive["interactive"]["action"]["buttons"][0]["reply"]["id"].as_str().unwrap().starts_with("outbox:"));
 
             // If Meta says the window RoomLog believed in is closed (131047),
             // the window is forgotten and the retry uses a template.
-            sys.admin
-                .ok("PUT", "/api/me/whatsapp", Some(json!({"phone": "+447700900111", "whatsapp": true})))
-                .await;
+            sys.admin.ok("PUT", "/api/me/whatsapp", Some(json!({"phone": "+447700900111", "whatsapp": true}))).await;
             *sys.fake.reject_freeform.lock().unwrap() = true;
             sys.admin.ok("POST", "/api/whatsapp/test", None).await;
             assert!(sys.deliver().await.is_empty(), "the free-form test was refused");
@@ -3091,9 +3046,7 @@ mod whatsapp_flows {
             let fake = FakeBusiness::default();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
-            let router = axum::Router::new()
-                .route("/{version}/{phone}/messages", post(fake_messages))
-                .with_state(fake.clone());
+            let router = axum::Router::new().route("/{version}/{phone}/messages", post(fake_messages)).with_state(fake.clone());
             tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
             let providers = Arc::new(Providers::new(None, base));
 
@@ -3118,11 +3071,7 @@ mod whatsapp_flows {
                                 "password": "password1", "phone": "+447700900111", "whatsapp": true})),
                 )
                 .await;
-            let hall = grace
-                .ok("POST", "/api/rooms", Some(json!({"name": "Main Hall"})))
-                .await["id"]
-                .as_i64()
-                .unwrap();
+            let hall = grace.ok("POST", "/api/rooms", Some(json!({"name": "Main Hall"}))).await["id"].as_i64().unwrap();
             let tuesday = next_sunday() + chrono::Duration::days(2);
             let mut public = grace.same_system();
             public
@@ -3146,16 +3095,12 @@ mod whatsapp_flows {
 
             let sent = fake.sent.lock().unwrap().clone();
             assert_eq!(sent.len(), 2, "{sent:?}");
-            assert!(
-                sent.iter().all(|m| m["_phone_id"] == PHONE_ID),
-                "sent through Grace's own number: {sent:?}"
-            );
+            assert!(sent.iter().all(|m| m["_phone_id"] == PHONE_ID), "sent through Grace's own number: {sent:?}");
             for db in store.all_churches() {
                 let conn = db.conn();
                 let (name, queued): (String, i64) = (
                     crate::db::get_settings(&conn).unwrap().church_name,
-                    conn.query_row("SELECT COUNT(*) FROM whatsapp_outbox", [], |r| r.get(0))
-                        .unwrap(),
+                    conn.query_row("SELECT COUNT(*) FROM whatsapp_outbox", [], |r| r.get(0)).unwrap(),
                 );
                 if name == "Hope Chapel" {
                     assert_eq!(queued, 0, "Hope never opted in");
@@ -3184,9 +3129,15 @@ async fn bookings_remember_why_they_were_declined() {
     c.login_admin().await;
     let hall = c.ok("POST", "/api/rooms", Some(json!({"name": "Hall"}))).await["id"].as_i64().unwrap();
     let sunday = next_sunday();
-    c.ok("POST", "/api/events", Some(json!({"title": "Service", "room_id": hall, "group_id": null,
-        "start_date": sunday.to_string(), "start_time": "09:00", "duration_minutes": 180, "recurrence": "weekly"}))).await;
-    let book = |title: &str, s: String, e: String| json!({"room_id": hall, "title": title, "organiser_name": "Casey", "start_at": s, "end_at": e});
+    c.ok(
+        "POST",
+        "/api/events",
+        Some(json!({"title": "Service", "room_id": hall, "group_id": null,
+        "start_date": sunday.to_string(), "start_time": "09:00", "duration_minutes": 180, "recurrence": "weekly"})),
+    )
+    .await;
+    let book =
+        |title: &str, s: String, e: String| json!({"room_id": hall, "title": title, "organiser_name": "Casey", "start_at": s, "end_at": e});
     c.ok("POST", "/api/bookings", Some(book("Clashing", at(sunday, "10:00"), at(sunday, "11:00")))).await;
     c.ok("POST", "/api/bookings", Some(book("Odd", at(sunday, "15:00"), at(sunday, "16:00")))).await;
     let pending = c.ok("GET", "/api/bookings?status=pending", None).await;
@@ -3221,9 +3172,11 @@ async fn utilisation_is_recorded_and_survives_changes() {
     let yesterday = today - Duration::days(1);
 
     // Opening hours: the church's, and a room's own (canonical form saved).
-    let (s, _) = c.call("PUT", "/api/settings", Some(json!({"church_name": "Grace", "buffer_hours": 12, "opening_hours": "Mon 25-26"}))).await;
+    let (s, _) =
+        c.call("PUT", "/api/settings", Some(json!({"church_name": "Grace", "buffer_hours": 12, "opening_hours": "Mon 25-26"}))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
-    let saved = c.ok("PUT", "/api/settings", Some(json!({"church_name": "Grace", "buffer_hours": 12, "opening_hours": "every day 8-22"}))).await;
+    let saved =
+        c.ok("PUT", "/api/settings", Some(json!({"church_name": "Grace", "buffer_hours": 12, "opening_hours": "every day 8-22"}))).await;
     assert_eq!(saved["opening_hours"], "Daily 08:00-22:00");
     let hall = id(c.ok("POST", "/api/rooms", Some(json!({"name": "Hall", "capacity": 100}))).await);
     let small = id(c.ok("POST", "/api/rooms", Some(json!({"name": "Room 2", "capacity": 20, "opening_hours": "mon-fri 9-17"}))).await);
@@ -3239,8 +3192,13 @@ async fn utilisation_is_recorded_and_survives_changes() {
                         "needs": [{"type_id": mic, "quantity": 2}]});
     let youth = id(c.ok("POST", "/api/events", Some(weekly.clone())).await);
     let evening = today - Duration::days(3);
-    c.ok("POST", "/api/events", Some(json!({"title": "Prayer", "room_id": small, "group_id": null,
-        "start_date": evening.to_string(), "start_time": "18:00", "duration_minutes": 120, "recurrence": "none"}))).await;
+    c.ok(
+        "POST",
+        "/api/events",
+        Some(json!({"title": "Prayer", "room_id": small, "group_id": null,
+        "start_date": evening.to_string(), "start_time": "18:00", "duration_minutes": 120, "recurrence": "none"})),
+    )
+    .await;
 
     let path = format!("/api/reports/rooms?from={start}&to={yesterday}");
     let room = |r: &Value, rid: i64| r["rooms"].as_array().unwrap().iter().find(|x| x["id"] == rid).unwrap().clone();
@@ -3296,11 +3254,21 @@ async fn utilisation_is_recorded_and_survives_changes() {
 
     // A loan asking for more than is free is remembered as short.
     let sunday = next_sunday();
-    c.ok("POST", "/api/events", Some(json!({"title": "Service", "room_id": hall, "group_id": null,
+    c.ok(
+        "POST",
+        "/api/events",
+        Some(json!({"title": "Service", "room_id": hall, "group_id": null,
         "start_date": sunday.to_string(), "start_time": "09:00", "duration_minutes": 180, "recurrence": "weekly",
-        "needs": [{"type_id": mic, "quantity": 1}]}))).await;
-    c.ok("POST", "/api/loans", Some(json!({"organiser_name": "Pat", "pickup_at": at(sunday, "08:00"), "return_at": at(sunday, "13:00"),
-        "items": [{"type_id": mic, "quantity": 2}]}))).await;
+        "needs": [{"type_id": mic, "quantity": 1}]})),
+    )
+    .await;
+    c.ok(
+        "POST",
+        "/api/loans",
+        Some(json!({"organiser_name": "Pat", "pickup_at": at(sunday, "08:00"), "return_at": at(sunday, "13:00"),
+        "items": [{"type_id": mic, "quantity": 2}]})),
+    )
+    .await;
     let ahead = sunday + Duration::days(7);
     let e = c.ok("GET", &format!("/api/reports/equipment?from={today}&to={ahead}"), None).await;
     assert_eq!(e["loans"]["short_when_asked"], 1);
@@ -3308,7 +3276,8 @@ async fn utilisation_is_recorded_and_survives_changes() {
     assert_eq!((node["short_units"].as_i64(), node["short_loans"].as_i64()), (Some(1), Some(1)));
 
     // Why bookings were declined: said by staff, or worked out from a clash.
-    let book = |title: &str, s: String, e: String| json!({"room_id": hall, "title": title, "organiser_name": "Casey", "start_at": s, "end_at": e});
+    let book =
+        |title: &str, s: String, e: String| json!({"room_id": hall, "title": title, "organiser_name": "Casey", "start_at": s, "end_at": e});
     c.ok("POST", "/api/bookings", Some(book("Clashing", at(sunday, "10:00"), at(sunday, "11:00")))).await;
     c.ok("POST", "/api/bookings", Some(book("Odd", at(sunday, "15:00"), at(sunday, "16:00")))).await;
     let pending = c.ok("GET", "/api/bookings?status=pending", None).await;

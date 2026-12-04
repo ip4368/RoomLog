@@ -17,9 +17,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
 use sha2::Sha256;
 
-use super::provider::{
-    Choice, Event, LinkedDevice, Outgoing, ProviderKind, Rejected, SendContext, SendError, Sent, WhatsAppProvider,
-};
+use super::provider::{Choice, Event, LinkedDevice, Outgoing, ProviderKind, Rejected, SendContext, SendError, Sent, WhatsAppProvider};
 
 /// How far apart the helper's clock and ours may be for a signed event.
 const MAX_CLOCK_SKEW_SECS: i64 = 300;
@@ -103,13 +101,17 @@ impl Helper {
     }
 
     /// Sends one message. Returns WhatsApp's message id and the chat it went to.
-    pub fn send_message(&self, to_phone: &str, body: &str, options: Option<&[String]>, reference: &str) -> Result<(String, String), SendError> {
+    pub fn send_message(
+        &self,
+        to_phone: &str,
+        body: &str,
+        options: Option<&[String]>,
+        reference: &str,
+    ) -> Result<(String, String), SendError> {
         let reply = match options {
-            Some(options) => self.call(
-                "POST",
-                "/send/poll",
-                Some(&json!({ "to": to_phone, "question": body, "options": options, "ref": reference })),
-            )?,
+            Some(options) => {
+                self.call("POST", "/send/poll", Some(&json!({ "to": to_phone, "question": body, "options": options, "ref": reference })))?
+            }
             None => self.call("POST", "/send/text", Some(&json!({ "to": to_phone, "text": body })))?,
         };
         let id = reply["id"].as_str().unwrap_or_default().to_string();

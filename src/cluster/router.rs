@@ -140,8 +140,8 @@ impl Router {
 }
 
 fn unavailable(why: &str) -> Response {
-    let mut r = (StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({ "error": format!("Please try again in a moment ({why}).") })))
-        .into_response();
+    let mut r =
+        (StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({ "error": format!("Please try again in a moment ({why}).") }))).into_response();
     r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
     r
 }

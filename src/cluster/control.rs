@@ -301,11 +301,7 @@ impl Control {
     }
 
     pub fn set_suspended(&self, id: i64, suspended: bool) -> Result<ChurchEntry> {
-        let c = self.update(
-            id,
-            "UPDATE churches SET suspended = ?3, version = ?1 WHERE id = ?2 AND status = 'active'",
-            &[&suspended],
-        )?;
+        let c = self.update(id, "UPDATE churches SET suspended = ?3, version = ?1 WHERE id = ?2 AND status = 'active'", &[&suspended])?;
         if !suspended {
             // Resuming a closing church keeps it.
             self.conn().execute("UPDATE lifecycle SET delete_after = NULL WHERE church_id = ?1", [id])?;
@@ -406,11 +402,7 @@ impl Control {
             _ => Self::least_loaded(&conn, now, Some(node))?.unwrap_or_else(|| node.to_string()),
         };
         drop(conn);
-        self.update(
-            id,
-            "UPDATE churches SET node = ?3, epoch = epoch + 1, moving_to = NULL, version = ?1 WHERE id = ?2",
-            &[&target],
-        )
+        self.update(id, "UPDATE churches SET node = ?3, epoch = epoch + 1, moving_to = NULL, version = ?1 WHERE id = ?2", &[&target])
     }
 
     /// Stop placing churches on `node`, and move its churches elsewhere.
@@ -465,8 +457,7 @@ impl Control {
             }
             return Ok(0);
         }
-        let mut load: HashMap<String, i64> =
-            nodes.iter().filter(|n| n.alive && !n.draining).map(|n| (n.id.clone(), n.churches)).collect();
+        let mut load: HashMap<String, i64> = nodes.iter().filter(|n| n.alive && !n.draining).map(|n| (n.id.clone(), n.churches)).collect();
         if load.is_empty() {
             // Draining nodes are better than none.
             load = nodes.iter().filter(|n| n.alive).map(|n| (n.id.clone(), n.churches)).collect();

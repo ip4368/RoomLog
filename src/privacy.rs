@@ -188,10 +188,7 @@ pub fn depersonalise_booking(conn: &Connection, id: Id) -> rusqlite::Result<()> 
     // Messages about it: updates to the organiser carry its link; polls to staff name them.
     conn.execute("DELETE FROM whatsapp_outbox WHERE body LIKE '%/booking/' || ?1 || '%'", [&token])?;
     forget_polls(conn, "purpose = 'booking'", id)?;
-    conn.execute(
-        "UPDATE occurrence_overrides SET note = '' WHERE event_id = (SELECT event_id FROM bookings WHERE id = ?1)",
-        [id],
-    )?;
+    conn.execute("UPDATE occurrence_overrides SET note = '' WHERE event_id = (SELECT event_id FROM bookings WHERE id = ?1)", [id])?;
     conn.execute("UPDATE events SET title = ?1 WHERE id = (SELECT event_id FROM bookings WHERE id = ?2)", params![title, id])?;
     conn.execute(
         "UPDATE bookings SET title = ?1, organiser_name = ?2, organisation = '', email = '', phone = '', notes = '',
@@ -334,11 +331,7 @@ pub fn notice(conn: &Connection, hosted: bool) -> rusqlite::Result<Value> {
     let church = crate::db::get_settings(conn)?.church_name;
     let who = if p.controller.is_empty() { church.clone() } else { p.controller.clone() };
     let months = p.retention_months;
-    let contact = if p.contact_email.is_empty() {
-        format!("Ask {church}'s office.")
-    } else {
-        format!("Email {}.", p.contact_email)
-    };
+    let contact = if p.contact_email.is_empty() { format!("Ask {church}'s office.") } else { format!("Email {}.", p.contact_email) };
     let mut sections = vec![
         json!({ "heading": "Who we are", "paragraphs": [
             format!("{who} decides how the details on this site are used (we are the \"controller\"). {contact}"),
@@ -392,7 +385,9 @@ pub fn notice(conn: &Connection, hosted: bool) -> rusqlite::Result<Value> {
     let operator = std::env::var("OPERATOR_NAME").ok().filter(|v| !v.trim().is_empty());
     if hosted {
         let text = match (&operator, std::env::var("OPERATOR_PRIVACY_URL").ok().filter(|v| !v.trim().is_empty())) {
-            (Some(o), Some(u)) => format!("This site is run for us by {o}, who stores the details on our behalf and only as we instruct ({u})."),
+            (Some(o), Some(u)) => {
+                format!("This site is run for us by {o}, who stores the details on our behalf and only as we instruct ({u}).")
+            }
             (Some(o), None) => format!("This site is run for us by {o}, who stores the details on our behalf and only as we instruct."),
             _ => "This site is run for us by a hosting provider, who stores the details on our behalf and only as we instruct.".into(),
         };
@@ -500,7 +495,13 @@ async fn post_accept_terms(
     }
     let conn = church.conn();
     accept_terms(&conn, &format!("{} ({})", staff.display_name, staff.username))?;
-    crate::audit::record(&conn, &crate::audit::Actor::staff(&staff, &client.0), "terms accepted", "church", &format!("version {}", terms_version()));
+    crate::audit::record(
+        &conn,
+        &crate::audit::Actor::staff(&staff, &client.0),
+        "terms accepted",
+        "church",
+        &format!("version {}", terms_version()),
+    );
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -629,7 +630,9 @@ pub fn apply_journal(target: &Connection, source: &Connection) -> rusqlite::Resu
                 target.execute("DELETE FROM loans WHERE id = ?1", [id])?;
             }
             "delete-user" => {
-                if let Some(phone) = target.query_row("SELECT phone FROM users WHERE id = ?1", [id], |r| r.get::<_, String>(0)).optional()? {
+                if let Some(phone) =
+                    target.query_row("SELECT phone FROM users WHERE id = ?1", [id], |r| r.get::<_, String>(0)).optional()?
+                {
                     crate::whatsapp::forget_window(target, &phone);
                 }
                 target.execute("DELETE FROM whatsapp_outbox WHERE user_id = ?1", [id])?;
@@ -736,10 +739,19 @@ pub fn find_person(conn: &Connection, q: &str) -> Result<Vec<Found>, ApiError> {
     })?;
     for row in rows {
         let (id, status, f, start, paused, held, room, upcoming) = row?;
-        let matched = matching(q, &[
-            ("event", &f[0]), ("name", &f[1]), ("organisation", &f[2]), ("email", &f[3]), ("phone", &f[4]),
-            ("notes", &f[5]), ("staff notes", &f[6]), ("message", &f[7]),
-        ]);
+        let matched = matching(
+            q,
+            &[
+                ("event", &f[0]),
+                ("name", &f[1]),
+                ("organisation", &f[2]),
+                ("email", &f[3]),
+                ("phone", &f[4]),
+                ("notes", &f[5]),
+                ("staff notes", &f[6]),
+                ("message", &f[7]),
+            ],
+        );
         if !matched.is_empty() {
             out.push(Found {
                 kind: "booking",
@@ -770,10 +782,20 @@ pub fn find_person(conn: &Connection, q: &str) -> Result<Vec<Found>, ApiError> {
     })?;
     for row in rows {
         let (id, status, f, pickup, paused, held) = row?;
-        let matched = matching(q, &[
-            ("event", &f[0]), ("name", &f[1]), ("organisation", &f[2]), ("email", &f[3]), ("phone", &f[4]),
-            ("notes", &f[5]), ("staff notes", &f[6]), ("message", &f[7]), ("location", &f[8]),
-        ]);
+        let matched = matching(
+            q,
+            &[
+                ("event", &f[0]),
+                ("name", &f[1]),
+                ("organisation", &f[2]),
+                ("email", &f[3]),
+                ("phone", &f[4]),
+                ("notes", &f[5]),
+                ("staff notes", &f[6]),
+                ("message", &f[7]),
+                ("location", &f[8]),
+            ],
+        );
         if !matched.is_empty() {
             out.push(Found {
                 kind: "loan",
@@ -788,9 +810,8 @@ pub fn find_person(conn: &Connection, q: &str) -> Result<Vec<Found>, ApiError> {
         }
     }
     let mut stmt = conn.prepare("SELECT id, username, display_name, email, phone, active FROM users ORDER BY id")?;
-    let rows = stmt.query_map([], |r| {
-        Ok((r.get::<_, Id>(0)?, [r.get::<_, String>(1)?, r.get(2)?, r.get(3)?, r.get(4)?], r.get::<_, bool>(5)?))
-    })?;
+    let rows =
+        stmt.query_map([], |r| Ok((r.get::<_, Id>(0)?, [r.get::<_, String>(1)?, r.get(2)?, r.get(3)?, r.get(4)?], r.get::<_, bool>(5)?)))?;
     for row in rows {
         let (id, f, active) = row?;
         let matched = matching(q, &[("username", &f[0]), ("name", &f[1]), ("email", &f[2]), ("phone", &f[3])]);
@@ -857,13 +878,16 @@ pub fn export_person(conn: &Connection, found: &[&Found]) -> rusqlite::Result<Va
             let mut m = serde_json::Map::new();
             for (i, n) in names.iter().enumerate() {
                 let v: rusqlite::types::Value = r.get(i)?;
-                m.insert(n.clone(), match v {
-                    rusqlite::types::Value::Null => Value::Null,
-                    rusqlite::types::Value::Integer(n) => json!(n),
-                    rusqlite::types::Value::Real(f) => json!(f),
-                    rusqlite::types::Value::Text(t) => json!(t),
-                    rusqlite::types::Value::Blob(_) => json!("(binary)"),
-                });
+                m.insert(
+                    n.clone(),
+                    match v {
+                        rusqlite::types::Value::Null => Value::Null,
+                        rusqlite::types::Value::Integer(n) => json!(n),
+                        rusqlite::types::Value::Real(f) => json!(f),
+                        rusqlite::types::Value::Text(t) => json!(t),
+                        rusqlite::types::Value::Blob(_) => json!("(binary)"),
+                    },
+                );
             }
             Ok(Value::Object(m))
         })
@@ -871,16 +895,22 @@ pub fn export_person(conn: &Connection, found: &[&Found]) -> rusqlite::Result<Va
     let mut records = Vec::new();
     for f in found {
         let sql = match f.kind {
-            "booking" => "SELECT id, status, title AS event_name, organiser_name, organisation, email, phone, attendees,
+            "booking" => {
+                "SELECT id, status, title AS event_name, organiser_name, organisation, email, phone, attendees,
                           start_date, start_time, duration_minutes, recurrence, until, av_support, public_title,
                           notes, message_to_organiser, decided_at,
-                          whatsapp_updates, created_at, updated_at FROM bookings WHERE id = ?1",
-            "loan" => "SELECT id, status, event_name, event_location, organiser_name, organisation, email, phone, pickup_at,
+                          whatsapp_updates, created_at, updated_at FROM bookings WHERE id = ?1"
+            }
+            "loan" => {
+                "SELECT id, status, event_name, event_location, organiser_name, organisation, email, phone, pickup_at,
                        return_at, notes, message_to_organiser, whatsapp_updates,
-                       created_at, updated_at FROM loans WHERE id = ?1",
+                       created_at, updated_at FROM loans WHERE id = ?1"
+            }
             "user" => "SELECT id, username, display_name, email, phone, whatsapp, roles, active, created_at FROM users WHERE id = ?1",
-            "group" => "SELECT id, name AS group_name, contact_name, contact_phone, contact_email,
-                        contact_informed_at FROM groups WHERE id = ?1",
+            "group" => {
+                "SELECT id, name AS group_name, contact_name, contact_phone, contact_email,
+                        contact_informed_at FROM groups WHERE id = ?1"
+            }
             "message" => "SELECT id, to_phone, body, status, answer, created_at, sent_at FROM whatsapp_outbox WHERE id = ?1",
             _ => continue,
         };
@@ -987,11 +1017,22 @@ async fn export_person_handler(
         },
         json!({ "records": export_person(&conn, &chosen)? }),
     )?;
-    crate::audit::record(&conn, &crate::audit::Actor::staff(&staff, &client.0), "data request: copy made", "person", &format!("{} records", chosen.len()));
+    crate::audit::record(
+        &conn,
+        &crate::audit::Actor::staff(&staff, &client.0),
+        "data request: copy made",
+        "person",
+        &format!("{} records", chosen.len()),
+    );
     Ok(file)
 }
 
-async fn erase_person(staff: Staff, church: Church, Extension(client): Extension<crate::limits::Client>, Json(b): Json<PersonIn>) -> ApiResult<Value> {
+async fn erase_person(
+    staff: Staff,
+    church: Church,
+    Extension(client): Extension<crate::limits::Client>,
+    Json(b): Json<PersonIn>,
+) -> ApiResult<Value> {
     staff.require(Role::Admin)?;
     let mut conn = church.conn();
     let found = find_person(&conn, &b.q)?;
@@ -1004,12 +1045,23 @@ async fn erase_person(staff: Staff, church: Church, Extension(client): Extension
         erase_found(&tx, kind, *id)?;
     }
     crate::auth::check_an_admin_remains(&tx)?;
-    crate::audit::record(&tx, &crate::audit::Actor::staff(&staff, &client.0), "data request: erased", "person", &format!("{} records", chosen.len()));
+    crate::audit::record(
+        &tx,
+        &crate::audit::Actor::staff(&staff, &client.0),
+        "data request: erased",
+        "person",
+        &format!("{} records", chosen.len()),
+    );
     tx.commit()?;
     Ok(Json(json!({ "erased": chosen.len() })))
 }
 
-async fn pause_person(staff: Staff, church: Church, Extension(client): Extension<crate::limits::Client>, Json(b): Json<PersonIn>) -> ApiResult<Value> {
+async fn pause_person(
+    staff: Staff,
+    church: Church,
+    Extension(client): Extension<crate::limits::Client>,
+    Json(b): Json<PersonIn>,
+) -> ApiResult<Value> {
     staff.require(Role::Admin)?;
     let conn = church.conn();
     let found = find_person(&conn, &b.q)?;
@@ -1028,7 +1080,12 @@ async fn pause_person(staff: Staff, church: Church, Extension(client): Extension
     Ok(Json(json!({ "changed": n })))
 }
 
-async fn hold_person(staff: Staff, church: Church, Extension(client): Extension<crate::limits::Client>, Json(b): Json<PersonIn>) -> ApiResult<Value> {
+async fn hold_person(
+    staff: Staff,
+    church: Church,
+    Extension(client): Extension<crate::limits::Client>,
+    Json(b): Json<PersonIn>,
+) -> ApiResult<Value> {
     staff.require(Role::Admin)?;
     let conn = church.conn();
     let found = find_person(&conn, &b.q)?;
@@ -1066,7 +1123,13 @@ async fn close_church(
     if b.name.trim().to_lowercase() != name.trim().to_lowercase() {
         return Err(ApiError::bad(format!("Type the church's name, {name}, to confirm")));
     }
-    crate::audit::record(&church.conn(), &crate::audit::Actor::staff(&staff, &client.0), "church closed", "church", "deleted after 30 days");
+    crate::audit::record(
+        &church.conn(),
+        &crate::audit::Actor::staff(&staff, &client.0),
+        "church closed",
+        "church",
+        "deleted after 30 days",
+    );
     let when = st.store.close(church.key(), &format!("{} ({})", staff.display_name, staff.username))?;
     Ok(Json(json!({ "delete_after": when })))
 }

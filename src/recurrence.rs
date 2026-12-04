@@ -121,8 +121,7 @@ impl Rule {
         let time = format!(
             "{}–{}",
             self.start_time.format("%H:%M"),
-            (self.start_date.and_time(self.start_time) + Duration::minutes(self.duration_minutes))
-                .format("%H:%M")
+            (self.start_date.and_time(self.start_time) + Duration::minutes(self.duration_minutes)).format("%H:%M")
         );
         let base = match self.recurrence {
             Recurrence::None => format!("Once on {} {}", self.start_date.format("%a %d %b %Y"), time),
@@ -201,10 +200,7 @@ mod tests {
         let w = Span::new(dt("2026-11-10 00:00"), dt("2026-11-30 00:00"));
         let occ = r.occurrences_in(&w);
         let starts: Vec<_> = occ.iter().map(|s| s.start).collect();
-        assert_eq!(
-            starts,
-            vec![dt("2026-11-15 09:00"), dt("2026-11-22 09:00"), dt("2026-11-29 09:00")]
-        );
+        assert_eq!(starts, vec![dt("2026-11-15 09:00"), dt("2026-11-22 09:00"), dt("2026-11-29 09:00")]);
     }
 
     #[test]
@@ -213,10 +209,7 @@ mod tests {
         r.until = Some(NaiveDate::from_ymd_opt(2026, 12, 10).unwrap());
         let w = Span::new(dt("2026-11-01 00:00"), dt("2027-01-01 00:00"));
         let starts: Vec<_> = r.occurrences_in(&w).iter().map(|s| s.start).collect();
-        assert_eq!(
-            starts,
-            vec![dt("2026-11-06 19:00"), dt("2026-11-20 19:00"), dt("2026-12-04 19:00")]
-        );
+        assert_eq!(starts, vec![dt("2026-11-06 19:00"), dt("2026-11-20 19:00"), dt("2026-12-04 19:00")]);
     }
 
     #[test]

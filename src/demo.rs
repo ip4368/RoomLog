@@ -120,10 +120,7 @@ pub fn seed(conn: &Connection) -> rusqlite::Result<bool> {
         ("Men's Breakfast", "Chris Brown", "0400 000 005", "breakfast@example.org"),
     ];
     for (n, c, p, e) in groups {
-        tx.execute(
-            "INSERT INTO groups(name, contact_name, contact_phone, contact_email) VALUES (?1, ?2, ?3, ?4)",
-            params![n, c, p, e],
-        )?;
+        tx.execute("INSERT INTO groups(name, contact_name, contact_phone, contact_email) VALUES (?1, ?2, ?3, ?4)", params![n, c, p, e])?;
     }
 
     // (title, room, group, start_date, time, minutes, recurrence, interval, nth, needs)
@@ -179,17 +176,42 @@ pub fn seed(conn: &Connection) -> rusqlite::Result<bool> {
                 ("Projector", 1),
             ],
         ),
-        ("Wednesday Prayer", "Chapel", "Prayer Ministry", "2026-01-07", "19:30", 90, "weekly", 1, 1, &[
-            ("Shure SLX2 wireless handheld", 1),
-            ("Powered speaker", 1),
-        ]),
-        ("Friday Games Night", "Youth Room", "Youth Group", "2026-01-09", "19:00", 150, "weekly", 2, 1, &[
-            ("Powered speaker", 2),
-            ("Projector", 1),
-        ]),
-        ("Men's Breakfast", "Main Hall", "Men's Breakfast", "2026-01-03", "07:30", 120, "monthly", 1, 1, &[
-            ("Shure SLX2 wireless handheld", 1),
-        ]),
+        (
+            "Wednesday Prayer",
+            "Chapel",
+            "Prayer Ministry",
+            "2026-01-07",
+            "19:30",
+            90,
+            "weekly",
+            1,
+            1,
+            &[("Shure SLX2 wireless handheld", 1), ("Powered speaker", 1)],
+        ),
+        (
+            "Friday Games Night",
+            "Youth Room",
+            "Youth Group",
+            "2026-01-09",
+            "19:00",
+            150,
+            "weekly",
+            2,
+            1,
+            &[("Powered speaker", 2), ("Projector", 1)],
+        ),
+        (
+            "Men's Breakfast",
+            "Main Hall",
+            "Men's Breakfast",
+            "2026-01-03",
+            "07:30",
+            120,
+            "monthly",
+            1,
+            1,
+            &[("Shure SLX2 wireless handheld", 1)],
+        ),
     ];
     for (title, room, group, date, time, mins, rec, interval, nth, needs) in events {
         tx.execute(
@@ -274,10 +296,7 @@ pub fn seed(conn: &Connection) -> rusqlite::Result<bool> {
         params![id("rooms", "Main Hall")?, saturday.to_string(), ts, crate::api::random_token(32)],
     )?;
     // Any two vocal mics will do; the installed projector specifically.
-    tx.execute(
-        "INSERT INTO booking_needs(booking_id, kind_id, quantity) VALUES (2, ?1, 2)",
-        [id("equipment_kinds", "Vocal mic")?],
-    )?;
+    tx.execute("INSERT INTO booking_needs(booking_id, kind_id, quantity) VALUES (2, ?1, 2)", [id("equipment_kinds", "Vocal mic")?])?;
     tx.execute(
         "INSERT INTO booking_needs(booking_id, type_id, quantity) VALUES (2, ?1, 1)",
         [id("equipment_types", "Ceiling projector (installed)")?],

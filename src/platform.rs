@@ -2,8 +2,8 @@
 //! and sign-up when it's open (`SIGNUP=open`). Everywhere else these routes
 //! don't exist.
 
-use axum::extract::{FromRequestParts, Query, State};
 use axum::Extension;
+use axum::extract::{FromRequestParts, Query, State};
 use axum::http::header;
 use axum::http::request::Parts;
 use axum::routing::{get, post};

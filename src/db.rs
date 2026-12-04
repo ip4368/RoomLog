@@ -571,8 +571,8 @@ pub fn check_file(path: &std::path::Path) -> Result<FileCheck, String> {
     if !path.is_file() {
         return Err(format!("{shown} doesn't exist"));
     }
-    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|e| format!("Can't open {shown}: {e}"))?;
+    let conn =
+        Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| format!("Can't open {shown}: {e}"))?;
     conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;
     // The first read is where a file that isn't SQLite at all shows up.
     let problems: Vec<String> = conn
@@ -725,9 +725,9 @@ pub fn recurrence_from_db(kind: &str, interval: i64, nth: i64) -> Recurrence {
 pub fn load_events(conn: &Connection) -> rusqlite::Result<Vec<EventRow>> {
     let mut needs: HashMap<Id, BTreeMap<Want, i64>> = HashMap::new();
     let mut stmt = conn.prepare("SELECT event_id, kind_id, type_id, quantity FROM event_needs")?;
-    for row in stmt.query_map([], |r| {
-        Ok((r.get::<_, Id>(0)?, r.get::<_, Option<Id>>(1)?, r.get::<_, Option<Id>>(2)?, r.get::<_, i64>(3)?))
-    })? {
+    for row in
+        stmt.query_map([], |r| Ok((r.get::<_, Id>(0)?, r.get::<_, Option<Id>>(1)?, r.get::<_, Option<Id>>(2)?, r.get::<_, i64>(3)?)))?
+    {
         let (e, k, t, q) = row?;
         if let Some(w) = want_from_db(k, t) {
             needs.entry(e).or_default().insert(w, q);
@@ -784,9 +784,8 @@ pub struct OverrideRow {
 }
 
 pub fn load_overrides(conn: &Connection) -> rusqlite::Result<Vec<OverrideRow>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, event_id, occurrence_start, type_id, quantity, note, loan_id, kind_id FROM occurrence_overrides",
-    )?;
+    let mut stmt =
+        conn.prepare("SELECT id, event_id, occurrence_start, type_id, quantity, note, loan_id, kind_id FROM occurrence_overrides")?;
     let rows = stmt.query_map([], |r| {
         let s: String = r.get(2)?;
         Ok(OverrideRow {
@@ -869,12 +868,7 @@ pub fn expand_occurrences(conn: &Connection, window: &Span) -> rusqlite::Result<
 
 /// Non-cancelled occurrences in `room_id` overlapping `window`, optionally
 /// ignoring one event (e.g. the booking's own).
-pub fn room_occupancy(
-    conn: &Connection,
-    room_id: Id,
-    window: &Span,
-    exclude_event: Option<Id>,
-) -> rusqlite::Result<Vec<OccurrenceView>> {
+pub fn room_occupancy(conn: &Connection, room_id: Id, window: &Span, exclude_event: Option<Id>) -> rusqlite::Result<Vec<OccurrenceView>> {
     Ok(expand_occurrences(conn, window)?
         .into_iter()
         .filter(|o| o.room_id == room_id && !o.cancelled && Some(o.event_id) != exclude_event)

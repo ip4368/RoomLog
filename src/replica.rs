@@ -76,9 +76,7 @@ impl Backend {
             Some(token) => Credentials::new_with_token(key, secret, token),
             None => Credentials::new(key, secret),
         };
-        let agent = ureq::Agent::new_with_config(
-            ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(60))).build(),
-        );
+        let agent = ureq::Agent::new_with_config(ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(60))).build());
         let prefix = prefix.trim_matches('/');
         let prefix = if prefix.is_empty() { String::new() } else { format!("{prefix}/") };
         Ok(Backend::S3 { bucket, credentials, prefix, agent })
@@ -538,11 +536,8 @@ impl Replicator {
     /// Restores the newest copy of `name` (no newer than `epoch`, taken no
     /// later than `at`) to `dest`. Returns which copy, or `None` if there's none.
     pub fn restore(&self, name: &str, epoch: Option<u64>, at: Option<NaiveDateTime>, dest: &Path) -> Result<Option<Snapshot>, String> {
-        let Some(snap) = self
-            .snapshots(name)?
-            .into_iter()
-            .filter(|s| epoch.is_none_or(|e| s.epoch <= e) && at.is_none_or(|t| s.at <= t))
-            .next_back()
+        let Some(snap) =
+            self.snapshots(name)?.into_iter().filter(|s| epoch.is_none_or(|e| s.epoch <= e) && at.is_none_or(|t| s.at <= t)).next_back()
         else {
             return Ok(None);
         };
@@ -695,9 +690,8 @@ mod tests {
         conn.execute("INSERT INTO rooms(name) VALUES ('Chapel')", []).unwrap();
         rep.flush().unwrap();
 
-        let count = |p: &Path| {
-            rusqlite::Connection::open(p).unwrap().query_row("SELECT COUNT(*) FROM rooms", [], |r| r.get::<_, i64>(0)).unwrap()
-        };
+        let count =
+            |p: &Path| rusqlite::Connection::open(p).unwrap().query_row("SELECT COUNT(*) FROM rooms", [], |r| r.get::<_, i64>(0)).unwrap();
         let restored = dir.join("restored.db");
         assert!(rep.restore("churches/7", None, None, &restored).unwrap().is_some());
         assert_eq!(count(&restored), 2);

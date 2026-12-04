@@ -2,8 +2,8 @@ mod api;
 mod audit;
 mod auth;
 mod bookings;
-mod cli;
 mod clash;
+mod cli;
 mod cluster;
 mod db;
 mod demo;
@@ -17,10 +17,10 @@ mod privacy;
 mod recurrence;
 mod replica;
 mod tenancy;
-mod totp;
-mod usage;
 #[cfg(test)]
 mod tests;
+mod totp;
+mod usage;
 mod whatsapp;
 
 use std::net::SocketAddr;
@@ -41,10 +41,7 @@ struct Assets;
 fn asset_response(path: &str, if_none_match: Option<&str>) -> Option<Response> {
     let file = Assets::get(path)?;
     let mime = mime_guess::from_path(path).first_or_octet_stream();
-    let etag: String = format!(
-        "\"{}\"",
-        file.metadata.sha256_hash()[..12].iter().map(|b| format!("{b:02x}")).collect::<String>()
-    );
+    let etag: String = format!("\"{}\"", file.metadata.sha256_hash()[..12].iter().map(|b| format!("{b:02x}")).collect::<String>());
     // Always revalidate (cheap 304s) so a new release shows up immediately.
     let builder = Response::builder()
         .header(header::CACHE_CONTROL, "no-cache")
@@ -53,12 +50,7 @@ fn asset_response(path: &str, if_none_match: Option<&str>) -> Option<Response> {
     if if_none_match == Some(etag.as_str()) {
         return Some(builder.status(StatusCode::NOT_MODIFIED).body(Body::empty()).expect("valid response"));
     }
-    Some(
-        builder
-            .header(header::CONTENT_TYPE, mime.as_ref())
-            .body(Body::from(file.data.into_owned()))
-            .expect("valid response"),
-    )
+    Some(builder.header(header::CONTENT_TYPE, mime.as_ref()).body(Body::from(file.data.into_owned())).expect("valid response"))
 }
 
 async fn static_handler(uri: Uri, headers: HeaderMap) -> Response {
@@ -332,11 +324,8 @@ async fn serve(mode: cli::Mode) {
             if let Some(rep) = &replicator {
                 rep.mark("control", &data_dir.join("control.db"), 0);
             }
-            let serving = format!(
-                "churches at *.{base_domain}, data in {}, sign-up {}",
-                data_dir.display(),
-                if signup { "open" } else { "closed" }
-            );
+            let serving =
+                format!("churches at *.{base_domain}, data in {}, sign-up {}", data_dir.display(), if signup { "open" } else { "closed" });
             (tenancy::Store::Multi(multi), serving)
         }
     };
@@ -346,9 +335,8 @@ async fn serve(mode: cli::Mode) {
         rep.start(jobs);
         tracing::info!("Copying every change to {}", rep.describe());
     }
-    let mut state = api::AppState::with_store(store, cookie_secure)
-        .with_trust_proxy(trust_proxy)
-        .with_require_admin_2fa(require_admin_2fa());
+    let mut state =
+        api::AppState::with_store(store, cookie_secure).with_trust_proxy(trust_proxy).with_require_admin_2fa(require_admin_2fa());
     if state.store.multi().is_some() {
         maintenance::start_store(state.store.clone());
     }
@@ -364,7 +352,9 @@ async fn serve(mode: cli::Mode) {
             Some(Arc::new(helper))
         }
         (Some(_), None) => {
-            tracing::warn!("WHATSAPP_HELPER_URL is ignored when hosting many churches; churches can use the WhatsApp Business Platform instead");
+            tracing::warn!(
+                "WHATSAPP_HELPER_URL is ignored when hosting many churches; churches can use the WhatsApp Business Platform instead"
+            );
             None
         }
         (None, _) => None,

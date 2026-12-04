@@ -133,9 +133,10 @@ impl Hours {
             }
             // The days run up to the first digit (or the word "closed").
             let lower = entry.to_lowercase();
-            let split = entry.find(|c: char| c.is_ascii_digit()).or_else(|| lower.find("closed")).ok_or_else(|| {
-                format!("\"{entry}\" needs times, e.g. \"Mon-Fri 09:00-17:00\"")
-            })?;
+            let split = entry
+                .find(|c: char| c.is_ascii_digit())
+                .or_else(|| lower.find("closed"))
+                .ok_or_else(|| format!("\"{entry}\" needs times, e.g. \"Mon-Fri 09:00-17:00\""))?;
             let (spec, times) = entry.split_at(split);
             let ranges = parse_ranges(times)?;
             for d in parse_days(spec)? {
@@ -150,7 +151,8 @@ impl Hours {
 
     /// The canonical way of writing these hours, grouping days that match.
     pub fn to_text(&self) -> String {
-        let ranges = |d: usize| self.days[d].iter().map(|&(a, b)| format!("{}-{}", fmt_time(a), fmt_time(b))).collect::<Vec<_>>().join(", ");
+        let ranges =
+            |d: usize| self.days[d].iter().map(|&(a, b)| format!("{}-{}", fmt_time(a), fmt_time(b))).collect::<Vec<_>>().join(", ");
         if self.days.iter().all(Vec::is_empty) {
             return "Closed".into();
         }

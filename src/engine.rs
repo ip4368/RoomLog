@@ -361,11 +361,7 @@ impl RoomTree {
                 }
             }
             Want::Kind(_) => {
-                let below: i64 = self
-                    .children
-                    .get(&v)
-                    .map(|cs| cs.iter().map(|&c| self.sub_capacity(cat, line, c, rc)).sum())
-                    .unwrap_or(0);
+                let below: i64 = self.children.get(&v).map(|cs| cs.iter().map(|&c| self.sub_capacity(cat, line, c, rc)).sum()).unwrap_or(0);
                 own.min(below)
             }
         }
@@ -430,8 +426,7 @@ impl RoomTree {
 
 fn analyse_room(world: &World, room: Id, window: &Span, extra_models: &[Id]) -> RoomTree {
     let cat = &world.catalog;
-    let mut models: BTreeSet<Id> =
-        world.stock.iter().filter(|((r, _), q)| *r == room && **q > 0).map(|((_, t), _)| *t).collect();
+    let mut models: BTreeSet<Id> = world.stock.iter().filter(|((r, _), q)| *r == room && **q > 0).map(|((_, t), _)| *t).collect();
     models.extend(extra_models.iter().copied());
 
     // (index into World::occurrences, clipped span, needs)
@@ -673,13 +668,7 @@ fn allocate(world: &World, trees: &[RoomTree], lines: &[(Want, i64)]) -> Vec<Vec
 
 /// Which occurrences in `tree`'s room must reduce, and to what, so the room can
 /// hand out `extra` (per model) on top of what's `taken` already.
-fn asks_for(
-    world: &World,
-    original: &World,
-    tree: &RoomTree,
-    taken: &HashMap<Id, i64>,
-    extra: &BTreeMap<Id, i64>,
-) -> Vec<OccurrenceAsk> {
+fn asks_for(world: &World, original: &World, tree: &RoomTree, taken: &HashMap<Id, i64>, extra: &BTreeMap<Id, i64>) -> Vec<OccurrenceAsk> {
     let cat = &world.catalog;
     let mut total = taken.clone();
     for (&m, &q) in extra {
@@ -752,13 +741,7 @@ fn asks_for(
 
 /// For each short line, find rooms whose events could manage with less.
 /// Works on a copy of the world, applying each suggestion before the next.
-fn negotiate(
-    world: &World,
-    window: &Span,
-    rooms: &[Id],
-    lines: &[(Want, i64)],
-    picks: &[Vec<Pick>],
-) -> Vec<(Vec<RoomResolution>, i64)> {
+fn negotiate(world: &World, window: &Span, rooms: &[Id], lines: &[(Want, i64)], picks: &[Vec<Pick>]) -> Vec<(Vec<RoomResolution>, i64)> {
     let cat = &world.catalog;
     let mut work = world.clone();
     let mut taken: HashMap<Id, HashMap<Id, i64>> = HashMap::new();
@@ -852,8 +835,7 @@ pub fn evaluate(world: &World, window: Span, items: &[(Want, i64)]) -> Evaluatio
         .enumerate()
         .map(|(li, &(want, requested))| {
             let available: i64 = picks[li].iter().map(|p| p.qty).sum();
-            let (resolutions, unresolvable) =
-                negotiated.get(li).cloned().unwrap_or_else(|| (vec![], requested - available));
+            let (resolutions, unresolvable) = negotiated.get(li).cloned().unwrap_or_else(|| (vec![], requested - available));
             let mut blocking_loans: Vec<Id> = world
                 .holdings
                 .iter()
@@ -1038,10 +1020,7 @@ mod tests {
         let item = &ev.items[0];
         assert_eq!(item.available, 12);
         // Largest spare first: hall (8), then youth (4).
-        assert_eq!(
-            item.allocation,
-            vec![Pick { room_id: HALL, type_id: MIC, qty: 8 }, Pick { room_id: YOUTH, type_id: MIC, qty: 4 }]
-        );
+        assert_eq!(item.allocation, vec![Pick { room_id: HALL, type_id: MIC, qty: 8 }, Pick { room_id: YOUTH, type_id: MIC, qty: 4 }]);
     }
 
     #[test]
@@ -1089,13 +1068,7 @@ mod tests {
     #[test]
     fn committed_loans_reduce_availability_and_block() {
         let mut w = world();
-        w.holdings.push(Holding {
-            loan_id: 7,
-            span: span("2026-11-16 09:00", "2026-11-18 12:00"),
-            room_id: HALL,
-            type_id: MIC,
-            qty: 8,
-        });
+        w.holdings.push(Holding { loan_id: 7, span: span("2026-11-16 09:00", "2026-11-18 12:00"), room_id: HALL, type_id: MIC, qty: 8 });
         let ev = evaluate(&w, span("2026-11-17 09:00", "2026-11-18 09:00"), &[(m(MIC), 8)]);
         let mic = &ev.items[0];
         assert_eq!(mic.available, 6);
@@ -1137,13 +1110,7 @@ mod tests {
         w.stock.insert((HALL, MIC), 6);
         w.stock.insert((HALL, E835), 2);
         w.stock.insert((HALL, SLX2), 4);
-        w.occurrences.push(occ(
-            100,
-            1000,
-            HALL,
-            span("2026-11-22 09:00", "2026-11-22 12:00"),
-            &[(k(WIRED), 5), (m(SLX2), 2)],
-        ));
+        w.occurrences.push(occ(100, 1000, HALL, span("2026-11-22 09:00", "2026-11-22 12:00"), &[(k(WIRED), 5), (m(SLX2), 2)]));
         w
     }
     fn service() -> Span {

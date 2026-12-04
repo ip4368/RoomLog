@@ -102,72 +102,84 @@ struct Released {
 
 pub fn control_app(control: Arc<Control>, secret: String) -> Router {
     let st = ControlState { control, secret: Arc::new(secret) };
-    let api = Router::new()
-        .route("/control/map", get(|State(st): State<ControlState>, Query(q): Query<Since>| async move { reply(st.control.map(q.since, now_ms())) }))
-        .route(
-            "/control/heartbeat",
-            post(|State(st): State<ControlState>, Json(b): Json<Heartbeat>| async move {
-                reply(st.control.heartbeat(&b.node, &b.addr, now_ms()))
-            }),
-        )
-        .route(
-            "/control/churches",
-            post(|State(st): State<ControlState>, Json(b): Json<NewChurch>| async move { reply(st.control.create(&b.slug, &b.name, now_ms())) }),
-        )
-        .route(
-            "/control/churches/by-slug/{slug}",
-            get(|State(st): State<ControlState>, Path(slug): Path<String>| async move { reply(st.control.find(&slug)) }),
-        )
-        .route(
-            "/control/churches/{id}",
-            delete(|State(st): State<ControlState>, Path(id): Path<i64>| async move { reply(st.control.delete_at(id, now_ms(), false)) }),
-        )
-        .route(
-            "/control/churches/{id}/close",
-            post(|State(st): State<ControlState>, Path(id): Path<i64>| async move {
-                reply(st.control.close(id, now_ms()).map(|at| json!({ "delete_after_ms": at })))
-            }),
-        )
-        .route(
-            "/control/churches/{id}/activate",
-            post(|State(st): State<ControlState>, Path(id): Path<i64>| async move { reply(st.control.activate(id)) }),
-        )
-        .route(
-            "/control/churches/{id}/abandon",
-            post(|State(st): State<ControlState>, Path(id): Path<i64>| async move { reply(st.control.abandon(id).map(|()| json!({ "ok": true }))) }),
-        )
-        .route(
-            "/control/churches/{id}/suspend",
-            post(|State(st): State<ControlState>, Path(id): Path<i64>| async move { reply(st.control.set_suspended(id, true)) }),
-        )
-        .route(
-            "/control/churches/{id}/resume",
-            post(|State(st): State<ControlState>, Path(id): Path<i64>| async move { reply(st.control.set_suspended(id, false)) }),
-        )
-        .route(
-            "/control/churches/{id}/move",
-            post(|State(st): State<ControlState>, Path(id): Path<i64>, Json(b): Json<MoveTo>| async move {
-                reply(st.control.start_move(id, b.to.as_deref(), now_ms()))
-            }),
-        )
-        .route(
-            "/control/churches/{id}/released",
-            post(|State(st): State<ControlState>, Path(id): Path<i64>, Json(b): Json<Released>| async move {
-                reply(st.control.released(id, &b.node, b.epoch, now_ms()))
-            }),
-        )
-        .route(
-            "/control/nodes/{id}/drain",
-            post(|State(st): State<ControlState>, Path(id): Path<String>| async move {
-                reply(st.control.drain(&id, now_ms()).map(|n| json!({ "moving": n })))
-            }),
-        )
-        .route(
-            "/control/nodes/{id}/undrain",
-            post(|State(st): State<ControlState>, Path(id): Path<String>| async move { reply(st.control.undrain(&id).map(|()| json!({ "ok": true }))) }),
-        )
-        .route_layer(middleware::from_fn(crate::on_blocking_pool))
-        .route_layer(middleware::from_fn_with_state(st.clone(), authorized));
+    let api =
+        Router::new()
+            .route(
+                "/control/map",
+                get(|State(st): State<ControlState>, Query(q): Query<Since>| async move { reply(st.control.map(q.since, now_ms())) }),
+            )
+            .route(
+                "/control/heartbeat",
+                post(|State(st): State<ControlState>, Json(b): Json<Heartbeat>| async move {
+                    reply(st.control.heartbeat(&b.node, &b.addr, now_ms()))
+                }),
+            )
+            .route(
+                "/control/churches",
+                post(|State(st): State<ControlState>, Json(b): Json<NewChurch>| async move {
+                    reply(st.control.create(&b.slug, &b.name, now_ms()))
+                }),
+            )
+            .route(
+                "/control/churches/by-slug/{slug}",
+                get(|State(st): State<ControlState>, Path(slug): Path<String>| async move { reply(st.control.find(&slug)) }),
+            )
+            .route(
+                "/control/churches/{id}",
+                delete(
+                    |State(st): State<ControlState>, Path(id): Path<i64>| async move { reply(st.control.delete_at(id, now_ms(), false)) },
+                ),
+            )
+            .route(
+                "/control/churches/{id}/close",
+                post(|State(st): State<ControlState>, Path(id): Path<i64>| async move {
+                    reply(st.control.close(id, now_ms()).map(|at| json!({ "delete_after_ms": at })))
+                }),
+            )
+            .route(
+                "/control/churches/{id}/activate",
+                post(|State(st): State<ControlState>, Path(id): Path<i64>| async move { reply(st.control.activate(id)) }),
+            )
+            .route(
+                "/control/churches/{id}/abandon",
+                post(|State(st): State<ControlState>, Path(id): Path<i64>| async move {
+                    reply(st.control.abandon(id).map(|()| json!({ "ok": true })))
+                }),
+            )
+            .route(
+                "/control/churches/{id}/suspend",
+                post(|State(st): State<ControlState>, Path(id): Path<i64>| async move { reply(st.control.set_suspended(id, true)) }),
+            )
+            .route(
+                "/control/churches/{id}/resume",
+                post(|State(st): State<ControlState>, Path(id): Path<i64>| async move { reply(st.control.set_suspended(id, false)) }),
+            )
+            .route(
+                "/control/churches/{id}/move",
+                post(|State(st): State<ControlState>, Path(id): Path<i64>, Json(b): Json<MoveTo>| async move {
+                    reply(st.control.start_move(id, b.to.as_deref(), now_ms()))
+                }),
+            )
+            .route(
+                "/control/churches/{id}/released",
+                post(|State(st): State<ControlState>, Path(id): Path<i64>, Json(b): Json<Released>| async move {
+                    reply(st.control.released(id, &b.node, b.epoch, now_ms()))
+                }),
+            )
+            .route(
+                "/control/nodes/{id}/drain",
+                post(|State(st): State<ControlState>, Path(id): Path<String>| async move {
+                    reply(st.control.drain(&id, now_ms()).map(|n| json!({ "moving": n })))
+                }),
+            )
+            .route(
+                "/control/nodes/{id}/undrain",
+                post(|State(st): State<ControlState>, Path(id): Path<String>| async move {
+                    reply(st.control.undrain(&id).map(|()| json!({ "ok": true })))
+                }),
+            )
+            .route_layer(middleware::from_fn(crate::on_blocking_pool))
+            .route_layer(middleware::from_fn_with_state(st.clone(), authorized));
     api.route("/healthz", get(|| async { "ok" })).with_state(st)
 }
 

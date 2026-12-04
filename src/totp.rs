@@ -122,11 +122,10 @@ pub fn is_on(conn: &Connection, user_id: Id) -> rusqlite::Result<bool> {
 /// Checks a code from the app, or a recovery code (which is then used up).
 /// `pending`: check against a secret still being set up.
 pub fn check(conn: &Connection, user_id: Id, code: &str, pending: bool) -> rusqlite::Result<Check> {
-    let (secret, recovery, last): (String, String, i64) = conn.query_row(
-        "SELECT totp_secret, totp_recovery, totp_last_step FROM users WHERE id = ?1",
-        [user_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
+    let (secret, recovery, last): (String, String, i64) =
+        conn.query_row("SELECT totp_secret, totp_recovery, totp_last_step FROM users WHERE id = ?1", [user_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
     let secret = match (secret.strip_prefix("pending:"), pending) {
         (Some(s), true) => s.to_string(),
         (None, false) if !secret.is_empty() => secret,
@@ -156,7 +155,9 @@ pub fn check(conn: &Connection, user_id: Id, code: &str, pending: bool) -> rusql
 pub enum Check {
     Ok,
     /// A recovery code, now used up; `left` remain.
-    Recovery { left: usize },
+    Recovery {
+        left: usize,
+    },
     /// Already used for a sign-in.
     Reused,
     Wrong,
@@ -197,7 +198,10 @@ mod tests {
 
     #[test]
     fn otpauth_uri() {
-        assert_eq!(uri("St Mary's", "olive", "ABC"), "otpauth://totp/St%20Mary%27s:olive?secret=ABC&issuer=St%20Mary%27s&digits=6&period=30");
+        assert_eq!(
+            uri("St Mary's", "olive", "ABC"),
+            "otpauth://totp/St%20Mary%27s:olive?secret=ABC&issuer=St%20Mary%27s&digits=6&period=30"
+        );
         assert!(qr_svg("otpauth://totp/x").starts_with("<?xml"));
     }
 }
