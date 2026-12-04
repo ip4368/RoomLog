@@ -49,17 +49,33 @@ fn recorded_until(conn: &Connection) -> rusqlite::Result<Option<NaiveDateTime>> 
     Ok(db::get_setting(conn, RECORDED_UNTIL)?.as_deref().and_then(parse_dt))
 }
 
-/// Freezes every occurrence that has ended since recording last got to. The
-/// first time, it reconstructs history from the current rules. Only writes
-/// when something ended, so a quiet church isn't copied to replicas daily.
+/// Freezes every occurrence that has ended since recording last got to, and
+/// moves `usage_recorded_until` up to now. The first time, it reconstructs
+/// history from the current rules. Anything about to rewrite the past calls
+/// this first: if the marker were left behind, the new rules' dates in the
+/// gap would later be recorded as if they had happened.
 pub fn record_past(conn: &Connection) -> rusqlite::Result<usize> {
+    record_up_to_now(conn, None, true)
+}
+
+/// The daily clean-up's recording: as `record_past`, but only writes when
+/// something ended, so a quiet church isn't copied to replicas daily. The
+/// marker may fall behind, which is safe because every change to the past
+/// calls `record_past` first.
+pub fn record_past_if_any(conn: &Connection) -> rusqlite::Result<usize> {
+    record_up_to_now(conn, None, false)
+}
+
+/// The first run (no marker yet) reconstructs from the earliest event, but
+/// not before `floor` if given, nor more than `BACKFILL_YEARS` back.
+fn record_up_to_now(conn: &Connection, floor: Option<NaiveDateTime>, always_mark: bool) -> rusqlite::Result<usize> {
     let now = db::local_now(conn);
     let until = recorded_until(conn)?;
     let n = match until {
         Some(from) => record_window(conn, from, now, false, None)?,
         None => {
             let earliest: Option<String> = conn.query_row("SELECT MIN(start_date) FROM events", [], |r| r.get(0))?;
-            let floor = now - Duration::days(BACKFILL_YEARS * 366);
+            let floor = floor.into_iter().fold(now - Duration::days(BACKFILL_YEARS * 366), NaiveDateTime::max);
             let from = earliest
                 .and_then(|d| NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok())
                 .map_or(now, |d| d.and_time(NaiveTime::MIN).max(floor));
@@ -68,25 +84,30 @@ pub fn record_past(conn: &Connection) -> rusqlite::Result<usize> {
             n
         }
     };
-    if n > 0 || until.is_none() {
+    if always_mark || n > 0 || until.is_none() {
         db::set_setting(conn, RECORDED_UNTIL, &fmt_dt(now))?;
     }
     Ok(n)
 }
 
 /// A new event may start in the past (staff entering a regular group's
-/// history): its dates before recording got to are added, marked
-/// reconstructed. Later ones are recorded as usual.
+/// history): all its dates up to now are added, marked reconstructed, since
+/// they were typed in afterwards. Then recording catches up as usual.
 pub fn record_new_event(conn: &Connection, event_id: Id) -> rusqlite::Result<usize> {
-    let Some(until) = recorded_until(conn)? else {
+    if recorded_until(conn)?.is_none() {
         return Ok(0); // the first run will reconstruct it
-    };
+    }
     let start: Option<String> = conn.query_row("SELECT start_date FROM events WHERE id = ?1", [event_id], |r| r.get(0)).optional()?;
     let Some(start) = start.and_then(|d| NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok()) else {
         return Ok(0);
     };
-    let from = start.and_time(NaiveTime::MIN).max(until - Duration::days(BACKFILL_YEARS * 366));
-    record_window(conn, from, until, true, Some(event_id))
+    let now = db::local_now(conn);
+    let from = start.and_time(NaiveTime::MIN).max(now - Duration::days(BACKFILL_YEARS * 366));
+    let n = record_window(conn, from, now, true, Some(event_id))?;
+    // Other events' dates since the marker are real history; this one's are
+    // already in, so they're skipped.
+    record_past(conn)?;
+    Ok(n)
 }
 
 /// Records occurrences ending in `(from, to]` (one event's, if `only`).
@@ -942,10 +963,12 @@ fn usage_csv(conn: &Connection, p: &Period) -> Result<String, ApiError> {
 /// saving it: the record is brought up to date in a transaction that's rolled
 /// back. A GET mustn't write, as a cluster node without a lease still answers
 /// GETs for churches that may have moved elsewhere (src/cluster/node.rs).
+/// Before the first daily clean-up (just after upgrading), nothing is
+/// recorded yet: only the period's own history is reconstructed, not years of it.
 fn with_recent<T>(conn: &Connection, q: &PeriodQuery, f: impl FnOnce(&Connection, &Period) -> Result<T, ApiError>) -> Result<T, ApiError> {
     let tx = conn.unchecked_transaction()?;
-    record_past(&tx)?;
     let p = Period::read(&tx, q)?;
+    record_up_to_now(&tx, Some(p.from.and_time(NaiveTime::MIN)), true)?;
     f(&tx, &p)
     // `tx` is dropped here, undoing the recording.
 }
@@ -1063,5 +1086,79 @@ mod recording_tests {
         assert_eq!(record_past(&conn).unwrap(), 0);
         conn.execute("DELETE FROM events WHERE id = 1", []).unwrap();
         assert_eq!(count("SELECT COUNT(*) FROM usage WHERE room_id = 1"), 4);
+    }
+
+    fn marker(conn: &Connection) -> NaiveDateTime {
+        recorded_until(conn).unwrap().unwrap()
+    }
+
+    fn event(conn: &Connection, id: Id, start: NaiveDate, recurrence: &str) {
+        conn.execute(
+            "INSERT INTO events(id, title, room_id, start_date, start_time, duration_minutes, recurrence)
+             VALUES (?1, 'Group', 1, ?2, '10:00', 60, ?3)",
+            params![id, start.to_string(), recurrence],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_change_after_a_quiet_spell_does_not_invent_history() {
+        let conn = db::open(":memory:").unwrap();
+        let now = db::local_now(&conn);
+        conn.execute("INSERT INTO rooms(id, name) VALUES (1, 'Hall')", []).unwrap();
+        event(&conn, 1, now.date() - Duration::days(20), "none");
+        assert_eq!(record_past(&conn).unwrap(), 1);
+        // Nothing has ended for three days.
+        let quiet_since = now - Duration::days(3);
+        db::set_setting(&conn, RECORDED_UNTIL, &fmt_dt(quiet_since)).unwrap();
+
+        // The daily clean-up doesn't write for a quiet church...
+        assert_eq!(record_past_if_any(&conn).unwrap(), 0);
+        assert_eq!(marker(&conn), parse_dt(&fmt_dt(quiet_since)).unwrap());
+        // ...but recording before a change catches the marker up,
+        assert_eq!(record_past(&conn).unwrap(), 0);
+        assert!(marker(&conn) >= now - Duration::minutes(1));
+        // so moving the event into the quiet days isn't recorded as having happened there.
+        conn.execute("UPDATE events SET start_date = ?1 WHERE id = 1", [(now.date() - Duration::days(2)).to_string()]).unwrap();
+        assert_eq!(record_past(&conn).unwrap(), 0);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM usage", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    }
+
+    #[test]
+    fn events_entered_afterwards_are_reconstructed_up_to_now() {
+        let conn = db::open(":memory:").unwrap();
+        let now = db::local_now(&conn);
+        conn.execute("INSERT INTO rooms(id, name) VALUES (1, 'Hall')", []).unwrap();
+        record_past(&conn).unwrap();
+        db::set_setting(&conn, RECORDED_UNTIL, &fmt_dt(now - Duration::days(3))).unwrap();
+        // One that really happened since the marker...
+        event(&conn, 1, now.date() - Duration::days(2), "none");
+        // ...and a weekly group typed in now: 8 days ago and yesterday, either side of the marker.
+        event(&conn, 2, now.date() - Duration::days(8), "weekly");
+
+        assert_eq!(record_new_event(&conn, 2).unwrap(), 2);
+        let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("SELECT COUNT(*) FROM usage WHERE event_id = 2 AND reconstructed = 1"), 2);
+        assert_eq!(count("SELECT COUNT(*) FROM usage WHERE event_id = 1 AND reconstructed = 0"), 1);
+        assert!(marker(&conn) >= now - Duration::minutes(1));
+        assert_eq!(record_past(&conn).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_first_report_reconstructs_only_its_period() {
+        let conn = db::open(":memory:").unwrap();
+        let today = db::local_now(&conn).date();
+        conn.execute("INSERT INTO rooms(id, name) VALUES (1, 'Hall')", []).unwrap();
+        event(&conn, 1, today - Duration::days(3 * 365), "weekly");
+        let from = today - Duration::days(28);
+        let q = PeriodQuery { from: Some(from.to_string()), to: Some(today.to_string()) };
+        let (n, earliest): (i64, String) = with_recent(&conn, &q, |c, _| {
+            Ok(c.query_row("SELECT COUNT(*), MIN(start_at) FROM usage", [], |r| Ok((r.get(0)?, r.get(1)?)))?)
+        })
+        .unwrap();
+        assert!((4..=5).contains(&n), "{n}");
+        assert!(earliest >= fmt_dt(from.and_time(NaiveTime::MIN)), "{earliest}");
+        // And the report didn't keep it.
+        assert_eq!(recorded_until(&conn).unwrap(), None);
     }
 }

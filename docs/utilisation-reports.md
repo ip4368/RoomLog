@@ -36,16 +36,19 @@ group, booking, attendees, whether it was cancelled, and the equipment it had an
   booking, editing or deleting a church event, deleting a room, and closing a loan whose
   groups agreed to manage with less;
 * not when a report is opened: a report adds what has ended since, in a transaction it rolls
-  back, so reading never writes (a cluster node without a lease still answers reads).
+  back, so reading never writes (a cluster node without a lease still answers reads). Before
+  the first daily clean-up after upgrading, a report reconstructs only its own period.
 
-`usage_recorded_until` (a setting) is how far recording has got. Recording only writes when
-something has ended, so a quiet church still isn't copied to replicas every day.
+`usage_recorded_until` (a setting) is how far recording has got. The daily clean-up only writes
+when something has ended, so a quiet church still isn't copied to replicas every day. Recording
+before a change always moves it up to now: otherwise the changed rules' dates in the quiet gap
+would later be recorded as if they had happened.
 
 * **Correcting one date** (cancelling it afterwards, a reduced need, or undoing either) updates
   that date's record: staff marking a no-show is a correction, not a rewrite.
 * **History from before recording began** is worked out from the rules as they are now (up to
-  five years back) and marked `reconstructed`, as are the past dates of events entered after
-  the fact (e.g. typing in a regular group that started in January). Reports say so.
+  five years back) and marked `reconstructed`, as are all the past dates of events entered
+  after the fact (e.g. typing in a regular group that started in January). Reports say so.
 * `usage` has **no foreign keys**: history outlives the room, event, group and booking it came
   from. A removed room appears in reports under the name it had.
 
