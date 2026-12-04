@@ -101,6 +101,41 @@ day, week (rooms × days), room (one room's week), month and list views.
 * Choosing a time on the calendar opens the normal booking form prefilled
   (`?room=&start=&end=`), so all the validation and clash checks stay in one place.
 
+## Calendar feeds (2026-12-04)
+
+People can subscribe to the public calendar from their own calendar app (`src/ical.rs`).
+`/calendar.ics` covers every bookable room and `/rooms/{id}/calendar.ics` covers one room.
+*Subscribe* on `/rooms` gives links for Google Calendar, Apple Calendar and Outlook
+(`webcal://`) and Outlook.com, and a link to copy.
+
+* **iCalendar subscription, not CalDAV.** A subscription is a URL that returns an `.ics`
+  file, which the app fetches again from time to time. Every calendar app supports it.
+  CalDAV is a two-way sync protocol: Google Calendar can't subscribe to an outside CalDAV
+  server, and the public calendar is read-only, so it would be a lot of work for nothing.
+* **Same data as `/rooms`.** The feed uses the same occurrence expansion and the same
+  `public_title` rules as `/api/public/availability`: bookable rooms only, approved
+  bookings and church events only, and external bookings shown as "Booked" unless the
+  organiser opted in. It holds nothing else about a booking.
+* **One event per date, no RRULE.** The feed runs from 31 days back to 366 days ahead.
+  Using RoomLog's own dates means the feed can't disagree with the app about "the last
+  Tuesday" or skipped dates. Cancelled dates are left out, and a subscribed app removes
+  anything that is no longer in the feed.
+* **Stable UIDs:** `{event_id}-{YYYYMMDD}-{rooms|room<id>}@{host}`. An event happens at
+  most once a day, so a time change updates the entry instead of duplicating it. The two
+  feeds use different UIDs, so subscribing to both doesn't confuse apps that match UIDs
+  across calendars.
+* **UTC times.** Times are converted from the church's time zone (the server's, if none is
+  set; Settings warns about this), so no VTIMEZONE is needed. In the hour skipped when the
+  clocks go forward, a time is read with the offset from before the change. When the
+  clocks go back, the first of the two repeated times is used.
+* **Fetching.** The feed is not rate limited, because Google fetches every subscriber's copy
+  from a few shared addresses. Generating it is cheap, the ETag leaves out DTSTAMP, and an
+  unchanged feed answers `If-None-Match` with 304. `REFRESH-INTERVAL`/`X-PUBLISHED-TTL`
+  ask for hourly updates. Apple and Outlook roughly follow that; Google Calendar ignores it
+  and refreshes every 8 to 24 hours or so. The Subscribe dialog says `/rooms` is the
+  up-to-date answer.
+* The service worker leaves `.ics` alone, so a browser never shows an old copy.
+
 ## Data model
 
 See migration 2 in `src/db.rs`: `rooms.bookable/capacity/public_notes`, `bookings`

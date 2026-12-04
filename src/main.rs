@@ -9,6 +9,7 @@ mod db;
 mod demo;
 mod engine;
 mod hours;
+mod ical;
 mod limits;
 mod maintenance;
 mod mydata;

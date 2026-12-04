@@ -3295,3 +3295,77 @@ async fn utilisation_is_recorded_and_survives_changes() {
     let (s, _) = c.call("GET", &format!("/api/reports/rooms?from={today}&to={start}"), None).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "end before start");
 }
+
+/// GET a non-JSON page, as a calendar app would (no cookie).
+async fn get_text(app: &Router, path: &str, headers: &[(&str, &str)]) -> (StatusCode, header::HeaderMap, String) {
+    let mut req = Request::builder().uri(path).header(header::HOST, "rooms.st-test.example");
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let resp = app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+    let (status, resp_headers) = (resp.status(), resp.headers().clone());
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, resp_headers, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+#[tokio::test]
+async fn calendar_feeds_show_the_public_calendar() {
+    let mut admin = Client::new();
+    admin.login_admin().await;
+    admin.ok("PUT", "/api/settings", Some(json!({"church_name": "St Test", "buffer_hours": 12, "time_zone": "Europe/London"}))).await;
+    let room = |name: &str, bookable: bool| json!({"name": name, "bookable": bookable});
+    let hall = admin.ok("POST", "/api/rooms", Some(room("Main Hall", true))).await["id"].as_i64().unwrap();
+    let chapel = admin.ok("POST", "/api/rooms", Some(room("Chapel", true))).await["id"].as_i64().unwrap();
+    let store = admin.ok("POST", "/api/rooms", Some(room("AV Store", false))).await["id"].as_i64().unwrap();
+    let youth = admin.ok("POST", "/api/groups", Some(json!({"name": "Youth"}))).await["id"].as_i64().unwrap();
+    let sunday = next_sunday();
+    let event = |title: &str, room: i64, group: Option<i64>, recurrence: &str| {
+        json!({"title": title, "room_id": room, "group_id": group, "start_date": sunday.to_string(),
+               "start_time": "10:00", "duration_minutes": 90, "recurrence": recurrence})
+    };
+    let service = admin.ok("POST", "/api/events", Some(event("Sunday Service", hall, None, "weekly"))).await["id"].as_i64().unwrap();
+    let club = admin.ok("POST", "/api/events", Some(event("Youth club", chapel, Some(youth), "none"))).await["id"].as_i64().unwrap();
+    admin.ok("POST", "/api/events", Some(event("Stocktake", store, None, "none"))).await;
+    // Next week's service is cancelled.
+    let skipped = sunday + Duration::days(7);
+    admin.ok("POST", "/api/overrides", Some(json!({"event_id": service, "occurrence_start": at(skipped, "10:00")}))).await;
+
+    let (s, h, ics) = get_text(&admin.app, "/calendar.ics", &[]).await;
+    assert_eq!(s, StatusCode::OK, "{ics}");
+    assert_eq!(h[header::CONTENT_TYPE], "text/calendar; charset=utf-8");
+    assert!(ics.starts_with("BEGIN:VCALENDAR\r\n") && ics.contains("X-WR-CALNAME:St Test rooms\r\n"), "{ics}");
+    assert!(ics.contains("SUMMARY:Sunday Service (Main Hall)\r\n"), "{ics}");
+    assert!(ics.contains("SUMMARY:Booked (Chapel)\r\n"), "a group's event keeps its name private: {ics}");
+    assert!(!ics.contains("Youth") && !ics.contains("Stocktake") && !ics.contains("AV Store"), "{ics}");
+    // Each date is its own event, in UTC from the church's time zone.
+    let london: chrono_tz::Tz = "Europe/London".parse().unwrap();
+    let start = crate::ical::to_utc(Some(london), sunday.and_hms_opt(10, 0, 0).unwrap()).format("%Y%m%dT%H%M%SZ");
+    let uid = |event: i64, date: NaiveDate, scope: &str| format!("UID:{event}-{}-{scope}@rooms.st-test.example\r\n", date.format("%Y%m%d"));
+    assert!(ics.contains(&format!("{}DTSTAMP:", uid(service, sunday, "rooms"))), "{ics}");
+    assert!(ics.contains(&format!("DTSTART:{start}\r\n")), "{ics}");
+    assert!(ics.contains(&uid(service, sunday + Duration::days(14), "rooms")), "repeats");
+    assert!(!ics.contains(&uid(service, skipped, "rooms")), "cancelled dates are left out");
+    // Next Sunday is 1 to 7 days away; the feed runs 366 days from today.
+    assert!(ics.contains(&uid(service, sunday + Duration::days(357), "rooms")), "a year ahead");
+    assert!(!ics.contains(&uid(service, sunday + Duration::days(378), "rooms")), "but no further");
+
+    // One room's feed.
+    let (s, _, chapel_ics) = get_text(&admin.app, &format!("/rooms/{chapel}/calendar.ics"), &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(chapel_ics.contains("X-WR-CALNAME:St Test: Chapel\r\n"), "{chapel_ics}");
+    assert!(chapel_ics.contains(&format!("{}DTSTAMP:", uid(club, sunday, &format!("room{chapel}")))), "{chapel_ics}");
+    assert!(chapel_ics.contains("SUMMARY:Booked\r\n") && !chapel_ics.contains("Sunday Service"), "{chapel_ics}");
+    for path in [format!("/rooms/{store}/calendar.ics"), "/rooms/999/calendar.ics".into()] {
+        assert_eq!(get_text(&admin.app, &path, &[]).await.0, StatusCode::NOT_FOUND, "{path}: not on the public calendar");
+    }
+
+    // Unchanged feeds answer 304; a change gives a new ETag.
+    let etag = h[header::ETAG].to_str().unwrap().to_string();
+    let (s, _, body) = get_text(&admin.app, "/calendar.ics", &[("if-none-match", &etag)]).await;
+    assert_eq!((s, body.as_str()), (StatusCode::NOT_MODIFIED, ""));
+    admin.ok("POST", "/api/events", Some(event("Carols", hall, None, "none"))).await;
+    let (s, h2, body) = get_text(&admin.app, "/calendar.ics", &[("if-none-match", &etag)]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_ne!(h2[header::ETAG], etag.as_str());
+    assert!(body.contains("SUMMARY:Carols (Main Hall)"));
+}

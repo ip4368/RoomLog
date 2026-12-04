@@ -259,6 +259,49 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
+// ------------------------------------------------------------- subscribe
+
+/** Calendar feed URL (src/ical.rs): every bookable room, or one. */
+function calFeedPath(roomId) {
+  return roomId ? `/rooms/${roomId}/calendar.ics` : '/calendar.ics';
+}
+
+/** "Subscribe": add the room calendar to Google, Apple, Outlook or any app that takes an iCal link. */
+function calSubscribe(rooms, current) {
+  const pick = h('select', { 'aria-label': 'Which rooms' },
+    h('option', { value: '' }, 'All rooms'),
+    rooms.map((r) => h('option', { value: r.id }, r.name)));
+  pick.value = current ? String(current.id) : '';
+  const links = h('div');
+  const draw = () => {
+    const https = `${location.origin}${calFeedPath(+pick.value)}`;
+    const webcal = https.replace(/^https?:/, 'webcal:');
+    const name = pick.value ? rooms.find((r) => String(r.id) === pick.value).name : 'Rooms';
+    const linkIn = h('input', { value: https, readonly: true, 'aria-label': 'Calendar link', onfocus: (e) => e.target.select() });
+    links.replaceChildren(
+      h('div', { class: 'row', style: 'margin:1rem 0' },
+        h('a', { class: 'btn primary', href: `https://calendar.google.com/calendar/r?cid=${encodeURIComponent(webcal)}`, target: '_blank', rel: 'noopener' }, 'Google Calendar'),
+        h('a', { class: 'btn', href: webcal }, 'Apple Calendar or Outlook'),
+        h('a', { class: 'btn', href: `https://outlook.live.com/calendar/0/addfromweb?url=${encodeURIComponent(https)}&name=${encodeURIComponent(name)}`, target: '_blank', rel: 'noopener' }, 'Outlook.com')),
+      field('Or copy the link into any calendar app (look for "subscribe" or "add from URL")', linkIn),
+      h('div', { class: 'row' }, h('button', { class: 'small', onclick: () => copyText(https) }, 'Copy link')));
+  };
+  pick.addEventListener('change', draw);
+  draw();
+  const dlg = h('dialog', {},
+    h('h2', { style: 'margin-top:0' }, 'Subscribe to this calendar'),
+    h('p', {}, 'Add these bookings to your own calendar. It updates itself when bookings change.'),
+    field('Rooms', pick),
+    links,
+    h('p', { class: 'muted small' },
+      'Calendar apps check for changes every few hours, and Google Calendar can take up to a day. ',
+      'Before booking, check this page: it is always up to date.'),
+    h('div', { class: 'row', style: 'margin-top:1rem' }, h('button', { onclick: () => dlg.close() }, 'Close')));
+  dlg.addEventListener('close', () => dlg.remove());
+  document.body.append(dlg);
+  dlg.showModal();
+}
+
 // ------------------------------------------------------------------- page
 
 /** The calendar page. staff: the console version, with requests and loans. */
@@ -326,6 +369,7 @@ async function pageCalendar(staff) {
     h('div', { class: 'row no-print' }, findBtn,
       staff ? h('a', { class: 'btn', href: '/admin/schedule', 'data-link': true }, 'Schedule') : null,
       staff && ctx.canBook ? h('a', { class: 'btn primary', href: '/admin/bookings/new', 'data-link': true }, '+ New booking') : null,
+      staff || !rooms.length ? null : h('button', { title: 'Add this calendar to Google, Apple or Outlook', onclick: () => calSubscribe(rooms, view === 'room' ? room : null) }, 'Subscribe'),
       staff ? null : h('a', { class: 'btn primary', href: '/book', 'data-link': true }, 'Book a room')));
 
   const filters = h('div', { class: 'cal-filters no-print' });
