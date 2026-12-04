@@ -2279,6 +2279,7 @@ async function pageSettings() {
     h('h1', {}, 'Settings'),
     accountCard(),
     form,
+    await calendarFeedCard(isAdmin),
     await dataProtectionCard(isAdmin),
     isAdmin ? whatsappCard() : null,
     dataCard,
@@ -2290,6 +2291,44 @@ async function pageSettings() {
           h('button', { class: 'small', onclick: () => copyText(link) }, 'Copy'));
       })),
   );
+}
+
+/** Settings → Calendar subscription: the church calendar as an .ics feed. */
+async function calendarFeedCard(isAdmin) {
+  const feed = await GET('/api/calendar-feed');
+  const replace = h('button', { class: 'small' }, feed.enabled ? 'Replace the link' : 'Create a calendar link');
+  replace.addEventListener('click', busy(replace, async () => {
+    if (feed.enabled && !confirm('Replace the calendar link? The old link stops working at once, and everyone using it will need the new one.')) return;
+    await POST('/api/calendar-feed/rotate');
+    toast('Calendar link ready');
+    route();
+  }));
+  const disable = feed.enabled ? h('button', { class: 'small' }, 'Turn the link off') : null;
+  if (disable) disable.addEventListener('click', busy(disable, async () => {
+    if (!confirm('Turn the calendar link off? Everyone subscribed through it will stop getting updates.')) return;
+    await POST('/api/calendar-feed/disable');
+    toast('Calendar link off');
+    route();
+  }));
+  const rows = [];
+  if (feed.enabled) {
+    const link = `${location.origin}${feed.path}`;
+    const webcal = `webcal://${location.host}${feed.path}`;
+    rows.push(
+      h('div', { class: 'row', style: 'margin-bottom:0.4rem' }, h('strong', {}, 'Calendar link'), h('a', { href: link, target: '_blank' }, link),
+        h('button', { class: 'small', onclick: () => copyText(link) }, 'Copy')),
+      h('div', { class: 'row', style: 'margin-bottom:0.4rem' }, h('strong', {}, 'Apple Calendar'), h('a', { href: webcal }, webcal),
+        h('button', { class: 'small', onclick: () => copyText(webcal) }, 'Copy')),
+      h('p', { class: 'muted small' }, 'In Google Calendar: Settings → Add calendar → From URL, paste the calendar link (do it on a computer; it then appears on phones too). On Apple devices, the Apple Calendar link opens Calendar directly.'),
+    );
+  } else if (!isAdmin) {
+    rows.push(h('p', { class: 'muted small' }, "An admin hasn't created a calendar link yet."));
+  }
+  return h('div', { class: 'card' }, h('h2', {}, 'Calendar subscription'),
+    h('p', {}, 'Share this private link with the congregation and they can add the church calendar — every bookable room, with the room in each event\u2019s name — to Google Calendar, Apple Calendar, Outlook or Thunderbird. It shows exactly what the public calendar shows, sensitive events as "Booked", and updates when their app next checks (Google can take up to a day).'),
+    h('p', { class: 'muted small' }, "Anyone with the link can see the calendar, so share it like a notice-sheet link, not on a public page. If it spreads further than you'd like, replace it."),
+    rows,
+    isAdmin ? h('div', { class: 'row' }, replace, disable) : needsRoleNote('admin'));
 }
 
 /** Download the whole church: asks for the password again (docs/gdpr-plan.md, C7). */

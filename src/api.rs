@@ -253,10 +253,12 @@ async fn export(
         copy.execute("DELETE FROM sessions", [])?;
         if b.without_passwords {
             copy.execute("UPDATE users SET password_hash = '!', totp_secret = '', totp_recovery = ''", [])?;
-            // Nor the church's Meta credentials for WhatsApp.
+            // Nor the church's Meta credentials for WhatsApp, or its
+            // calendar feed address (anyone holding the copy could read it).
             for key in crate::whatsapp::SECRET_SETTINGS {
                 copy.execute("DELETE FROM settings WHERE key = ?1", [key])?;
             }
+            copy.execute("DELETE FROM settings WHERE key = ?1", [crate::ical::TOKEN_SETTING])?;
         }
         copy.execute_batch("VACUUM")?;
         drop(copy);
@@ -2136,6 +2138,7 @@ pub fn router(state: AppState) -> Router {
         .merge(auth::routes())
         .merge(crate::platform::routes())
         .merge(bookings::routes())
+        .merge(crate::ical::routes())
         .merge(crate::whatsapp::routes())
         .merge(crate::mydata::routes())
         .merge(crate::privacy::routes())

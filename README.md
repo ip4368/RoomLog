@@ -421,6 +421,14 @@ Bookings that arrive by phone or email go in through **+ New booking** (*Save & 
 The public calendar shows church events by name and external bookings as "Booked", unless the
 organiser ticked *show the event name*. Pending requests aren't shown.
 
+People can also add the calendar to their own calendar app. Under
+**Settings → Calendar subscription** an admin creates the church's private `.ics` link
+(one feed for every bookable room, with the room in each event's name) to share with the
+congregation for Google Calendar, Apple Calendar, Outlook or Thunderbird. It shows exactly
+what the public calendar shows, and calendar apps refresh it themselves (Google can take up
+to a day). Replacing the link there stops the old one working at once; turning it off stops
+the feed altogether.
+
 ### The calendar
 
 Staff have **Calendar** (`/admin/calendar`); the public get the same calendar at `/rooms`.
@@ -552,6 +560,7 @@ DATABASE_PATH=demo.db cargo run -- seed-demo && DATABASE_PATH=demo.db ADMIN_PASS
 * `src/replica.rs`: continuous copies to S3 or a directory, and restoring them
 * `src/cluster/`: the control service, nodes and routers
 * `src/bookings.rs`: room booking API (staff + public)
+* `src/ical.rs`: the calendar subscription feed (`.ics` at an unguessable address) and its Settings endpoints
 * `src/api.rs`: the rest of the JSON API (admin + public)
 * `docs/room-booking.md`: why bookings work the way they do
 * `docs/equipment-kinds.md`: equipment kinds (the tree) and how availability works over it

@@ -44,6 +44,11 @@ pub const CHECK: Rule = Rule { burst: 60, every: Duration::from_secs(2) };
 /// Which limit applies to a request, if any. The name keys the bucket, so
 /// routes sharing a name share a budget.
 fn rule_for(method: &Method, path: &str) -> Option<(&'static str, Rule)> {
+    // Calendar feeds are polled by subscribers' apps (hourly at most), so
+    // they share the availability-check budget.
+    if method == Method::GET && path.starts_with("/calendar/") {
+        return Some(("check", CHECK));
+    }
     match (method.as_str(), path) {
         (
             "POST",

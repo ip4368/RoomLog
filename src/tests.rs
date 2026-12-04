@@ -82,6 +82,26 @@ impl Client {
         assert!(s.is_success(), "{method} {path} -> {s}: {v}");
         v
     }
+
+    /// Like `call_with`, but returns the body as text (for non-JSON responses).
+    async fn call_text(&mut self, method: &str, path: &str, headers: &[(&str, &str)]) -> (StatusCode, header::HeaderMap, String) {
+        let mut req = Request::builder().method(method).uri(path);
+        if let Some(h) = &self.host {
+            req = req.header(header::HOST, h);
+        }
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        if let Some(c) = &self.cookie {
+            req = req.header(header::COOKIE, c);
+        }
+        let req = req.body(Body::empty()).unwrap();
+        let resp = self.app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let resp_headers = resp.headers().clone();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, resp_headers, String::from_utf8_lossy(&bytes).into_owned())
+    }
 }
 
 /// Backups the upgrade made of the database at `path`.
@@ -2228,6 +2248,125 @@ async fn calendar_shows_events_pending_requests_and_clashes() {
     // The public availability carries the church's clock for the "now" line.
     let avail = public.ok("GET", &format!("/api/public/availability?from={sunday}"), None).await;
     assert!(avail["now"].is_string());
+}
+
+#[tokio::test]
+async fn calendar_feed_is_secret_ics_with_public_titles_only() {
+    let mut admin = Client::new();
+    admin.login_admin().await;
+    admin.ok("PUT", "/api/settings", Some(json!({"church_name": "Grace Church", "buffer_hours": 12, "time_zone": "UTC"}))).await;
+    let hall = admin.ok("POST", "/api/rooms", Some(json!({"name": "Main Hall"}))).await["id"].as_i64().unwrap();
+    let office = admin.ok("POST", "/api/rooms", Some(json!({"name": "Office", "bookable": false}))).await["id"].as_i64().unwrap();
+    let group = admin.ok("POST", "/api/groups", Some(json!({"name": "Youth", "contact_name": "Sam"}))).await["id"].as_i64().unwrap();
+    let sunday = next_sunday();
+    let service = admin
+        .ok(
+            "POST",
+            "/api/events",
+            Some(json!({"title": "Sunday Service", "room_id": hall, "start_date": sunday.to_string(),
+                        "start_time": "09:00", "duration_minutes": 120, "recurrence": "weekly",
+                        "notes": "Private staff note xyz"})),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    let cancelled = sunday + Duration::days(7);
+    admin
+        .ok("POST", "/api/overrides", Some(json!({"event_id": service, "occurrence_start": at(cancelled, "09:00"), "note": "Away day"})))
+        .await;
+    // A regular group's event stays "Booked", and a non-bookable room is left out.
+    let day = sunday + Duration::days(1);
+    admin
+        .ok(
+            "POST",
+            "/api/events",
+            Some(json!({"title": "Bereavement support", "room_id": hall, "group_id": group, "start_date": day.to_string(),
+                        "start_time": "10:00", "duration_minutes": 60, "recurrence": "none"})),
+        )
+        .await;
+    admin
+        .ok(
+            "POST",
+            "/api/events",
+            Some(json!({"title": "Office internal", "room_id": office, "start_date": day.to_string(),
+                        "start_time": "12:00", "duration_minutes": 60, "recurrence": "none"})),
+        )
+        .await;
+    // An approved external booking whose organiser did not opt to show its name.
+    let mut public = admin.same_system();
+    public
+        .ok(
+            "POST",
+            "/api/public/bookings",
+            Some(json!({"room_id": hall, "title": "Secret Wedding", "organiser_name": "Casey Secret",
+                        "email": "casey@example.org", "start_at": at(day, "14:00"), "end_at": at(day, "16:00")})),
+        )
+        .await;
+    let pending = admin.ok("GET", "/api/bookings?status=pending", None).await;
+    let wedding = pending.as_array().unwrap().iter().find(|b| b["title"] == "Secret Wedding").unwrap()["id"].as_i64().unwrap();
+    admin.ok("POST", &format!("/api/bookings/{wedding}/approve"), Some(json!({}))).await;
+
+    // No feed until an admin creates the link; non-admins cannot create one.
+    let info = admin.ok("GET", "/api/calendar-feed", None).await;
+    assert_eq!(info, json!({"enabled": false, "path": null}), "{info}");
+    assert_eq!(public.call("GET", "/api/calendar-feed", None).await.0, StatusCode::UNAUTHORIZED);
+    admin.ok("POST", "/api/users", Some(json!({"username": "av", "display_name": "AV", "roles": ["av"], "password": "password1"}))).await;
+    let mut av = admin.same_system();
+    av.login("av", "password1").await;
+    assert_eq!(av.call("POST", "/api/calendar-feed/rotate", Some(json!({}))).await.0, StatusCode::FORBIDDEN);
+
+    let created = admin.ok("POST", "/api/calendar-feed/rotate", Some(json!({}))).await;
+    assert_eq!(created["enabled"], true, "{created}");
+    let path = created["path"].as_str().unwrap().to_string();
+    assert!(path.starts_with("/calendar/") && path.ends_with(".ics"), "{path}");
+    assert!(path.len() > "/calendar/.ics".len() + 20, "the link is unguessable: {path}");
+
+    // Anyone with the link can fetch it, without logging in.
+    let (s, headers, body) = public.call_text("GET", &path, &[]).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(headers[header::CONTENT_TYPE].to_str().unwrap().starts_with("text/calendar"), "{headers:?}");
+    assert!(headers[header::CACHE_CONTROL].to_str().unwrap().contains("private"), "{headers:?}");
+    let etag = headers[header::ETAG].to_str().unwrap().to_string();
+    assert!(body.starts_with("BEGIN:VCALENDAR\r\n"), "{body}");
+    for expect in [
+        "VERSION:2.0",
+        "X-WR-CALNAME:Grace Church",
+        "REFRESH-INTERVAL;VALUE=DURATION:PT1H",
+        "SUMMARY:Sunday Service — Main Hall",
+        "LOCATION:Main Hall",
+        "SUMMARY:Booked — Main Hall",
+        &format!("DTSTART:{}T090000Z", sunday.format("%Y%m%d")),
+        &format!("DTSTART:{}T090000Z", (sunday + Duration::days(14)).format("%Y%m%d")),
+    ] {
+        assert!(body.contains(expect), "{expect} in {body}");
+    }
+    for hidden in
+        ["Bereavement", "Secret Wedding", "Casey Secret", "casey@example.org", "Office internal", "Private staff note xyz", "Away day"]
+    {
+        assert!(!body.contains(hidden), "{hidden} must not leak into the feed: {body}");
+    }
+    assert!(!body.contains(&format!("DTSTART:{}T090000Z", cancelled.format("%Y%m%d"))), "the cancelled date is left out: {body}");
+    assert!(body.split("\r\n").all(|l| l.len() <= 75), "lines are folded to 75 octets: {body}");
+
+    // UIDs are stable across fetches, and the ETag is honoured.
+    let uids = |b: &str| b.lines().filter(|l| l.starts_with("UID:")).map(str::to_string).collect::<Vec<_>>();
+    let (s, _, again) = public.call_text("GET", &path, &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(uids(&body), uids(&again));
+    assert_eq!(public.call_text("GET", &path, &[("if-none-match", &etag)]).await.0, StatusCode::NOT_MODIFIED);
+
+    // A wrong link is a plain 404, and replacing the link kills the old one.
+    assert_eq!(public.call_text("GET", "/calendar/not-the-token.ics", &[]).await.0, StatusCode::NOT_FOUND);
+    let replaced = admin.ok("POST", "/api/calendar-feed/rotate", Some(json!({}))).await;
+    let new_path = replaced["path"].as_str().unwrap().to_string();
+    assert_ne!(new_path, path);
+    assert_eq!(public.call_text("GET", &path, &[]).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(public.call_text("GET", &new_path, &[]).await.0, StatusCode::OK);
+
+    // Turning it off kills the link too.
+    let off = admin.ok("POST", "/api/calendar-feed/disable", Some(json!({}))).await;
+    assert_eq!(off, json!({"enabled": false, "path": null}), "{off}");
+    assert_eq!(public.call_text("GET", &new_path, &[]).await.0, StatusCode::NOT_FOUND);
 }
 
 // ---------------------------------------------------------------- WhatsApp

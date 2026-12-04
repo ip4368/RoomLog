@@ -447,7 +447,7 @@ fn check_clashes(conn: &Connection, room_id: Id, rule: &Rule, exclude_event: Opt
 /// external bookings only if the organiser chose to show it.
 /// What the public sees of an event's name: an approved booking's follows
 /// the organiser's choice, a church event its own setting.
-fn public_title(event_id: Id, title: &str, booked: &HashMap<Id, (Id, bool)>, private: &HashSet<Id>) -> String {
+pub(crate) fn public_title(event_id: Id, title: &str, booked: &HashMap<Id, (Id, bool)>, private: &HashSet<Id>) -> String {
     match booked.get(&event_id) {
         Some((_, false)) => "Booked".into(),
         Some((_, true)) => title.to_string(),

@@ -352,7 +352,8 @@ pub fn notice(conn: &Connection, hosted: bool) -> rusqlite::Result<Value> {
             "Staff who handle room bookings see the details of room requests; staff who handle equipment see the \
              details of loan requests and the regular groups' contacts; our administrators see everything. We don't \
              sell your details or share them for marketing.",
-            "The public calendar shows a booked room as \"Booked\" unless you chose to show your event's name. If we \
+            "The public calendar shows a booked room as \"Booked\" unless you chose to show your event's name; the \
+             calendar link the church can share for people's calendar apps shows the same. If we \
              need to ask a regular group to manage with less equipment for your event, we tell them your \
              organisation's name and the dates, not your contact details.",
         ]}),

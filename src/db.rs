@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime};
+use chrono::{DateTime, Duration, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
@@ -697,6 +697,39 @@ pub fn set_setting(conn: &Connection, key: &str, value: &str) -> rusqlite::Resul
         params![key, value],
     )?;
     Ok(())
+}
+
+pub fn delete_setting(conn: &Connection, key: &str) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
+    Ok(())
+}
+
+/// The church's time zone from its setting, or `None` for the server's
+/// local zone. Never fails, like `local_now`.
+pub fn church_time_zone(conn: &Connection) -> Option<chrono_tz::Tz> {
+    match get_setting(conn, "time_zone") {
+        Ok(v) => parse_time_zone(v.as_deref().unwrap_or("")).unwrap_or(None),
+        Err(e) => {
+            tracing::error!("reading the time zone setting: {e}");
+            None
+        }
+    }
+}
+
+/// A stored (naive, church-local) time as UTC. Times in the repeated hour
+/// when clocks go back take the earlier reading; a time in the skipped hour
+/// when clocks go forward never happened on a wall clock, so it is read as
+/// if it were already UTC.
+pub fn to_utc(local: NaiveDateTime, zone: Option<chrono_tz::Tz>) -> DateTime<Utc> {
+    let resolve = |r: LocalResult<DateTime<Utc>>| match r {
+        LocalResult::Single(d) => d,
+        LocalResult::Ambiguous(d, _) => d,
+        LocalResult::None => local.and_utc(),
+    };
+    match zone {
+        Some(tz) => resolve(tz.from_local_datetime(&local).map(|d| d.with_timezone(&Utc))),
+        None => resolve(chrono::Local.from_local_datetime(&local).map(|d| d.with_timezone(&Utc))),
+    }
 }
 
 // ------------------------------------------------------------------ events
