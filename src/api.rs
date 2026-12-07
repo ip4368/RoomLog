@@ -1070,7 +1070,8 @@ async fn schedule(staff: Staff, church: Church, Query(q): Query<ScheduleQuery>) 
 /// Pending dates are flagged if they overlap something already in the room
 /// (`clash`) or another pending request (`competing`).
 async fn calendar(_: Staff, church: Church, Query(q): Query<ScheduleQuery>) -> ApiResult<Value> {
-    let conn = church.conn();
+    let mut conn = church.conn();
+    crate::waitlist::run_expiry(&mut conn)?;
     let today = now(&conn);
     let from = q.from.as_deref().and_then(|f| NaiveDate::parse_from_str(f, "%Y-%m-%d").ok()).unwrap_or_else(|| today.date());
     let days = q.days.unwrap_or(7).clamp(1, 62);
@@ -1112,11 +1113,13 @@ async fn calendar(_: Staff, church: Church, Query(q): Query<ScheduleQuery>) -> A
         .iter()
         .map(|p| {
             let s = span(p.start, p.end);
-            let clash = occ.iter().any(|o| !o.cancelled && o.room_id == p.room_id && s.overlaps(&span(o.start, o.end)));
+            let waitlist_hold = !crate::waitlist::blockers_for_booking(&conn, p.room_id, &[s], p.booking_id).unwrap_or_default().is_empty();
+            let clash = waitlist_hold || occ.iter().any(|o| !o.cancelled && o.room_id == p.room_id && s.overlaps(&span(o.start, o.end)));
             let competing =
                 pending.iter().any(|x| x.booking_id != p.booking_id && x.room_id == p.room_id && s.overlaps(&span(x.start, x.end)));
             let mut v = serde_json::to_value(p).unwrap_or(Value::Null);
             v["clash"] = json!(clash);
+            v["waitlist_hold"] = json!(waitlist_hold);
             v["competing"] = json!(competing);
             v
         })

@@ -644,6 +644,9 @@ async fn approve(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): Json
 /// Approves a pending booking, re-checking for clashes under the database
 /// lock. `by` is who decided, shown on the booking.
 pub(crate) fn approve_booking(conn: &mut Connection, id: Id, b: &ApproveIn, by: &str) -> Result<Value, ApiError> {
+    // A freed slot may be on offer even if its freeing didn't run the offer
+    // pass (for example an event was moved): settle that before deciding.
+    crate::waitlist::run_expiry(conn)?;
     let bk = get_booking(conn, id)?;
     privacy::refuse_if_paused(bk.paused)?;
     if bk.status != "pending" {
@@ -658,6 +661,29 @@ pub(crate) fn approve_booking(conn: &mut Connection, id: Id, b: &ApproveIn, by: 
     }
     if b.skip_clashing && !b.force && check.clashes.len() == check.dates.len() {
         return Err(ApiError::conflict("Every date clashes, so there is nothing left to approve", None));
+    }
+    // The waitlist asked first: a live offer, or another waiter's claimed
+    // booking still to be decided, holds these times. Only a deliberate
+    // "approve anyway" (`force`) jumps it. Dates being skipped don't count.
+    if !b.force {
+        let skipped_starts: std::collections::HashSet<_> =
+            if b.skip_clashing { check.clashes.iter().map(|c| c.start).collect() } else { Default::default() };
+        let active_dates: Vec<Span> = check.dates.iter().copied().filter(|d| !skipped_starts.contains(&d.start)).collect();
+        let blockers = crate::waitlist::blockers_for_booking(conn, bk.room_id, &active_dates, id)?;
+        if let Some(first) = blockers.first() {
+            let msg = if first.status == "offered" {
+                format!(
+                    "This time is on offer to someone on the waitlist until {}; let them claim or decline it first, remove their waitlist entry, or approve anyway",
+                    first.offer_expires_at.map_or_else(|| "the offer ends".to_string(), |x| x.format("%a %-d %b %H:%M").to_string())
+                )
+            } else {
+                format!(
+                    "Someone on the waitlist has claimed this time and their booking (# {}) is still to be decided; decide that booking first, or approve anyway",
+                    first.booking_id.unwrap_or_default()
+                )
+            };
+            return Err(ApiError::conflict(msg, Some(json!({ "waitlist_entry_id": first.id, "waitlist_booking_id": first.booking_id }))));
+        }
     }
 
     if b.create_group && !b.contact_agreed {
@@ -847,11 +873,26 @@ async fn delete(staff: Staff, church: Church, Extension(client): Extension<limit
 }
 
 async fn detail(staff: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
-    let conn = church.conn();
+    let mut conn = church.conn();
+    crate::waitlist::run_expiry(&mut conn)?;
     let bk = contact_for(get_booking(&conn, id)?, &staff);
     let check = check_clashes(&conn, bk.room_id, &bk.rule, bk.event_id)?;
     let pending = bk.status == "pending";
     let competing = if pending { competing_pending(&conn, id, bk.room_id, &check.dates)? } else { vec![] };
+    let waitlist_blockers: Vec<Value> = if pending {
+        crate::waitlist::blockers_for_booking(&conn, bk.room_id, &check.dates, id)?
+            .iter()
+            .map(|e| {
+                json!({
+                    "id": e.id, "status": e.status, "title": e.title, "organiser_name": e.organiser_name,
+                    "start_at": e.start, "end_at": e.end, "offer_expires_at": e.offer_expires_at,
+                    "booking_id": e.booking_id,
+                })
+            })
+            .collect()
+    } else {
+        vec![]
+    };
     let needs: Vec<(Want, i64)> = bk.needs.iter().map(|n| (n.want, n.quantity)).collect();
     let impact = if pending { equipment_impact(&conn, bk.room_id, &check.dates, &needs)? } else { vec![] };
     // Dates staff cancelled on the live event (e.g. skipped clashes, holidays).
@@ -867,6 +908,7 @@ async fn detail(staff: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<V
         "dates": check.dates,
         "clashes": check.clashes,
         "competing_pending": competing,
+        "waitlist_blockers": waitlist_blockers,
         "equipment_impact": impact,
         "cancelled_dates": cancelled_dates,
         "booked_events": booked,
@@ -950,7 +992,8 @@ struct AvailabilityQuery {
 
 /// Busy times per bookable room: the public replacement for the old spreadsheet.
 async fn public_availability(church: Church, Query(q): Query<AvailabilityQuery>) -> ApiResult<Value> {
-    let conn = church.conn();
+    let mut conn = church.conn();
+    crate::waitlist::run_expiry(&mut conn)?;
     let from = q.from.as_deref().and_then(|f| NaiveDate::parse_from_str(f, "%Y-%m-%d").ok()).unwrap_or_else(|| now(&conn).date());
     let days = q.days.unwrap_or(7).clamp(1, 42);
     let start = from.and_time(NaiveTime::MIN);
@@ -962,7 +1005,7 @@ async fn public_availability(church: Church, Query(q): Query<AvailabilityQuery>)
         .collect::<Result<_, _>>()?;
     let booked = db::booked_events(&conn)?;
     let private = db::private_events(&conn)?;
-    let busy: Vec<Value> = db::expand_occurrences(&conn, &window)?
+    let mut busy: Vec<Value> = db::expand_occurrences(&conn, &window)?
         .into_iter()
         .filter(|o| !o.cancelled && bookable.contains_key(&o.room_id))
         .map(|o| {
@@ -970,26 +1013,81 @@ async fn public_availability(church: Church, Query(q): Query<AvailabilityQuery>)
                          "title": public_title(o.event_id, &o.title, &booked, &private) })
         })
         .collect();
+    // A slot on offer to the waitlist is held for that organiser: show it as
+    // booked, so nobody else plans around a room they can't have yet.
+    for e in crate::waitlist::offered_entries(&conn)? {
+        if bookable.contains_key(&e.room_id) && e.span().overlaps(&window) {
+            busy.push(json!({ "room_id": e.room_id, "start": e.start, "end": e.end, "title": "Booked" }));
+        }
+    }
+    busy.sort_by(|a, b| a["start"].as_str().cmp(&b["start"].as_str()));
     Ok(Json(json!({ "from": from, "days": days, "now": now(&conn), "busy": busy })))
 }
 
 async fn public_check(church: Church, Json(b): Json<BookingIn>) -> ApiResult<Value> {
-    let conn = church.conn();
+    let mut conn = church.conn();
+    crate::waitlist::run_expiry(&mut conn)?;
     let slot = validate_slot(&conn, &b, true)?;
     let check = check_clashes(&conn, slot.room_id, &slot.rule, None)?;
-    Ok(Json(public_check_json(&conn, &check)?))
+    let mut out = public_check_json(&conn, &check)?;
+    let mut hold = false;
+    for date in &check.dates {
+        hold |= crate::waitlist::has_hold(&conn, slot.room_id, *date)?;
+    }
+    out["waitlist_hold"] = json!(hold);
+    Ok(Json(out))
 }
 
 async fn public_create(church: Church, Json(b): Json<BookingIn>) -> ApiResult<Value> {
     let mut conn = church.conn();
+    crate::waitlist::run_expiry(&mut conn)?;
     let slot = validate_slot(&conn, &b, true)?;
     let contact = validate_contact(&b, true)?;
     let check = check_clashes(&conn, slot.room_id, &slot.rule, None)?;
+    // One date that is taken — occupied, on offer to the waitlist, or claimed
+    // by a waiter whose booking is still to be decided — joins the waitlist
+    // behind everyone already waiting, instead of jumping them as a competing
+    // pending booking. A series stays a booking request (the waitlist is for
+    // single dates; the office can still approve its free dates), and approval
+    // refuses to jump a live hold.
+    if check.dates.len() == 1 && crate::waitlist::slot_taken(&conn, slot.room_id, check.dates[0])? {
+        let hold = crate::waitlist::has_hold(&conn, slot.room_id, check.dates[0])?;
+        let waiting = crate::waitlist::Validated {
+            room_id: slot.room_id,
+            span: check.dates[0],
+            title: contact.title.clone(),
+            organiser_name: contact.organiser_name.clone(),
+            organisation: contact.organisation.clone(),
+            email: contact.email.clone(),
+            phone: contact.phone.clone(),
+            attendees: contact.attendees,
+            needs: slot.needs.clone(),
+            av_support: b.av_support,
+            public_title: b.public_title,
+            notes: contact.notes.clone(),
+            whatsapp_updates: b.whatsapp_updates,
+        };
+        let t = now(&conn);
+        let tx = conn.transaction()?;
+        let entry = crate::waitlist::join(&tx, &waiting, t)?;
+        tx.commit()?;
+        let position = crate::waitlist::position_of(&conn, &entry)?;
+        let token = entry.token.clone();
+        let mut check_json = public_check_json(&conn, &check)?;
+        check_json["waitlist_hold"] = json!(hold);
+        return Ok(Json(json!({
+            "token": token,
+            "waitlisted": true,
+            "position": position,
+            "waitlist": crate::waitlist::entry_json(&conn, &entry, position, true)?,
+            "check": check_json,
+        })));
+    }
     let tx = conn.transaction()?;
     let (id, token) = write_booking(&tx, None, &slot, &contact, &b)?;
     whatsapp::booking_requested(&tx, id, check.clashes.len())?;
     tx.commit()?;
-    Ok(Json(json!({ "token": token, "check": public_check_json(&conn, &check)? })))
+    Ok(Json(json!({ "token": token, "waitlisted": false, "check": public_check_json(&conn, &check)? })))
 }
 
 /// When and where a booking is now: once approved, staff may have adjusted the

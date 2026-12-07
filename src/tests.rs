@@ -810,6 +810,106 @@ async fn room_booking_waitlist_workflow() {
 }
 
 #[tokio::test]
+async fn direct_bookings_cant_jump_the_waitlist() {
+    let mut admin = Client::new();
+    admin.login_admin().await;
+    let hall = admin.ok("POST", "/api/rooms", Some(json!({"name": "Main Hall"}))).await["id"].as_i64().unwrap();
+    let mic = admin.ok("POST", "/api/equipment", Some(json!({"name": "SM58"}))).await["id"].as_i64().unwrap();
+    admin.ok("PUT", "/api/stock", Some(json!({"room_id": hall, "type_id": mic, "quantity": 4}))).await;
+    admin
+        .ok(
+            "POST",
+            "/api/users",
+            Some(json!({"username": "office", "display_name": "Olive Office", "roles": ["bookings"], "password": "password1"})),
+        )
+        .await;
+    let mut office = admin.same_system();
+    office.login("office", "password1").await;
+    let mut public = admin.same_system();
+    let tuesday = next_sunday() + Duration::days(2);
+    let taken = office
+        .ok(
+            "POST",
+            "/api/bookings",
+            Some(json!({"room_id": hall, "title": "Choir rehearsal", "organiser_name": "Casey",
+                        "email": "choir@example.org", "start_at": at(tuesday, "19:00"), "end_at": at(tuesday, "21:00")})),
+        )
+        .await;
+    office.ok("POST", &format!("/api/bookings/{}/approve", taken["id"]), Some(json!({}))).await;
+
+    let request = |name: &str, mics: i64| {
+        json!({"room_id": hall, "title": format!("{name}'s night"), "organiser_name": name,
+               "email": format!("{}@example.org", name.to_lowercase()),
+               "start_at": at(tuesday, "19:00"), "end_at": at(tuesday, "21:00"),
+               "needs": [{"type_id": mic, "quantity": mics}], "av_support": true, "public_title": true})
+    };
+    // Ana joins the waitlist. Ben asks to book the taken slot directly: he
+    // joins the queue behind her instead of becoming a pending booking.
+    let ana = public.ok("POST", "/api/public/waitlist", Some(request("Ana", 1))).await;
+    let ben = public.ok("POST", "/api/public/bookings", Some(request("Ben", 2))).await;
+    assert_eq!((ben["waitlisted"].as_bool(), ben["position"].as_i64()), (Some(true), Some(2)), "{ben}");
+    assert!(office.ok("GET", "/api/bookings?status=pending", None).await.as_array().unwrap().is_empty(), "Ben is not pending");
+    let queue = office.ok("GET", "/api/waitlist", None).await;
+    assert_eq!(queue.as_array().unwrap().iter().map(|e| e["organiser_name"].as_str().unwrap()).collect::<Vec<_>>(), ["Ana", "Ben"]);
+    assert_eq!(queue[1]["needs"][0]["quantity"], 2, "Ben's equipment ask is kept for his claim: {queue}");
+    let (ana_token, ben_token) = (ana["token"].as_str().unwrap().to_string(), ben["token"].as_str().unwrap().to_string());
+
+    // The room frees up and Ana is offered it. The public calendar and the
+    // availability check show the held time, not a free room.
+    public.ok("POST", &format!("/api/public/bookings/{}/cancel", taken["token"].as_str().unwrap()), None).await;
+    assert_eq!(public.ok("GET", &format!("/api/public/waitlist/{ana_token}"), None).await["status"], "offered");
+    let avail = public.ok("GET", &format!("/api/public/availability?from={tuesday}&days=1"), None).await;
+    let held_at = format!("{}:00", at(tuesday, "19:00"));
+    assert!(avail["busy"].as_array().unwrap().iter().any(|b| b["start"] == held_at.as_str()), "the offered slot shows as busy: {avail}");
+    let check = public
+        .ok(
+            "POST",
+            "/api/public/bookings/check",
+            Some(json!({"room_id": hall, "start_at": at(tuesday, "19:00"), "end_at": at(tuesday, "21:00")})),
+        )
+        .await;
+    assert_eq!(check["waitlist_hold"], true, "{check}");
+
+    // Cy asks for the room before Ana claims: he queues behind Ben.
+    let cy = public.ok("POST", "/api/public/bookings", Some(request("Cy", 1))).await;
+    assert_eq!((cy["waitlisted"].as_bool(), cy["position"].as_i64()), (Some(true), Some(3)), "{cy}");
+    let cy_token = cy["token"].as_str().unwrap().to_string();
+
+    // Even a booking staff put in by hand can't be approved over Ana's offer.
+    let gus = office.ok("POST", "/api/bookings", Some(request("Gus", 1))).await["id"].as_i64().unwrap();
+    let (s, v) = office.call("POST", &format!("/api/bookings/{gus}/approve"), Some(json!({}))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("waitlist"), "{v}");
+
+    // Ana claims with her equipment and AV asks intact; Gus still can't jump
+    // her pending booking, but hers can be approved as usual.
+    let claimed = public.ok("POST", &format!("/api/public/waitlist/{ana_token}/claim"), Some(json!({}))).await;
+    let ana_booking = claimed["booking_id"].as_i64().unwrap();
+    let booking = office.ok("GET", &format!("/api/bookings/{ana_booking}"), None).await;
+    assert_eq!(booking["booking"]["needs"][0]["quantity"], 1);
+    assert_eq!((booking["booking"]["av_support"].as_bool(), booking["booking"]["public_title"].as_bool()), (Some(true), Some(true)));
+    let (s, _) = office.call("POST", &format!("/api/bookings/{gus}/approve"), Some(json!({}))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "Ana's claimed booking is decided first");
+    office.ok("POST", &format!("/api/bookings/{ana_booking}/approve"), Some(json!({}))).await;
+
+    // Ana's booking is cancelled: Ben is offered the room, not Gus or Cy.
+    office.ok("POST", &format!("/api/bookings/{ana_booking}/status"), Some(json!({"status": "cancelled"}))).await;
+    assert_eq!(public.ok("GET", &format!("/api/public/waitlist/{ben_token}"), None).await["status"], "offered");
+    let (s, _) = office.call("POST", &format!("/api/bookings/{gus}/approve"), Some(json!({}))).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    public.ok("POST", &format!("/api/public/waitlist/{ben_token}/decline"), Some(json!({}))).await;
+    assert_eq!(public.ok("GET", &format!("/api/public/waitlist/{cy_token}"), None).await["status"], "offered");
+
+    // Staff can still deliberately approve Gus ahead of Cy — but Cy goes
+    // back to waiting for the slot rather than losing his place, and is
+    // offered it again when Gus's booking is cancelled.
+    office.ok("POST", &format!("/api/bookings/{gus}/approve"), Some(json!({"force": true}))).await;
+    assert_eq!(public.ok("GET", &format!("/api/public/waitlist/{cy_token}"), None).await["status"], "waiting");
+    office.ok("POST", &format!("/api/bookings/{gus}/status"), Some(json!({"status": "cancelled"}))).await;
+    assert_eq!(public.ok("GET", &format!("/api/public/waitlist/{cy_token}"), None).await["status"], "offered");
+}
+
+#[tokio::test]
 async fn waitlist_manual_promotion_and_event_cancellation_offer() {
     let mut admin = Client::new();
     admin.login_admin().await;
@@ -2358,15 +2458,17 @@ async fn calendar_shows_events_pending_requests_and_clashes() {
         json!({"room_id": room, "title": title, "organiser_name": "Casey", "email": "c@example.org",
                "start_at": start, "end_at": end})
     };
-    // Overlaps the service; two requests competing for the lounge; one free.
-    for (room, title, s, e) in [
-        (hall, "Clashing", "11:00", "13:00"),
-        (lounge, "First", "14:00", "16:00"),
-        (lounge, "Second", "15:00", "17:00"),
-        (hall, "Free", "13:00", "14:00"),
-    ] {
+    // Two requests competing for the lounge; one free. The clashing one is a
+    // series, so it stays a pending request: a single taken date would join
+    // the waitlist instead.
+    for (room, title, s, e) in [(lounge, "First", "14:00", "16:00"), (lounge, "Second", "15:00", "17:00"), (hall, "Free", "13:00", "14:00")]
+    {
         public.ok("POST", "/api/public/bookings", Some(request(room, title, at(sunday, s), at(sunday, e)))).await;
     }
+    let mut clashing = request(hall, "Clashing", at(sunday, "11:00"), at(sunday, "13:00"));
+    clashing["recurrence"] = json!("weekly");
+    clashing["until"] = json!(next.to_string());
+    public.ok("POST", "/api/public/bookings", Some(clashing)).await;
 
     let (s, _) = public.call("GET", "/api/calendar", None).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED, "the staff calendar needs a login");
@@ -2390,7 +2492,7 @@ async fn calendar_shows_events_pending_requests_and_clashes() {
         let p = pending.iter().find(|p| p["title"] == title).unwrap();
         (p["clash"].as_bool().unwrap(), p["competing"].as_bool().unwrap())
     };
-    assert_eq!(pending.len(), 4);
+    assert_eq!(pending.len(), 5, "the clashing series has two dates in a fortnight");
     assert_eq!(flags("Clashing"), (true, false));
     assert_eq!(flags("First"), (false, true));
     assert_eq!(flags("Second"), (false, true));
@@ -2898,11 +3000,15 @@ mod whatsapp_flows {
             .await;
         let mut public = sys.admin.same_system();
         let request = |title: &str, start: String, end: String| json!({"room_id": hall, "title": title, "organiser_name": "Casey", "email": "c@example.org", "start_at": start, "end_at": end});
-        // Clashes: a message to decide in RoomLog, but no poll.
-        public.ok("POST", "/api/public/bookings", Some(request("Clash", at(sunday, "10:00"), at(sunday, "11:00")))).await;
+        // Clashes: a message to decide in RoomLog, but no poll. (A series:
+        // one taken date would join the waitlist rather than become a booking.)
+        let mut clash = request("Clash", at(sunday, "10:00"), at(sunday, "11:00"));
+        clash["recurrence"] = json!("weekly");
+        clash["until"] = json!((sunday + chrono::Duration::days(7)).to_string());
+        public.ok("POST", "/api/public/bookings", Some(clash)).await;
         let sent = sys.deliver().await;
         assert_eq!(sent.len(), 1);
-        assert!(sent[0]["text"].as_str().unwrap().contains("1 date clashes"));
+        assert!(sent[0]["text"].as_str().unwrap().contains("2 dates clash"));
 
         public.ok("POST", "/api/public/bookings", Some(request("Fine", at(sunday, "14:00"), at(sunday, "15:00")))).await;
         let sent = sys.deliver().await;
