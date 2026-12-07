@@ -414,6 +414,61 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX idx_loan_shortfalls ON loan_shortfalls(loan_id);
     "#,
+    // 12: the room booking waitlist (src/waitlist.rs). One row per organiser
+    // waiting for a single room/date/time that is already taken. FIFO is
+    // `created_at, id`. `status`: waiting, offered (with a claim window in
+    // `offered_at`/`offer_expires_at`), claimed (a pending booking was made,
+    // in `booking_id`), declined, expired, left, removed. The partial unique
+    // index is a backstop for the duplicate check in `waitlist::join`: one
+    // active entry per email for the exact room and time.
+    r#"
+    CREATE TABLE booking_waitlist (
+        id               INTEGER PRIMARY KEY,
+        token            TEXT NOT NULL UNIQUE,
+        status           TEXT NOT NULL DEFAULT 'waiting'
+                         CHECK (status IN ('waiting','offered','claimed','declined','expired','left','removed')),
+        room_id          INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+        title            TEXT NOT NULL DEFAULT '',
+        organiser_name   TEXT NOT NULL,
+        organisation     TEXT NOT NULL DEFAULT '',
+        email            TEXT NOT NULL DEFAULT '',
+        phone            TEXT NOT NULL DEFAULT '',
+        attendees        INTEGER,
+        start_at         TEXT NOT NULL,
+        end_at           TEXT NOT NULL,
+        notes            TEXT NOT NULL DEFAULT '',
+        whatsapp_updates INTEGER NOT NULL DEFAULT 0,
+        offered_at       TEXT,
+        offer_expires_at TEXT,
+        booking_id       INTEGER REFERENCES bookings(id) ON DELETE SET NULL,
+        anonymised_at    TEXT,
+        created_at       TEXT NOT NULL,
+        updated_at       TEXT NOT NULL
+    );
+    CREATE INDEX idx_waitlist_queue ON booking_waitlist(room_id, status, created_at, id);
+    CREATE INDEX idx_waitlist_offer_expiry ON booking_waitlist(status, offer_expires_at);
+    CREATE UNIQUE INDEX ux_waitlist_active_email
+        ON booking_waitlist(room_id, start_at, end_at, lower(email))
+        WHERE status IN ('waiting','offered') AND email <> '';
+    "#,
+    // 13: a booking request for a taken slot now joins the waitlist with the
+    // whole request kept (src/bookings.rs, `public_create`), so the booking a
+    // claim makes carries its equipment needs, AV help and public-calendar
+    // choices instead of losing them at the waitlist door.
+    r#"
+    ALTER TABLE booking_waitlist ADD COLUMN av_support INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE booking_waitlist ADD COLUMN public_title INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE booking_waitlist_needs (
+        id          INTEGER PRIMARY KEY,
+        waitlist_id INTEGER NOT NULL REFERENCES booking_waitlist(id) ON DELETE CASCADE,
+        kind_id     INTEGER REFERENCES equipment_kinds(id) ON DELETE CASCADE,
+        type_id     INTEGER REFERENCES equipment_types(id) ON DELETE CASCADE,
+        quantity    INTEGER NOT NULL CHECK (quantity > 0),
+        CHECK ((kind_id IS NULL) <> (type_id IS NULL))
+    );
+    CREATE UNIQUE INDEX ux_waitlist_needs_kind ON booking_waitlist_needs(waitlist_id, kind_id) WHERE kind_id IS NOT NULL;
+    CREATE UNIQUE INDEX ux_waitlist_needs_model ON booking_waitlist_needs(waitlist_id, type_id) WHERE type_id IS NOT NULL;
+    "#,
 ];
 
 /// Turns a `(kind_id, type_id)` pair read from a line table into a [`Want`].
