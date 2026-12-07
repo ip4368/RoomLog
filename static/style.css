@@ -120,6 +120,10 @@ td.num, th.num { text-align: right; }
 .badge.approved, .badge.returned { background: var(--ok-bg); color: var(--ok); }
 .badge.collected { background: var(--info-bg); color: var(--accent); }
 .badge.declined, .badge.cancelled { background: var(--bad-bg); color: var(--bad); }
+.badge.waiting { background: var(--warn-bg); color: var(--warn); }
+.badge.offered { background: var(--info-bg); color: var(--accent); }
+.badge.claimed { background: var(--ok-bg); color: var(--ok); }
+.badge.expired, .badge.left, .badge.removed { background: var(--bad-bg); color: var(--bad); }
 
 .banner { padding: 0.7rem 0.9rem; border-radius: var(--radius); margin-bottom: 1rem; font-weight: 600; }
 .banner.ok { background: var(--ok-bg); color: var(--ok); }

@@ -186,6 +186,7 @@ const needsRoleNote = (role) => h('p', { class: 'muted small' },
 // [href, label, role needed to see it (null = all staff), pending-count key]
 const ADMIN_NAV = [
   ['/admin/bookings', 'Bookings', null, 'pending_bookings'],
+  ['/admin/waitlist', 'Waitlist', null, 'pending_waitlist'],
   ['/admin/calendar', 'Calendar', null],
   ['/admin/loans', 'Loans', null, 'pending_loans'],
   ['/admin/check', 'Quick check', null],
@@ -243,12 +244,14 @@ async function route() {
     if (path === '/book') return await pageBookRoom();
     if (path === '/privacy') return await pagePrivacy();
     if ((r = m(/^\/booking\/([A-Za-z0-9]+)$/))) return await pageBookingStatus(r[1]);
+    if ((r = m(/^\/waitlist\/([A-Za-z0-9]+)$/))) return await pageWaitlistStatus(r[1]);
     if ((r = m(/^\/status\/([A-Za-z0-9]+)$/))) return await pageStatus(r[1]);
     if (path === '/admin/login') return pageLogin();
     if (path === '/admin') return navigate(adminHome(), true);
     if (path === '/admin/loans') return await pageLoans();
     if (path === '/admin/calendar') return await pageCalendar(true);
     if (path === '/admin/bookings') return await pageBookings();
+    if (path === '/admin/waitlist') return await pageWaitlist();
     if (path === '/admin/bookings/new') return await pageBookingEdit(null);
     if ((r = m(/^\/admin\/bookings\/(\d+)\/edit$/))) return await pageBookingEdit(+r[1]);
     if ((r = m(/^\/admin\/bookings\/(\d+)$/))) return await pageBooking(+r[1]);
@@ -389,15 +392,15 @@ function myRequests() {
   return JSON.parse(saved || '[]');
 }
 
-/** Remember a request's private status link on this device. kind: 'loan' | 'booking'. */
+/** Remember a request's private status link on this device. kind: 'loan' | 'booking' | 'waitlist'. */
 function rememberRequest(kind, token, label) {
   const mine = myRequests();
   mine.unshift({ kind, token, label });
   localStorage.setItem(MY_REQUESTS_KEY, JSON.stringify(mine.slice(0, 20)));
 }
 
-const requestLink = (r) => (r.kind === 'booking' ? `/booking/${r.token}` : `/status/${r.token}`);
-const requestDataPath = (r) => (r.kind === 'booking' ? `/api/public/bookings/${r.token}/data` : `/api/public/requests/${r.token}/data`);
+const requestLink = (r) => (r.kind === 'booking' ? `/booking/${r.token}` : r.kind === 'waitlist' ? `/waitlist/${r.token}` : `/status/${r.token}`);
+const requestDataPath = (r) => (r.kind === 'booking' ? `/api/public/bookings/${r.token}/data` : r.kind === 'waitlist' ? `/api/public/waitlist/${r.token}/data` : `/api/public/requests/${r.token}/data`);
 
 /** Saves JSON as a file on the visitor's device. */
 function saveJson(name, data) {
@@ -954,6 +957,12 @@ function bookingForm(rooms, initial = {}, { staff = false } = {}) {
 }
 
 function bookingCheckView(check) {
+  if (!check.clashes.length && check.waitlist_hold) {
+    return h('div', { class: 'banner warn' }, 'This time is being held for someone on the waitlist.',
+      h('p', {}, check.dates > 1
+        ? 'They asked first, so the office cannot approve another booking over their offer unless everyone involved has agreed.'
+        : 'If you send this request, you will join the waitlist behind them, and we will offer you the room if your turn comes.'));
+  }
   if (!check.clashes.length) {
     return h('div', { class: 'banner ok' },
       check.dates > 1 ? `The room is free on all ${check.dates} dates.` : 'The room is free at that time.',
@@ -964,7 +973,9 @@ function bookingCheckView(check) {
     h('ul', {}, check.clashes.slice(0, 12).map((c) => h('li', {}, fmtRange(c.start, c.end), ': ',
       c.with.map((w) => `${w.title} (${fmtTime(w.start)}–${fmtTime(w.end)})`).join(', ')))),
     check.clashes.length > 12 ? h('p', {}, `…and ${check.clashes.length - 12} more.`) : null,
-    h('p', {}, 'Try a different time or room. For repeating bookings you can still send the request, and the office can approve just the free dates.'));
+    h('p', {}, check.dates > 1
+      ? 'Try a different time or room. For repeating bookings you can still send the request, and the office can approve just the free dates.'
+      : 'Try a different time or room, or send this request to join the waitlist. We will offer you this time in turn if it becomes free.'));
 }
 
 /** Room and times from ?room=&start=&end= (the calendar) or ?date= links. */
@@ -991,10 +1002,26 @@ async function pageBookRoom() {
   Object.assign(initial, slotFromParams(params));
   const form = bookingForm(rooms, initial);
   const submit = h('button', { type: 'submit', class: 'primary' }, 'Send booking request');
-  const wrap = h('form', {}, form.el, h('div', { class: 'row' }, submit));
+  const showWaitlisted = (res, p) => {
+    rememberRequest('waitlist', res.token, `Waitlist: ${p.title} (${fmtDT(p.start_at)})`);
+    const link = `${location.origin}/waitlist/${res.token}`;
+    return render(
+      h('h1', {}, 'You are on the waitlist'),
+      h('div', { class: 'card' },
+        h('p', {}, 'The room is not free at that time, so this has joined the waitlist instead of going to the booking queue. ',
+          res.position ? `You are number ${res.position} in the queue for this time. ` : '',
+          'If the room becomes free, we will offer it to the people waiting in order, and you will have 24 hours to claim it. Claiming sends a normal booking request to the church office.'),
+        h('p', {}, 'Keep this link to see your place, claim the room if it is offered to you, or leave the waitlist:'),
+        h('p', {}, h('a', { href: `/waitlist/${res.token}`, 'data-link': true }, link)),
+        h('button', { onclick: () => copyText(link) }, 'Copy link')),
+    );
+  };
+  const wrap = h('form', {}, form.el, h('div', { class: 'row' }, submit),
+    h('p', { class: 'muted small' }, 'If the room is already booked at this time — or held for someone on the waitlist — a request for that one date joins the waitlist in turn instead of going to the bookings queue. Repeating bookings are sent as requests, so the office can approve their free dates.'));
   wrap.addEventListener('submit', busy(submit, async () => {
     const p = form.payload();
     const res = await POST('/api/public/bookings', p);
+    if (res.waitlisted) return showWaitlisted(res, p);
     rememberRequest('booking', res.token, `Room: ${p.title} (${fmtDT(p.start_at)})`);
     const link = `${location.origin}/booking/${res.token}`;
     render(
@@ -1045,6 +1072,73 @@ async function pageBookingStatus(token) {
         s.av_support ? [h('dt', {}, 'AV help'), h('dd', {}, 'Requested')] : null)),
     yourDetailsCard({ kind: 'booking', token }, s),
     cancelBtn,
+  );
+}
+
+const WAITLIST_STATUS_TEXT = {
+  waiting: 'Waiting in the queue for this room and time.',
+  offered: 'The room is free and has been offered to you. Claim it before the time below runs out.',
+  claimed: 'Claimed. Your booking request is with the church office to approve as usual.',
+  declined: 'You declined this offer, so the room went to the next person waiting.',
+  expired: 'The time to claim this room ran out, so it went to the next person waiting.',
+  left: 'You left the waitlist.',
+  removed: 'The church office removed this entry from the waitlist.',
+};
+
+async function pageWaitlistStatus(token) {
+  const s = await GET(`/api/public/waitlist/${token}`);
+  const actions = [];
+  if (s.status === 'offered') {
+    const claim = h('button', { class: 'primary' }, 'Claim this room');
+    claim.addEventListener('click', busy(claim, async () => {
+      if (!confirm('Claim this room? This sends a booking request to the church office, who will still need to approve it.')) return;
+      const r = await POST(`/api/public/waitlist/${token}/claim`);
+      if (r.booking_token) rememberRequest('booking', r.booking_token, `Room: ${s.title} (${fmtDT(s.start_at)})`);
+      toast('Room claimed — your booking request has been sent');
+      route();
+    }));
+    const decline = h('button', {}, 'No thanks — offer it to the next person');
+    decline.addEventListener('click', busy(decline, async () => {
+      if (!confirm('Decline this room? It will be offered to the next person waiting.')) return;
+      await POST(`/api/public/waitlist/${token}/decline`);
+      toast('Offer declined');
+      route();
+    }));
+    actions.push(claim, decline);
+  }
+  if (['waiting', 'offered'].includes(s.status)) {
+    const leave = h('button', { class: 'danger' }, 'Leave the waitlist');
+    leave.addEventListener('click', busy(leave, async () => {
+      if (!confirm('Leave the waitlist for this room and time?')) return;
+      await POST(`/api/public/waitlist/${token}/leave`);
+      toast('You have left the waitlist');
+      route();
+    }));
+    actions.push(leave);
+  }
+  render(
+    h('h1', {}, s.title || 'Waitlist'),
+    h('div', { class: 'card' },
+      h('div', { class: 'row' }, statusBadge(s.status), h('span', {}, WAITLIST_STATUS_TEXT[s.status] || '')),
+      s.status === 'offered' && s.offer_expires_at
+        ? h('div', { class: 'banner info', style: 'margin-top:1rem' }, `Claim it before ${fmtDT(s.offer_expires_at)}. After that it goes to the next person waiting.`) : null,
+      h('dl', { class: 'kv' },
+        h('dt', {}, 'Room'), h('dd', {}, s.room),
+        h('dt', {}, 'When'), h('dd', {}, fmtRange(s.start_at, s.end_at)),
+        s.position && s.status === 'waiting' ? [h('dt', {}, 'Place in queue'), h('dd', {}, `${s.position}`)] : null,
+        s.needs && s.needs.length ? [h('dt', {}, 'Equipment'), h('dd', {}, s.needs.map((n) => h('span', { class: 'pill' }, `${n.quantity} × ${n.name}`)))] : null,
+        s.av_support ? [h('dt', {}, 'AV help'), h('dd', {}, 'Requested')] : null,
+        s.booking_token ? [h('dt', {}, 'Booking'), h('dd', {}, h('a', { href: `/booking/${s.booking_token}`, 'data-link': true }, 'See your booking request'))] : null),
+      actions.length ? h('div', { class: 'row', style: 'margin-top:1rem' }, actions) : null),
+    h('div', { class: 'card' },
+      h('h2', {}, 'Your details'),
+      h('dl', { class: 'kv' },
+        h('dt', {}, 'Name'), h('dd', {}, s.organiser_name),
+        s.organisation ? [h('dt', {}, 'Organisation / group'), h('dd', {}, s.organisation)] : null,
+        h('dt', {}, 'Email'), h('dd', {}, s.email || '—'),
+        h('dt', {}, 'Phone'), h('dd', {}, s.phone || '—'),
+        s.notes ? [h('dt', {}, 'Notes'), h('dd', {}, s.notes)] : null),
+      h('a', { class: 'btn', href: `/api/public/waitlist/${token}/data`, download: '' }, 'Download my details')),
   );
 }
 
@@ -1137,6 +1231,53 @@ async function pageBookings() {
           h('td', {}, rName[b.room_id] || `#${b.room_id}`),
           h('td', {}, b.recurrence === 'none' ? fmtRange(b.start_at, b.end_at) : b.description),
           h('td', {}, b.organiser_name, b.organisation ? h('div', { class: 'muted small' }, b.organisation) : null)))))),
+  );
+}
+
+const WAITLIST_FILTERS = [['', 'In the queue'], ['waiting', 'Waiting'], ['offered', 'Offered'], ['claimed', 'Claimed'], ['declined', 'Declined'], ['expired', 'Expired'], ['left', 'Left'], ['removed', 'Removed'], ['all', 'All']];
+
+async function pageWaitlist() {
+  if (!hasRole('bookings')) return render(h('h1', {}, 'Waitlist'), needsRoleNote('bookings'));
+  const status = new URLSearchParams(location.search).get('status') || '';
+  const entries = await GET(status ? `/api/waitlist?status=${status}` : '/api/waitlist');
+  const act = (label, cls, fn, confirmText) => {
+    const b = h('button', { class: `small ${cls}`.trim() }, label);
+    b.addEventListener('click', busy(b, async (ev) => {
+      ev.stopPropagation();
+      if (confirmText && !confirm(confirmText)) return;
+      await fn();
+      route();
+    }));
+    return b;
+  };
+  render(
+    h('div', { class: 'row' }, h('h1', {}, 'Room waitlist'), h('span', { class: 'spacer' }),
+      h('a', { class: 'btn', href: '/admin/bookings', 'data-link': true }, 'Bookings')),
+    h('p', { class: 'muted small' }, 'People waiting for a room and time that is already booked, in the order they joined. When a booking for that time is declined or cancelled, the first person is offered it for 24 hours.'),
+    h('div', { class: 'row', style: 'margin-bottom:0.8rem' }, WAITLIST_FILTERS.map(([k, label]) =>
+      h('a', { class: 'btn small' + (k === status ? ' primary' : ''), href: k ? `/admin/waitlist?status=${k}` : '/admin/waitlist', 'data-link': true }, label))),
+    entries.length === 0 ? h('p', { class: 'muted' }, 'Nobody is waiting.')
+      : h('div', { class: 'card table-wrap' }, h('table', {},
+        h('thead', {}, h('tr', {}, ['#', 'Status', 'Event', 'Room', 'When', 'Organiser', 'Joined', ''].map((t) => h('th', {}, t)))),
+        h('tbody', {}, entries.map((e) => h('tr', {},
+          h('td', { class: 'num' }, e.position || '—'),
+          h('td', {}, statusBadge(e.status),
+            e.status === 'offered' && e.offer_expires_at ? h('div', { class: 'muted small' }, `until ${fmtDT(e.offer_expires_at)}`) : null,
+            e.booking_id ? h('div', {}, h('a', { href: `/admin/bookings/${e.booking_id}`, 'data-link': true }, `Booking #${e.booking_id}`)) : null),
+          h('td', {}, e.title, e.notes ? h('div', { class: 'muted small' }, e.notes) : null),
+          h('td', {}, e.room),
+          h('td', {}, fmtRange(e.start_at, e.end_at)),
+          h('td', {}, e.organiser_name,
+            e.organisation ? h('div', { class: 'muted small' }, e.organisation) : null,
+            e.email ? h('div', { class: 'muted small' }, e.email) : null,
+            e.phone ? h('div', { class: 'muted small' }, e.phone) : null),
+          h('td', {}, fmtDT(e.created_at)),
+          h('td', {}, h('div', { class: 'row' },
+            e.status === 'waiting' ? act('Offer now', 'primary', () => POST(`/api/waitlist/${e.id}/promote`, {})) : null,
+            e.status === 'waiting' ? act('Make booking', '', () => POST(`/api/waitlist/${e.id}/promote`, { create_booking: true }),
+              'Make a pending booking for this organiser now, without waiting for them to claim it?') : null,
+            ['waiting', 'offered'].includes(e.status) ? act('Remove', 'danger', () => DEL(`/api/waitlist/${e.id}`),
+              'Remove this person from the waitlist?') : null))))))),
   );
 }
 
@@ -1254,8 +1395,15 @@ async function pageBooking(id) {
 
   const clashCount = d.clashes.length;
   const total = d.dates.length;
+  const waitlistBlock = d.waitlist_blockers || [];
   if (canEdit && b.status === 'pending') {
-    if (!clashCount) {
+    if (waitlistBlock.length) {
+      act('Approve anyway (ahead of the waitlist)', '', async () => {
+        if (!confirm('Someone on the waitlist asked for this time first and it is being held for them. Approve this booking ahead of them anyway? Only do this if everyone involved has agreed.')) return false;
+        await POST(`/api/bookings/${id}/approve`, approveBody({ force: true }));
+        toast('Approved');
+      });
+    } else if (!clashCount) {
       act('Approve', 'primary', async () => { await POST(`/api/bookings/${id}/approve`, approveBody({})); toast('Approved'); });
     } else {
       if (clashCount < total) {
@@ -1324,16 +1472,24 @@ async function pageBooking(id) {
         canEdit && b.status === 'pending' ? h('a', { class: 'btn small', href: `/admin/bookings/${id}/edit`, 'data-link': true }, 'Edit request') : null,
         ['pending', 'approved'].includes(b.status) ? h('a', { class: 'btn small', href: `/admin/calendar?view=day&date=${b.start_at.slice(0, 10)}`, 'data-link': true }, 'See on calendar') : null)),
 
+    waitlistBlock.length ? h('div', { class: 'banner warn' }, 'This time is being held for the waitlist, who asked first: ',
+      h('ul', {}, waitlistBlock.map((w) => h('li', {}, `${w.title} (${w.organiser_name}) — `,
+        w.status === 'offered'
+          ? `offered until ${fmtDT(w.offer_expires_at)}`
+          : w.booking_id ? h('span', {}, 'claimed as ', h('a', { href: `/admin/bookings/${w.booking_id}`, 'data-link': true }, `booking #${w.booking_id}`), ', still to be decided') : w.status))),
+      h('p', {}, 'Decide their claim first, or use “Approve anyway (ahead of the waitlist)” below if everyone involved has agreed. ',
+        h('a', { href: '/admin/waitlist', 'data-link': true }, 'See the waitlist'))) : null,
+
     clashCount ? h('div', { class: b.status === 'pending' ? 'banner bad' : 'banner warn' },
       b.status === 'pending'
         ? (total > 1 ? `${clashCount} of ${total} dates clash with something already in the room:` : 'This clashes with something already in the room:')
         : 'Overlaps with other things in the room:',
-      clashList) : b.status === 'pending'
+      clashList) : b.status === 'pending' && !waitlistBlock.length
       ? h('div', { class: 'banner ok' }, total > 1 ? `The room is free on all ${total} dates.` : 'The room is free at that time.') : null,
 
     d.competing_pending.length ? h('div', { class: 'banner info' }, 'Other pending requests want this room at overlapping times: ',
       d.competing_pending.map((c, k) => [k ? ', ' : '', h('a', { href: `/admin/bookings/${c.id}`, 'data-link': true }, `${c.title} (${c.organiser_name})`)]),
-      h('p', {}, 'Whichever is approved first gets the room.')) : null,
+      h('p', {}, waitlistBlock.length ? 'A claimed waitlist booking among them is decided first.' : 'Whichever is approved first gets the room.')) : null,
 
     d.equipment_impact.length ? h('div', { class: 'banner warn' }, 'The equipment this booking needs would leave approved loans short:',
       h('ul', {}, d.equipment_impact.map((x) => h('li', {},
