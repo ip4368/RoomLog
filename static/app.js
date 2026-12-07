@@ -2260,6 +2260,8 @@ async function pageSettings() {
     h('h2', {}, 'Church'),
     field('Church name', name),
     field('Time zone', zone, { hint: h('span', {}, 'All dates and times are in this zone, e.g. Europe/London. ', useBrowserZone) }),
+    s.time_zone ? null : h('div', { class: 'banner warn' },
+      "No time zone is set, so RoomLog uses the server's clock. Set it so the calendar subscription link shows the right times."),
     zoneList,
     field('Equipment turnaround buffer (hours)', buffer, { hint: 'How long after a loan is due back before the equipment counts as available again (checking, setting back up).' }),
     field('Opening hours', hours, { hint: 'When rooms can be used, so Reports measure how busy they are against the hours that count. e.g. "Mon-Fri 09:00-22:00; Sat 08:00-23:00; Sun 07:00-22:00". Rooms can have their own (Rooms page).' }),

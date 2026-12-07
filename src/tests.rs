@@ -2354,6 +2354,34 @@ async fn calendar_feed_is_secret_ics_with_public_titles_only() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(uids(&body), uids(&again));
     assert_eq!(public.call_text("GET", &path, &[("if-none-match", &etag)]).await.0, StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        public.call_text("GET", &path, &[("if-none-match", &format!("\"other\", W/{etag}"))]).await.0,
+        StatusCode::NOT_MODIFIED,
+        "a list with a weak copy of the tag matches too"
+    );
+
+    // Moving the service to another time changes the ETag but keeps each
+    // date's UID, so subscribers' apps update the entry instead of adding one.
+    let fortnight = sunday + Duration::days(14);
+    let uid_on = |b: &str, date: chrono::NaiveDate| {
+        let mark = format!("DTSTART:{}T", date.format("%Y%m%d"));
+        let event = b.split("BEGIN:VEVENT").find(|e| e.contains(&mark) && e.contains("Sunday Service")).unwrap().to_string();
+        event.lines().find(|l| l.starts_with("UID:")).unwrap().to_string()
+    };
+    admin
+        .ok(
+            "PUT",
+            &format!("/api/events/{service}"),
+            Some(json!({"title": "Sunday Service", "room_id": hall, "start_date": sunday.to_string(),
+                        "start_time": "10:30", "duration_minutes": 120, "recurrence": "weekly",
+                        "notes": "Private staff note xyz"})),
+        )
+        .await;
+    let (s, headers, moved) = public.call_text("GET", &path, &[("if-none-match", &etag)]).await;
+    assert_eq!(s, StatusCode::OK, "the calendar changed, so the old ETag no longer matches");
+    assert_ne!(headers[header::ETAG].to_str().unwrap(), etag);
+    assert!(moved.contains(&format!("DTSTART:{}T103000Z", fortnight.format("%Y%m%d"))), "{moved}");
+    assert_eq!(uid_on(&moved, fortnight), uid_on(&body, fortnight));
 
     // A wrong link is a plain 404, and replacing the link kills the old one.
     assert_eq!(public.call_text("GET", "/calendar/not-the-token.ics", &[]).await.0, StatusCode::NOT_FOUND);

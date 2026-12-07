@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use chrono::{DateTime, Duration, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
@@ -717,19 +717,24 @@ pub fn church_time_zone(conn: &Connection) -> Option<chrono_tz::Tz> {
 }
 
 /// A stored (naive, church-local) time as UTC. Times in the repeated hour
-/// when clocks go back take the earlier reading; a time in the skipped hour
-/// when clocks go forward never happened on a wall clock, so it is read as
-/// if it were already UTC.
+/// when clocks go back take the earlier reading. A time in the skipped hour
+/// when clocks go forward is read with the offset from before the change,
+/// so 02:30 on a night that jumps from 02:00 to 03:00 becomes 03:30 summer
+/// time: the moment someone who forgot to change their watch would mean.
 pub fn to_utc(local: NaiveDateTime, zone: Option<chrono_tz::Tz>) -> DateTime<Utc> {
-    let resolve = |r: LocalResult<DateTime<Utc>>| match r {
-        LocalResult::Single(d) => d,
-        LocalResult::Ambiguous(d, _) => d,
-        LocalResult::None => local.and_utc(),
-    };
-    match zone {
-        Some(tz) => resolve(tz.from_local_datetime(&local).map(|d| d.with_timezone(&Utc))),
-        None => resolve(chrono::Local.from_local_datetime(&local).map(|d| d.with_timezone(&Utc))),
+    fn resolve<Z: TimeZone>(z: &Z, t: NaiveDateTime) -> Option<DateTime<Utc>> {
+        z.from_local_datetime(&t)
+            .earliest()
+            // No gap is longer than an hour in practice; an hour later is the
+            // same instant on the pre-change offset.
+            .or_else(|| z.from_local_datetime(&(t + Duration::hours(1))).earliest())
+            .map(|d| d.with_timezone(&Utc))
     }
+    match zone {
+        Some(tz) => resolve(&tz, local),
+        None => resolve(&chrono::Local, local),
+    }
+    .unwrap_or_else(|| local.and_utc())
 }
 
 // ------------------------------------------------------------------ events

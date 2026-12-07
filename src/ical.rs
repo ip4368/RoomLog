@@ -44,7 +44,10 @@ const DAYS_AHEAD: i64 = 366;
 
 // ----------------------------------------------------------------- format
 
+/// A TEXT value: backslash, semicolon, comma and line breaks escaped, and
+/// other control characters (which RFC 5545 forbids) dropped.
 fn escape_text(s: &str) -> String {
+    let s = s.replace("\r\n", "\n").replace('\r', "\n");
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -52,7 +55,8 @@ fn escape_text(s: &str) -> String {
             ';' => out.push_str("\\;"),
             ',' => out.push_str("\\,"),
             '\n' => out.push_str("\\n"),
-            '\r' => {}
+            '\t' => out.push('\t'),
+            c if c.is_control() => {}
             c => out.push(c),
         }
     }
@@ -82,12 +86,6 @@ fn push_line(out: &mut String, line: &str) {
 
 fn utc_stamp(t: DateTime<Utc>) -> String {
     t.format("%Y%m%dT%H%M%SZ").to_string()
-}
-
-/// `DTSTAMP` for a fetch, cut to the hour so an unchanged calendar is
-/// byte-for-byte stable within the hour and its `ETag` keeps matching.
-fn truncate_to_hour(t: DateTime<Utc>) -> DateTime<Utc> {
-    DateTime::from_timestamp(t.timestamp() - t.timestamp().rem_euclid(3600), 0).unwrap_or(t)
 }
 
 struct FeedEvent {
@@ -124,6 +122,12 @@ fn build_calendar(church_name: &str, events: &[FeedEvent], stamp: DateTime<Utc>)
     }
     push_line(&mut out, "END:VCALENDAR");
     out
+}
+
+/// Whether an `If-None-Match` header names `etag`: it may list several tags,
+/// mark them weak (`W/`), or be `*`.
+fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    if_none_match.split(',').map(str::trim).any(|t| t == "*" || t.trim_start_matches("W/") == etag)
 }
 
 /// Compares tokens without stopping at the first different byte.
@@ -166,8 +170,11 @@ async fn feed(church: Church, Path(raw): Path<String>, headers: HeaderMap) -> Re
         .map(|o| {
             let room = rooms.get(&o.room_id).cloned().unwrap_or_default();
             let title = crate::bookings::public_title(o.event_id, &o.title, &booked, &private);
+            // The date, not the time, identifies an occurrence (no rule
+            // repeats more than once a day), so moving an event to another
+            // time updates subscribers' copies instead of replacing them.
             FeedEvent {
-                uid: format!("event-{}-{}@{domain}", o.event_id, o.start.format("%Y%m%dT%H%M%S")),
+                uid: format!("event-{}-{}@{domain}", o.event_id, o.start.format("%Y%m%d")),
                 start: db::to_utc(o.start, zone),
                 end: db::to_utc(o.end, zone),
                 summary: if room.is_empty() { title } else { format!("{title} — {room}") },
@@ -175,19 +182,21 @@ async fn feed(church: Church, Path(raw): Path<String>, headers: HeaderMap) -> Re
             }
         })
         .collect();
-    let body = build_calendar(&settings.church_name, &events, truncate_to_hour(Utc::now()));
-    let etag = format!("\"{}\"", Sha256::digest(body.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>());
+    // DTSTAMP is the time of the fetch, so the ETag is taken with it fixed:
+    // it changes only when the calendar does.
+    let unstamped = build_calendar(&settings.church_name, &events, DateTime::UNIX_EPOCH);
+    let etag = format!("\"{}\"", Sha256::digest(unstamped.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>());
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(header::CONTENT_TYPE, header::HeaderValue::from_static("text/calendar; charset=utf-8"));
     resp_headers.insert(header::CACHE_CONTROL, header::HeaderValue::from_static("private, max-age=3600"));
     if let Ok(v) = etag.parse() {
         resp_headers.insert(header::ETAG, v);
     }
-    if headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) == Some(etag.as_str()) {
+    if headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| etag_matches(v, &etag)) {
         return Ok((StatusCode::NOT_MODIFIED, resp_headers).into_response());
     }
     resp_headers.insert(header::CONTENT_DISPOSITION, header::HeaderValue::from_static("inline; filename=\"calendar.ics\""));
-    Ok((resp_headers, body).into_response())
+    Ok((resp_headers, build_calendar(&settings.church_name, &events, Utc::now())).into_response())
 }
 
 // ------------------------------------------------------------ staff side
@@ -247,6 +256,8 @@ mod tests {
     fn text_is_escaped() {
         assert_eq!(escape_text("Tea, coffee; cake\\biscuits\nsecond line"), "Tea\\, coffee\\; cake\\\\biscuits\\nsecond line");
         assert_eq!(escape_text("plain"), "plain");
+        // Any line break becomes \n; other control characters are dropped.
+        assert_eq!(escape_text("a\r\nb\rc\u{7}d\u{1b}e\tf"), "a\\nb\\ncde\tf");
     }
 
     #[test]
@@ -289,13 +300,28 @@ mod tests {
         assert_eq!(utc_stamp(db::to_utc(dt("2026-12-06 09:00"), Some(london))), "20261206T090000Z");
         // The repeated 01:30 when clocks go back takes the earlier (BST) reading.
         assert_eq!(utc_stamp(db::to_utc(dt("2026-10-25 01:30"), Some(london))), "20261025T003000Z");
+        // 01:30 on the night London jumps from 01:00 GMT to 02:00 BST never
+        // shows on a clock: it is read on GMT, i.e. 02:30 BST.
+        assert_eq!(utc_stamp(db::to_utc(dt("2026-03-29 01:30"), Some(london))), "20260329T013000Z");
+        // The same away from UTC: New York jumps from 02:00 EST to 03:00 EDT,
+        // and 02:30 must stay on the right day, at 03:30 EDT.
+        let new_york: chrono_tz::Tz = "America/New_York".parse().unwrap();
+        assert_eq!(utc_stamp(db::to_utc(dt("2026-03-08 02:30"), Some(new_york))), "20260308T073000Z");
+        assert_eq!(utc_stamp(db::to_utc(dt("2026-03-08 03:30"), Some(new_york))), "20260308T073000Z");
+        // A zone ahead of UTC lands on the previous day.
+        let kiritimati: chrono_tz::Tz = "Pacific/Kiritimati".parse().unwrap();
+        assert_eq!(utc_stamp(db::to_utc(dt("2026-12-25 09:00"), Some(kiritimati))), "20261224T190000Z");
     }
 
     #[test]
-    fn stamps_are_cut_to_the_hour() {
-        let t = DateTime::from_timestamp(1_783_000_000, 999_000_000).unwrap();
-        assert_eq!(truncate_to_hour(t).timestamp() % 3600, 0);
-        assert!(truncate_to_hour(t) <= t);
+    fn if_none_match_accepts_lists_weak_tags_and_star() {
+        let etag = "\"abc\"";
+        assert!(etag_matches("\"abc\"", etag));
+        assert!(etag_matches("W/\"abc\"", etag));
+        assert!(etag_matches("\"zzz\", W/\"abc\"", etag));
+        assert!(etag_matches("*", etag));
+        assert!(!etag_matches("\"abd\"", etag));
+        assert!(!etag_matches("", etag));
     }
 
     #[test]
