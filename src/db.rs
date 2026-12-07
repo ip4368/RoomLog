@@ -417,11 +417,43 @@ const MIGRATIONS: &[&str] = &[
     // 12: the waitlist for room bookings (src/waitlist.rs). Someone waits for one room at one
     // time that's taken; when it's freed it's offered to them first come first served (by id),
     // and they have until `offer_expires_at` to claim it, which makes a pending booking.
-    // A place keeps the whole booking request (needs in `waitlist_needs`), so the booking is
-    // what they'd have sent. One active place per person (by email, or phone without one) per
-    // room and time.
+    // One active place per person (by email) per room and time.
     r#"
     CREATE TABLE waitlist (
+        id               INTEGER PRIMARY KEY,
+        token            TEXT NOT NULL UNIQUE,
+        status           TEXT NOT NULL DEFAULT 'waiting'
+                         CHECK (status IN ('waiting','offered','claimed','declined','expired','left','removed')),
+        room_id          INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+        start_at         TEXT NOT NULL,
+        end_at           TEXT NOT NULL,
+        name             TEXT NOT NULL,
+        email            TEXT NOT NULL,
+        group_name       TEXT NOT NULL DEFAULT '',
+        notes            TEXT NOT NULL DEFAULT '',
+        title            TEXT NOT NULL DEFAULT '',
+        phone            TEXT NOT NULL DEFAULT '',
+        whatsapp_updates INTEGER NOT NULL DEFAULT 0,
+        offered_at       TEXT,
+        offer_expires_at TEXT,
+        offered_by       TEXT NOT NULL DEFAULT '',
+        booking_id       INTEGER REFERENCES bookings(id) ON DELETE SET NULL,
+        created_at       TEXT NOT NULL,
+        updated_at       TEXT NOT NULL,
+        CHECK (end_at > start_at)
+    );
+    CREATE INDEX idx_waitlist_room ON waitlist(room_id, status);
+    CREATE INDEX idx_waitlist_offers ON waitlist(status, offer_expires_at);
+    CREATE UNIQUE INDEX ux_waitlist_place ON waitlist(room_id, start_at, end_at, lower(email))
+        WHERE status IN ('waiting', 'offered');
+    "#,
+    // 13: a place keeps the whole booking request (needs in `waitlist_needs`), so the booking
+    // a claim makes is what they'd have sent, and someone can wait with a phone number instead
+    // of an email. One active place per person (by email, or phone without one) per room and
+    // time. SQLite can't change a column default or add a CHECK in place, so the table is
+    // rebuilt (as in migration 3); nothing referenced it yet.
+    r#"
+    CREATE TABLE waitlist_v13 (
         id               INTEGER PRIMARY KEY,
         token            TEXT NOT NULL UNIQUE,
         status           TEXT NOT NULL DEFAULT 'waiting'
@@ -448,6 +480,13 @@ const MIGRATIONS: &[&str] = &[
         CHECK (end_at > start_at),
         CHECK (email <> '' OR phone <> '')
     );
+    INSERT INTO waitlist_v13(id, token, status, room_id, start_at, end_at, name, email, group_name, notes, title, phone,
+                             whatsapp_updates, offered_at, offer_expires_at, offered_by, booking_id, created_at, updated_at)
+        SELECT id, token, status, room_id, start_at, end_at, name, email, group_name, notes, title, phone,
+               whatsapp_updates, offered_at, offer_expires_at, offered_by, booking_id, created_at, updated_at
+        FROM waitlist;
+    DROP TABLE waitlist;
+    ALTER TABLE waitlist_v13 RENAME TO waitlist;
     CREATE INDEX idx_waitlist_room ON waitlist(room_id, status);
     CREATE INDEX idx_waitlist_offers ON waitlist(status, offer_expires_at);
     CREATE UNIQUE INDEX ux_waitlist_place

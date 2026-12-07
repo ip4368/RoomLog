@@ -789,6 +789,72 @@ async fn a_waitlist_offer_holds_the_room_against_new_requests() {
 }
 
 #[tokio::test]
+async fn time_freed_or_taken_outside_booking_decisions_reaches_the_waitlist() {
+    let mut admin = Client::new();
+    admin.login_admin().await;
+    let hall = admin.ok("POST", "/api/rooms", Some(json!({"name": "Main Hall"}))).await["id"].as_i64().unwrap();
+    let mut public = admin.same_system();
+    let saturday = next_sunday() + Duration::days(6);
+    let request = |title: &str, name: &str, email: &str| {
+        json!({"room_id": hall, "title": title, "organiser_name": name, "email": email,
+               "start_at": at(saturday, "10:00"), "end_at": at(saturday, "12:00")})
+    };
+    let choir = json!({"title": "Choir", "room_id": hall, "group_id": null, "start_date": saturday.format("%Y-%m-%d").to_string(),
+                       "start_time": "10:00", "duration_minutes": 120, "recurrence": "none", "until": null});
+    let event = admin.ok("POST", "/api/events", Some(choir.clone())).await["id"].as_i64().unwrap();
+
+    // The choir has the hall, so Ann and then Bob wait for it.
+    let ann = join_from(&mut public, 41, request("Ann's party", "Ann", "ann@example.org")).await.1["token"].as_str().unwrap().to_string();
+    let bob = join_from(&mut public, 42, request("Bob's party", "Bob", "bob@example.org")).await.1["token"].as_str().unwrap().to_string();
+    async fn both(public: &mut Client, ann: &str, bob: &str) -> (String, Value, String) {
+        let a = public.ok("GET", &format!("/api/public/waitlist/{ann}"), None).await;
+        let b = public.ok("GET", &format!("/api/public/waitlist/{bob}"), None).await;
+        (a["status"].as_str().unwrap().to_string(), a["position"].clone(), b["status"].as_str().unwrap().to_string())
+    }
+    let offered = || ("offered".to_string(), json!(1), "waiting".to_string());
+    let waiting = || ("waiting".to_string(), json!(1), "waiting".to_string());
+
+    // Deleting the church event frees the hall: Ann is offered it.
+    admin.ok("DELETE", &format!("/api/events/{event}"), None).await;
+    assert_eq!(both(&mut public, &ann, &bob).await, offered());
+    // An event put back over her offer withdraws it; she keeps her place rather than losing it.
+    let event = admin.ok("POST", "/api/events", Some(choir.clone())).await["id"].as_i64().unwrap();
+    assert_eq!(both(&mut public, &ann, &bob).await, waiting());
+    // Cancelling that date offers it again; restoring the date withdraws it again.
+    let cancel = json!({"event_id": event, "occurrence_start": at(saturday, "10:00")});
+    let override_id = admin.ok("POST", "/api/overrides", Some(cancel.clone())).await["id"].as_i64().unwrap();
+    assert_eq!(both(&mut public, &ann, &bob).await, offered());
+    admin.ok("DELETE", &format!("/api/overrides/{override_id}"), None).await;
+    assert_eq!(both(&mut public, &ann, &bob).await, waiting());
+    // Moving the event to the afternoon frees the morning.
+    let afternoon = json!({"start_time": "14:00"});
+    let mut moved = choir.clone();
+    moved.as_object_mut().unwrap().extend(afternoon.as_object().unwrap().clone());
+    admin.ok("PUT", &format!("/api/events/{event}"), Some(moved)).await;
+    assert_eq!(both(&mut public, &ann, &bob).await, offered());
+
+    // Staff force a booking over Ann's offer: she goes back to waiting, first in line.
+    let sid = admin.ok("POST", "/api/bookings", Some(request("Staff party", "Sid", "sid@example.org"))).await["id"].as_i64().unwrap();
+    let (s, _) = admin.call("POST", &format!("/api/bookings/{sid}/approve"), Some(json!({}))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "held for Ann");
+    admin.ok("POST", &format!("/api/bookings/{sid}/approve"), Some(json!({"force": true}))).await;
+    assert_eq!(both(&mut public, &ann, &bob).await, waiting());
+    admin.ok("POST", &format!("/api/bookings/{sid}/status"), Some(json!({"status": "cancelled"}))).await;
+    assert_eq!(both(&mut public, &ann, &bob).await, offered());
+
+    // Ann claims; staff delete her pending request instead of declining it: Bob is offered the time.
+    public.ok("POST", &format!("/api/public/waitlist/{ann}/claim"), None).await;
+    let pending = admin.ok("GET", "/api/bookings?status=pending", None).await;
+    let claimed = pending.as_array().unwrap().iter().find(|b| b["organiser_name"] == "Ann").unwrap()["id"].as_i64().unwrap();
+    admin.ok("DELETE", &format!("/api/bookings/{claimed}"), None).await;
+    assert_eq!(public.ok("GET", &format!("/api/public/waitlist/{bob}"), None).await["status"], "offered");
+
+    // The hall can't be deleted from under the people waiting for it.
+    let (s, v) = admin.call("DELETE", &format!("/api/rooms/{hall}"), None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+}
+
+#[tokio::test]
 async fn room_waitlist_workflow() {
     let mut admin = Client::new();
     admin.login_admin().await;
@@ -929,7 +995,7 @@ async fn room_waitlist_workflow() {
     office.ok("POST", &format!("/api/bookings/{dan_id}/approve"), Some(json!({}))).await;
     assert_eq!(public.ok("GET", &format!("/api/public/bookings/{dan_booking}"), None).await["status"], "approved");
 
-    // Staff can offer a slot out of turn, once it's free.
+    // Staff can't offer a slot out of turn while it's taken, or once it's been offered to the first in line.
     let funeral = admin
         .ok(
             "POST",
@@ -940,18 +1006,21 @@ async fn room_waitlist_workflow() {
         .await["id"]
         .as_i64()
         .unwrap();
-    let eve = join_from(&mut public, 2, place("Eve", "eve@example.org", "14:00", "15:00")).await.1["token"].as_str().unwrap().to_string();
     let fay = join_from(&mut public, 3, place("Fay", "fay@example.org", "14:00", "15:00")).await.1["token"].as_str().unwrap().to_string();
+    let eve = join_from(&mut public, 2, place("Eve", "eve@example.org", "14:00", "15:00")).await.1["token"].as_str().unwrap().to_string();
     let queue = office.ok("GET", "/api/waitlist", None).await;
-    let fay_id = queue["entries"].as_array().unwrap().iter().find(|e| e["name"] == "Fay").unwrap()["id"].as_i64().unwrap();
-    let (s, v) = office.call("POST", &format!("/api/waitlist/{fay_id}/promote"), None).await;
+    let id_of = |name: &str| queue["entries"].as_array().unwrap().iter().find(|e| e["name"] == name).unwrap()["id"].as_i64().unwrap();
+    let (fay_id, eve_id) = (id_of("Fay"), id_of("Eve"));
+    let (s, v) = office.call("POST", &format!("/api/waitlist/{eve_id}/promote"), None).await;
     assert_eq!(s, StatusCode::CONFLICT, "still taken");
     assert_eq!(v["detail"]["clashes"][0]["title"], "Funeral");
-    let (s, _) = av.call("POST", &format!("/api/waitlist/{fay_id}/promote"), None).await;
+    let (s, _) = av.call("POST", &format!("/api/waitlist/{eve_id}/promote"), None).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
+    // Deleting the funeral frees the time: Fay, first in line, is offered it straight away.
     admin.ok("DELETE", &format!("/api/events/{funeral}"), None).await;
-    office.ok("POST", &format!("/api/waitlist/{fay_id}/promote"), None).await;
     assert_eq!(public.ok("GET", &format!("/api/public/waitlist/{fay}"), None).await["status"], "offered");
+    let (s, v) = office.call("POST", &format!("/api/waitlist/{eve_id}/promote"), None).await;
+    assert_eq!((s, v["detail"]["held_by"].as_i64()), (StatusCode::CONFLICT, Some(fay_id)), "{v}");
     assert_eq!(public.ok("GET", &format!("/api/public/waitlist/{eve}"), None).await["position"], 2, "Fay's offer is ahead");
 
     // Leaving from the link; Fay leaving passes her offer on to Eve.
@@ -984,6 +1053,83 @@ async fn room_waitlist_workflow() {
         .await;
     let (s, _) = public.call("GET", &format!("/api/public/waitlist/{ann}"), None).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[test]
+fn migration_13_keeps_waitlist_places_and_matches_a_new_database() {
+    let path = std::env::temp_dir().join(format!("roomlog-waitlist13-{}.db", std::process::id()));
+    remove_db(&path);
+    {
+        let conn = db::open_at_version(path.to_str().unwrap(), 12).unwrap();
+        conn.execute_batch(
+            "INSERT INTO rooms(id, name) VALUES (1, 'Hall');
+             INSERT INTO waitlist(id, token, status, room_id, start_at, end_at, name, email, phone, whatsapp_updates,
+                                  offered_at, offer_expires_at, created_at, updated_at)
+                 VALUES (7, 'tok', 'offered', 1, '2030-06-10T10:00:00', '2030-06-10T12:00:00', 'Ann', 'ann@example.org',
+                         '07700 900123', 1, '2030-06-01T09:00:00', '2030-06-02T09:00:00', '2030-05-01T00:00:00',
+                         '2030-06-01T09:00:00');",
+        )
+        .unwrap();
+    }
+    let conn = db::open(path.to_str().unwrap()).unwrap();
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+    assert_eq!(usize::try_from(version).unwrap(), db::schema_version());
+    let e = crate::waitlist::entry(&conn, 7).unwrap();
+    assert_eq!(
+        (e.status.as_str(), e.email.as_str(), e.phone.as_str(), e.whatsapp_updates),
+        ("offered", "ann@example.org", "07700 900123", true)
+    );
+    assert_eq!((e.attendees, e.av_support, e.public_title, e.needs.len()), (None, false, false, 0));
+    assert!(e.offer_expires_at.is_some());
+
+    // The same columns, constraints and indexes as a database made new.
+    let fresh = db::open(":memory:").unwrap();
+    let shape = |c: &rusqlite::Connection| -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for table in ["waitlist", "waitlist_needs"] {
+            let mut cols = c.prepare(&format!("PRAGMA table_info({table})")).unwrap();
+            out.extend(
+                cols.query_map([], |r| {
+                    Ok(format!(
+                        "{table}.{}:{}:{}:{:?}",
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, Option<String>>(4)?
+                    ))
+                })
+                .unwrap()
+                .map(Result::unwrap),
+            );
+        }
+        let mut idx = c
+            .prepare(
+                "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name LIKE 'waitlist%' AND sql IS NOT NULL ORDER BY name",
+            )
+            .unwrap();
+        out.extend(
+            idx.query_map([], |r| Ok(format!("{}: {}", r.get::<_, String>(0)?, r.get::<_, String>(1)?))).unwrap().map(Result::unwrap),
+        );
+        out
+    };
+    assert_eq!(shape(&conn), shape(&fresh));
+    let checks = |c: &rusqlite::Connection| -> String {
+        let sql: String = c.query_row("SELECT sql FROM sqlite_master WHERE name = 'waitlist'", [], |r| r.get(0)).unwrap();
+        sql[sql.find('(').unwrap()..].split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(checks(&conn), checks(&fresh));
+    // A place with only a phone number is allowed now; one with neither isn't.
+    let place = |email: &str, phone: &str, token: &str| {
+        conn.execute(
+            "INSERT INTO waitlist(token, room_id, start_at, end_at, name, email, phone, created_at, updated_at)
+             VALUES (?1, 1, '2030-06-11T10:00:00', '2030-06-11T12:00:00', 'Bob', ?2, ?3, '2030-05-01T00:00:00', '2030-05-01T00:00:00')",
+            rusqlite::params![token, email, phone],
+        )
+    };
+    assert!(place("", "07700 900456", "t2").is_ok());
+    assert!(place("", "", "t3").is_err());
+    drop(conn);
+    remove_db(&path);
 }
 
 #[test]

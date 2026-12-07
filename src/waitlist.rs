@@ -5,7 +5,9 @@
 //! the office (`bookings::public_create`), keeping everything they filled in.
 //! Places are kept in the order people joined (first in, first out). When a booking is declined or
 //! cancelled, the time it held is offered to the first waiter whose slot is
-//! now free. They have [`CLAIM_HOURS`] (or until their slot starts, if
+//! now free; so is time freed any other way, e.g. a church event deleted or
+//! moved, one of its dates cancelled, or a request deleted ([`room_changed`]).
+//! They have [`CLAIM_HOURS`] (or until their slot starts, if
 //! sooner) to claim it. Claiming turns their request into an ordinary
 //! pending booking, which the office approves like any other; saying no, leaving, or letting the
 //! offer lapse passes the slot to the next waiter.
@@ -27,7 +29,9 @@
 //! A place that's only waiting holds nothing. An open offer, or a claimed one
 //! whose booking is still pending, holds the time ([`holds`]): it counts as
 //! taken for every booking check, so nobody can book over it before it's
-//! answered, and it isn't offered to anyone else.
+//! answered, and it isn't offered to anyone else. If staff force something
+//! into an offered slot anyway, the offer is withdrawn and the waiter goes
+//! back to waiting in the same place.
 //!
 //! The functions here take `now` (the church's local time) so the rules can
 //! be tested without a clock; the handlers pass [`api::now`].
@@ -388,6 +392,41 @@ pub(crate) fn offer_freed(conn: &Connection, room_id: Id, freed: &[Span], now: N
     Ok(offered)
 }
 
+/// Open offers whose slot has been taken since they were made (staff forced
+/// a booking over the hold, or a church event was added or moved into it) go
+/// back to waiting, in the same place, and are told so. With no `room_id`,
+/// every room's.
+fn requeue_taken(conn: &Connection, room_id: Option<Id>, now: NaiveDateTime) -> Result<(), ApiError> {
+    let offered = match room_id {
+        Some(room) => load(conn, "WHERE room_id = ?1 AND status = 'offered'", &[&room])?,
+        None => load(conn, "WHERE status = 'offered'", &[])?,
+    };
+    for e in offered {
+        if occupied(conn, e.room_id, &e.span())?.is_empty() {
+            continue;
+        }
+        conn.execute(
+            "UPDATE waitlist SET status = 'waiting', offered_at = NULL, offer_expires_at = NULL, offered_by = '', updated_at = ?1
+             WHERE id = ?2",
+            params![fmt_dt(now), e.id],
+        )?;
+        whatsapp::waitlist_update(conn, e.id)?;
+    }
+    Ok(())
+}
+
+/// Something in `room_id` changed other than through a booking decision: a
+/// church event was added, moved, deleted, or had a date cancelled or
+/// restored; a booking was approved or deleted. Offers whose slot is now
+/// taken go back to waiting, and any waiter whose slot is now wholly free is
+/// offered it, first come first.
+pub(crate) fn room_changed(conn: &Connection, room_id: Id, now: NaiveDateTime) -> Result<(), ApiError> {
+    requeue_taken(conn, Some(room_id), now)?;
+    let spans: Vec<Span> = load(conn, "WHERE room_id = ?1 AND status = 'waiting'", &[&room_id])?.iter().map(Entry::span).collect();
+    offer_freed(conn, room_id, &spans, now)?;
+    Ok(())
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Swept {
     /// Offers that lapsed unclaimed.
@@ -399,7 +438,8 @@ pub struct Swept {
 }
 
 /// Ends offers nobody claimed in time (offering the slot to the next waiter)
-/// and places whose date has come. Writes nothing when nothing is due, so a
+/// and places whose date has come. An offer whose slot has been taken since
+/// goes back to waiting instead. Writes nothing when nothing is due, so a
 /// quiet church isn't copied to the replicas.
 pub fn sweep(conn: &mut Connection, now: NaiveDateTime) -> Result<Swept, ApiError> {
     let n = fmt_dt(now);
@@ -413,6 +453,10 @@ pub fn sweep(conn: &mut Connection, now: NaiveDateTime) -> Result<Swept, ApiErro
         return Ok(Swept::default());
     }
     let tx = conn.transaction()?;
+    // An offer whose slot was taken in the meantime wasn't theirs to lose:
+    // they go back to waiting rather than lapsing (`room_changed` usually
+    // got there first).
+    requeue_taken(&tx, None, now)?;
     let lapsed = load(&tx, "WHERE status = 'offered' AND offer_expires_at <= ?1", &[&n])?;
     for e in &lapsed {
         tx.execute("UPDATE waitlist SET status = 'expired', updated_at = ?1 WHERE id = ?2", params![n, e.id])?;
@@ -1230,5 +1274,41 @@ mod tests {
         let (_, _, notes, needs) = booking(&conn, bob.id);
         assert!(needs.is_empty());
         assert!(notes.contains("equipment they asked for was left off") && notes.contains("Projector"), "{notes}");
+    }
+
+    #[test]
+    fn time_freed_any_way_is_offered_and_a_taken_offer_goes_back_to_waiting() {
+        let mut conn = setup();
+        let now = t(1, "09:00");
+        let ann = join(&mut conn, &input("Ann", "ann@example.org", "10:00", "12:00"), now).unwrap();
+        let bob = join(&mut conn, &input("Bob", "bob@example.org", "10:00", "12:00"), now).unwrap();
+        let both = |conn: &Connection| (status(conn, ann.id), status(conn, bob.id));
+        let choir = "INSERT INTO events(id, title, room_id, start_date, start_time, duration_minutes, recurrence)
+                     VALUES (2, 'Choir', 1, '2030-06-10', '11:00', 60, 'none')";
+
+        // The time is freed some other way than a booking decision (as when a church event is deleted).
+        conn.execute("DELETE FROM events WHERE id = 1", []).unwrap();
+        room_changed(&conn, 1, now).unwrap();
+        assert_eq!(both(&conn), ("offered".into(), "waiting".into()));
+
+        // Something is put over Ann's offer: it's withdrawn and she's first in line again.
+        conn.execute(choir, []).unwrap();
+        room_changed(&conn, 1, now).unwrap();
+        let e = entry(&conn, ann.id).unwrap();
+        assert_eq!((e.status.as_str(), e.offered_at, e.offer_expires_at), ("waiting", None, None));
+        assert_eq!(position(&conn, &e).unwrap(), Some(1));
+        assert_eq!(status(&conn, bob.id), "waiting");
+
+        // When it's freed again, it's still Ann's turn.
+        conn.execute("DELETE FROM events WHERE id = 2", []).unwrap();
+        room_changed(&conn, 1, now).unwrap();
+        assert_eq!(both(&conn), ("offered".into(), "waiting".into()));
+
+        // Taken without telling the waitlist: when the window ends she goes back to waiting rather than lapsing,
+        // and nobody is offered a time that's taken.
+        conn.execute(choir, []).unwrap();
+        assert_eq!(sweep(&mut conn, now + Duration::hours(CLAIM_HOURS)).unwrap(), Swept::default());
+        assert_eq!(both(&conn), ("waiting".into(), "waiting".into()));
+        assert_eq!(position(&conn, &entry(&conn, ann.id).unwrap()).unwrap(), Some(1));
     }
 }

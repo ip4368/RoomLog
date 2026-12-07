@@ -428,10 +428,13 @@ requests still go to the office, which can approve just the free dates, as do re
 a day long and bookings staff enter themselves. Each person (by email, or phone) can hold one
 place per room and time. Their own status link (`/waitlist/...`) shows their place in line
 and lets them leave. When a booking is declined
-or cancelled, its time is offered to the first person waiting for it, in the order people
-joined. They have 24 hours to claim it, or until it starts if that's sooner. Until they
+or cancelled, or the time is freed some other way (a church event deleted or moved, one of
+its dates cancelled, a request deleted), it's offered to the first person waiting for it, in
+the order people joined. They have 24 hours to claim it, or until it starts if that's sooner. Until they
 answer, and while their claimed request waits for approval, the time shows as taken to
-everyone else, and staff can't approve another request over it without forcing it. Claiming
+everyone else, and staff can't approve another request over it without forcing it. If they do force it (or put
+a church event there), the offer is withdrawn and the person goes back to waiting in the same
+place. Claiming
 sends their request to the office as an ordinary pending booking request, approved as usual.
 Equipment the room no longer has is left off, with a note for the office. Saying no, leaving,
 or letting the 24 hours pass offers it to the next person. Offers (and staff removing someone)

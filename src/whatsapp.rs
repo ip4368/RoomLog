@@ -619,7 +619,8 @@ pub fn booking_update(conn: &Connection, id: Id) -> Result<(), ApiError> {
 }
 
 /// A place on the waitlist changed: the slot was offered to them, the offer
-/// lapsed, or staff took them off. Tell them if they asked, as for bookings.
+/// lapsed or was withdrawn (the room was taken again), or staff took them off.
+/// Tell them if they asked, as for bookings.
 pub fn waitlist_update(conn: &Connection, id: Id) -> Result<(), ApiError> {
     if !is_on(conn)? {
         return Ok(());
@@ -639,6 +640,11 @@ pub fn waitlist_update(conn: &Connection, id: Id) -> Result<(), ApiError> {
             format!("{church}: the time to claim {what} has passed, so it's been offered to the next person on the waitlist.")
         }
         "removed" => format!("{church}: you've been taken off the waitlist for {what}."),
+        // Only sent when an offer is withdrawn because the room was taken again.
+        "waiting" => format!(
+            "{church}: sorry, {what} has been booked again before you could claim it. \
+             You're still on the waitlist, in the same place, and it'll be offered to you if it frees up."
+        ),
         _ => return Ok(()),
     };
     let text = with_link(text, &link(&s, &format!("/waitlist/{}", w.token)));

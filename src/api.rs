@@ -386,6 +386,12 @@ async fn delete_room(_: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<
     if booked > 0 {
         return Err(ApiError::conflict("This room has open bookings; decline or cancel them first", None));
     }
+    // Their places would go with the room without a word to them.
+    let waiting: i64 =
+        conn.query_row("SELECT COUNT(*) FROM waitlist WHERE room_id = ?1 AND status IN ('waiting','offered')", [id], |r| r.get(0))?;
+    if waiting > 0 {
+        return Err(ApiError::conflict("People are on the waitlist for this room; take them off it first", None));
+    }
     // Its events go with it; their history stays.
     let tx = conn.transaction()?;
     crate::usage::record_past(&tx)?;
@@ -876,6 +882,11 @@ fn save_event(conn: &mut Connection, id: Option<Id>, b: &EventDto) -> Result<Id,
     validate_event(b)?;
     let needs: Vec<(Want, i64)> = validate_lines(conn, &b.needs, false, 0)?.into_iter().collect();
     let tx = conn.transaction()?;
+    // Where it was, for the waitlist: moving it may free time there.
+    let was_in: Option<Id> = match id {
+        Some(id) => tx.query_row("SELECT room_id FROM events WHERE id = ?1", [id], |r| r.get(0)).optional()?,
+        None => None,
+    };
     if id.is_some() {
         // Its past is about to change: keep what already happened.
         crate::usage::record_past(&tx)?;
@@ -924,6 +935,11 @@ fn save_event(conn: &mut Connection, id: Option<Id>, b: &EventDto) -> Result<Id,
         }
     };
     db::save_lines(&tx, "event_needs", "event_id", id, &needs)?;
+    // It may have taken a time offered to a waiter, or freed one they wait for.
+    let at = now(&tx);
+    for room in std::iter::once(b.room_id).chain(was_in.filter(|r| *r != b.room_id)) {
+        crate::waitlist::room_changed(&tx, room, at)?;
+    }
     tx.commit()?;
     Ok(id)
 }
@@ -952,8 +968,13 @@ async fn delete_event(_: Staff, church: Church, Path(id): Path<Id>) -> ApiResult
         ));
     }
     let tx = conn.transaction()?;
+    let room: Option<Id> = tx.query_row("SELECT room_id FROM events WHERE id = ?1", [id], |r| r.get(0)).optional()?;
     crate::usage::record_past(&tx)?;
     tx.execute("DELETE FROM events WHERE id = ?1", [id])?;
+    // Its times are free now: offer them to the waitlist.
+    if let Some(room) = room {
+        crate::waitlist::room_changed(&tx, room, now(&tx))?;
+    }
     tx.commit()?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -1154,9 +1175,15 @@ async fn create_override(staff: Staff, church: Church, Json(b): Json<OverrideIn>
         staff.require(Role::Av)?;
     }
     let start = parse_dt(&b.occurrence_start).ok_or_else(|| ApiError::bad("Invalid occurrence start"))?;
-    let conn = church.conn();
-    let id = insert_override(&conn, b.event_id, start, b.kind_id, b.type_id, b.quantity, &b.note, b.loan_id)?;
-    crate::usage::refresh_occurrence(&conn, b.event_id, start)?;
+    let mut conn = church.conn();
+    let tx = conn.transaction()?;
+    let id = insert_override(&tx, b.event_id, start, b.kind_id, b.type_id, b.quantity, &b.note, b.loan_id)?;
+    crate::usage::refresh_occurrence(&tx, b.event_id, start)?;
+    if b.kind_id.is_none() && b.type_id.is_none() {
+        // A cancelled date frees the room then: offer it to the waitlist.
+        event_room_changed(&tx, b.event_id)?;
+    }
+    tx.commit()?;
     Ok(Json(json!({ "id": id })))
 }
 
@@ -1198,7 +1225,7 @@ pub(crate) fn insert_override(
 }
 
 async fn delete_override(staff: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
-    let conn = church.conn();
+    let mut conn = church.conn();
     let is_equipment: Option<bool> = conn
         .query_row("SELECT type_id IS NOT NULL OR kind_id IS NOT NULL FROM occurrence_overrides WHERE id = ?1", [id], |r| r.get(0))
         .optional()?;
@@ -1208,11 +1235,26 @@ async fn delete_override(staff: Staff, church: Church, Path(id): Path<Id>) -> Ap
     let date: Option<(Id, String)> = conn
         .query_row("SELECT event_id, occurrence_start FROM occurrence_overrides WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
-    conn.execute("DELETE FROM occurrence_overrides WHERE id = ?1", [id])?;
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM occurrence_overrides WHERE id = ?1", [id])?;
     if let Some((event_id, start)) = date.and_then(|(e, s)| Some((e, parse_dt(&s)?))) {
-        crate::usage::refresh_occurrence(&conn, event_id, start)?;
+        crate::usage::refresh_occurrence(&tx, event_id, start)?;
+        if is_equipment == Some(false) {
+            // A cancelled date is back on: it may take a time offered to a waiter.
+            event_room_changed(&tx, event_id)?;
+        }
     }
+    tx.commit()?;
     Ok(Json(json!({ "ok": true })))
+}
+
+/// One of an event's dates was cancelled or restored: tell the waitlist for its room.
+fn event_room_changed(conn: &Connection, event_id: Id) -> Result<(), ApiError> {
+    let room: Option<Id> = conn.query_row("SELECT room_id FROM events WHERE id = ?1", [event_id], |r| r.get(0)).optional()?;
+    if let Some(room) = room {
+        crate::waitlist::room_changed(conn, room, now(conn))?;
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------- loans

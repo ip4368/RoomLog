@@ -739,6 +739,9 @@ pub(crate) fn approve_booking(conn: &mut Connection, id: Id, b: &ApproveIn, by: 
         tx.execute("UPDATE bookings SET message_to_organiser = ?1 WHERE id = ?2", params![clean(m, "Message")?, id])?;
     }
     whatsapp::booking_update(&tx, id)?;
+    // Forced over a time offered to a waiter: the offer is withdrawn and they
+    // go back to waiting, in the same place.
+    waitlist::room_changed(&tx, bk.room_id, now(&tx))?;
     tx.commit()?;
     Ok(json!({ "ok": true, "event_id": event_id, "skipped_dates": skipped }))
 }
@@ -852,11 +855,17 @@ async fn patch_notes(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): 
 
 async fn delete(staff: Staff, church: Church, Extension(client): Extension<limits::Client>, Path(id): Path<Id>) -> ApiResult<Value> {
     staff.require(Role::Bookings)?;
-    let conn = church.conn();
-    if get_booking(&conn, id)?.status == "approved" {
+    let mut conn = church.conn();
+    let bk = get_booking(&conn, id)?;
+    if bk.status == "approved" {
         return Err(ApiError::conflict("Cancel the booking before deleting it", None));
     }
-    privacy::forget_booking(&conn, id)?;
+    let tx = conn.transaction()?;
+    privacy::forget_booking(&tx, id)?;
+    // A pending booking claimed from the waitlist held its time: that's free
+    // for the next waiter now.
+    waitlist::room_changed(&tx, bk.room_id, now(&tx))?;
+    tx.commit()?;
     audit::record(&conn, &audit::Actor::staff(&staff, &client.0), "request deleted", &format!("booking {id}"), "");
     Ok(Json(json!({ "ok": true })))
 }
