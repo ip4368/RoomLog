@@ -371,7 +371,7 @@ function drawRooms(el, data, prev, sel, state, update) {
       statTile('Busiest time', top ? `${DAY_SHORT[Math.floor(top.i / 24)]} ${hourLabel(top.i % 24)}` : '—',
         top ? `${pct(top.s)} of that hour booked, on average` : 'Nothing booked yet'),
       statTile('Turned away: room taken', taken.toLocaleString(),
-        taken ? `${hoursText(takenMinutes)} asked for in rooms already booked` : 'No requests declined for that reason'),
+        taken ? `${hoursText(takenMinutes)} asked for in rooms already booked` : 'Nobody turned away because the room was taken'),
       statTile('Outside opening hours', hoursText(c.out), c.out ? 'Booked outside the hours set for the room' : 'Everything was within opening hours')),
 
     heatmapCard(c, data),
@@ -548,7 +548,7 @@ function fillCard(c) {
 
 function requestsCard(req) {
   const total = Object.values(req.by_status).reduce((a, b) => a + b, 0);
-  if (!total) return null;
+  if (!total && !req.waitlist_turned_away) return null;
   const st = (k) => req.by_status[k] || 0;
   const reasons = Object.entries(req.declined_reasons).sort((a, b) => b[1] - a[1]);
   return h('div', { class: 'card' },
@@ -559,14 +559,15 @@ function requestsCard(req) {
       statTile('Approved', st('approved').toLocaleString()),
       statTile('Declined', st('declined').toLocaleString()),
       statTile('Cancelled', st('cancelled').toLocaleString()),
-      st('pending') ? statTile('Waiting', st('pending').toLocaleString()) : null),
+      st('pending') ? statTile('Waiting', st('pending').toLocaleString()) : null,
+      req.waitlist_turned_away ? statTile('Waitlist, never offered', req.waitlist_turned_away.toLocaleString()) : null),
     reasons.length ? h('dl', { class: 'kv' }, reasons.map(([k, n]) => [h('dt', {}, DECLINE_REASONS[k] || k), h('dd', {}, plural(n, 'request'))])) : null);
 }
 
 function roomsCsv(data, state) {
   downloadCsv(`rooms-${state.from}-to-${state.to}.csv`,
     ['Room', 'Capacity', 'Opening hours', 'Open hours', 'Booked hours', 'Booked %', 'Church events (hours)', 'Room bookings (hours)',
-      'Outside opening hours (hours)', 'Times used', 'Dates cancelled', 'Declined: room taken (hours asked)', 'Removed'],
+      'Outside opening hours (hours)', 'Times used', 'Dates cancelled', 'Turned away: room taken (hours asked)', 'Removed'],
     data.rooms.map((r) => [r.name, r.capacity ?? '', r.hours, (r.open_minutes / 60).toFixed(1), (r.busy_minutes / 60).toFixed(1),
       Math.round(share(r.busy_minutes, r.open_minutes) * 100), (r.church_minutes / 60).toFixed(1), (r.booking_minutes / 60).toFixed(1),
       (r.out_of_hours_minutes / 60).toFixed(1), r.occurrences, r.cancelled,

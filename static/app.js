@@ -841,7 +841,7 @@ function repeatOptions(dateStr) {
  * The booking form, shared by the public page and staff.
  * rooms: from /api/public/rooms (with the equipment in each room).
  */
-function bookingForm(rooms, initial = {}, { staff = false } = {}) {
+function bookingForm(rooms, initial = {}, { staff = false, onCheck = null } = {}) {
   const f = {
     room: h('select', {}, rooms.map((r) => h('option', { value: r.id }, r.name + (r.capacity ? ` (up to ${r.capacity} people)` : '')))),
     title: h('input', { value: initial.title || '' }),
@@ -925,10 +925,20 @@ function bookingForm(rooms, initial = {}, { staff = false } = {}) {
   };
 
   const result = h('div');
+  // Another room or time makes the last check out of date.
+  for (const input of [f.room, f.start, f.end, f.repeat, f.until]) {
+    input.addEventListener('change', () => {
+      result.replaceChildren();
+      if (onCheck) onCheck(null);
+    });
+  }
   const checkBtn = h('button', { type: 'button' }, 'Check availability');
   checkBtn.addEventListener('click', busy(checkBtn, async () => {
     const check = await POST('/api/public/bookings/check', payload());
-    result.replaceChildren(bookingCheckView(check, staff ? null : () => joinWaitlist(payload())));
+    // Staff requests are never put on the waitlist.
+    if (staff) check.waitlist = false;
+    result.replaceChildren(bookingCheckView(check));
+    if (onCheck) onCheck(check);
   }));
 
   const el = h('div', {},
@@ -964,10 +974,10 @@ function bookingForm(rooms, initial = {}, { staff = false } = {}) {
 }
 
 /**
- * What the availability check found. onWaitlist: offered when a single date
- * is taken, to wait for it instead (public form only).
+ * What the availability check found. check.waitlist: sending it would join
+ * the waitlist for that time (a single date that's taken, public form only).
  */
-function bookingCheckView(check, onWaitlist = null) {
+function bookingCheckView(check) {
   if (!check.clashes.length) {
     return h('div', { class: 'banner ok' },
       check.dates > 1 ? `The room is free on all ${check.dates} dates.` : 'The room is free at that time.',
@@ -978,32 +988,26 @@ function bookingCheckView(check, onWaitlist = null) {
     h('ul', {}, check.clashes.slice(0, 12).map((c) => h('li', {}, fmtRange(c.start, c.end), ': ',
       c.with.map((w) => `${w.title} (${fmtTime(w.start)}–${fmtTime(w.end)})`).join(', ')))),
     check.clashes.length > 12 ? h('p', {}, `…and ${check.clashes.length - 12} more.`) : null,
-    h('p', {}, 'Try a different time or room. For repeating bookings you can still send the request, and the office can approve just the free dates.'),
-    onWaitlist && check.dates === 1 ? (() => {
-      const btn = h('button', { type: 'button' }, 'Join the waitlist for this time');
-      btn.addEventListener('click', busy(btn, onWaitlist));
-      return h('div', {},
-        h('p', {}, "Or wait for it: if it's freed, it's offered to the people waiting in the order they joined, and you'd have 24 hours to claim it. We use your name, email, group and notes from below."),
-        btn);
-    })() : null);
+    check.waitlist
+      ? h('p', {}, 'Try a different time or room, or send this to join the waitlist for it. If the time is freed, ',
+        "it's offered to the people waiting in the order they joined, and you'd have 24 hours to claim it. ",
+        'Your request then goes to the church office as usual.')
+      : h('p', {}, 'Try a different time or room. For repeating bookings you can still send the request, and the office can approve just the free dates.'));
 }
 
-/** Joins the waitlist with the booking form's details, and says what happens next. */
-async function joinWaitlist(p) {
-  const res = await POST('/api/public/waitlist', {
-    room_id: p.room_id, start_at: p.start_at, end_at: p.end_at,
-    name: p.organiser_name, email: p.email, group: p.organisation, notes: p.notes, title: p.title,
-    phone: p.phone, whatsapp_updates: p.whatsapp_updates,
-  });
-  rememberRequest('waitlist', res.token, `Waitlist: ${p.title || p.organisation || p.organiser_name} (${fmtDT(p.start_at)})`);
-  const link = `${location.origin}/waitlist/${res.token}`;
+/** After a request joined the waitlist: their place, and the link to keep. */
+function waitlistJoined(w, p) {
+  rememberRequest('waitlist', w.token, `Waitlist: ${p.title} (${fmtDT(p.start_at)})`);
+  const link = `${location.origin}/waitlist/${w.token}`;
   render(
     h('h1', {}, "You're on the waitlist"),
     h('div', { class: 'card' },
-      h('p', {}, res.position === 1 ? "You're first in line." : `You're number ${res.position} in line.`,
-        " If the room becomes free at that time, it's offered to you in turn and you'll have 24 hours to claim it."),
+      h('p', {}, 'The room is already taken at that time, so your request has joined the waitlist. ',
+        w.position === 1 ? "You're first in line." : `You're number ${w.position} in line.`,
+        ` If the time is freed, it's offered to you in turn and you'll have ${w.claim_hours} hours to claim it. `,
+        'Claiming sends your request to the church office, with everything you filled in.'),
       h('p', {}, 'Keep this link to check your place, claim the room, or leave the waitlist:'),
-      h('p', {}, h('a', { href: `/waitlist/${res.token}`, 'data-link': true }, link)),
+      h('p', {}, h('a', { href: `/waitlist/${w.token}`, 'data-link': true }, link)),
       h('button', { onclick: () => copyText(link) }, 'Copy link')),
   );
 }
@@ -1030,12 +1034,16 @@ async function pageBookRoom() {
   const initial = {};
   if (params.get('room')) initial.room_id = +params.get('room');
   Object.assign(initial, slotFromParams(params));
-  const form = bookingForm(rooms, initial);
   const submit = h('button', { type: 'submit', class: 'primary' }, 'Send booking request');
+  // A single date that's taken joins the waitlist when sent: say so on the button.
+  const form = bookingForm(rooms, initial, {
+    onCheck: (check) => { submit.textContent = check?.waitlist ? 'Join the waitlist' : 'Send booking request'; },
+  });
   const wrap = h('form', {}, form.el, h('div', { class: 'row' }, submit));
   wrap.addEventListener('submit', busy(submit, async () => {
     const p = form.payload();
     const res = await POST('/api/public/bookings', p);
+    if (res.waitlist) return waitlistJoined(res.waitlist, p);
     rememberRequest('booking', res.token, `Room: ${p.title} (${fmtDT(p.start_at)})`);
     const link = `${location.origin}/booking/${res.token}`;
     render(
@@ -1265,6 +1273,9 @@ async function pageWaitlist() {
     b.addEventListener('click', busy(b, async () => { if (await fn() !== false) pageWaitlist(); }));
     return b;
   };
+  // What else the request asked for, as it'll be on the booking.
+  const asked = (e) => [e.attendees ? `${e.attendees} ${e.attendees === 1 ? 'person' : 'people'}` : null, ...e.equipment,
+    e.av_support ? 'AV team help' : null].filter(Boolean);
   const row = (e) => h('tr', {},
     h('td', { class: 'num' }, e.position ?? ''),
     h('td', {}, statusBadge(e.status),
@@ -1272,8 +1283,11 @@ async function pageWaitlist() {
       e.status === 'claimed' && e.booking_id ? h('div', {}, h('a', { class: 'small', href: `/admin/bookings/${e.booking_id}`, 'data-link': true }, 'Booking')) : null),
     h('td', {}, fmtRange(e.start_at, e.end_at)),
     h('td', {}, e.name, e.group_name ? h('div', { class: 'muted small' }, e.group_name) : null,
-      h('div', { class: 'small' }, h('a', { href: `mailto:${e.email}` }, e.email))),
-    h('td', {}, e.title ? h('div', {}, e.title) : null, e.notes ? h('div', { class: 'muted small' }, e.notes) : null),
+      e.email ? h('div', { class: 'small' }, h('a', { href: `mailto:${e.email}` }, e.email)) : null,
+      e.phone ? h('div', { class: 'small' }, h('a', { href: `tel:${e.phone}` }, e.phone)) : null),
+    h('td', {}, e.title ? h('div', {}, e.title) : null,
+      asked(e).length ? h('div', { class: 'small' }, asked(e).join(' · ')) : null,
+      e.notes ? h('div', { class: 'muted small' }, e.notes) : null),
     h('td', {}, fmtDT(e.created_at)),
     h('td', {}, h('div', { class: 'row' },
       e.status === 'waiting' ? act('Offer now', '', async () => {
@@ -1292,7 +1306,7 @@ async function pageWaitlist() {
   render(
     h('div', { class: 'row' }, h('h1', {}, 'Waitlist'), h('span', { class: 'spacer' }),
       h('a', { class: 'btn', href: '/admin/bookings', 'data-link': true }, 'Room bookings')),
-    h('p', { class: 'muted' }, `People waiting for a room at a time that's taken, in the order they joined. When a booking is declined or cancelled, its time is offered to the first person waiting for it, who has ${res.claim_hours} hours to claim it; claiming sends you a normal booking request.`),
+    h('p', { class: 'muted' }, `Single-date requests for a room at a time that's taken wait here, in the order they came in. When a booking is declined or cancelled, its time is offered to the first person waiting for it, who has ${res.claim_hours} hours to claim it; claiming sends you their request as a normal booking request.`),
     h('div', { class: 'row', style: 'margin-bottom:0.8rem' }, [['active', 'Waiting'], ['all', 'All']].map(([k, label]) =>
       h('a', { class: 'btn small' + (k === status ? ' primary' : ''), href: `/admin/waitlist?status=${k}`, 'data-link': true }, label))),
     res.entries.length === 0 ? h('p', { class: 'muted' }, 'Nobody is waiting.') :

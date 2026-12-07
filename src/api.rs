@@ -79,6 +79,10 @@ pub fn now(conn: &Connection) -> NaiveDateTime {
 pub struct ApiError(StatusCode, String, Option<Value>);
 
 impl ApiError {
+    /// What the person is told.
+    pub fn message(&self) -> &str {
+        &self.1
+    }
     pub fn bad(msg: impl Into<String>) -> Self {
         ApiError(StatusCode::BAD_REQUEST, msg.into(), None)
     }

@@ -417,7 +417,9 @@ const MIGRATIONS: &[&str] = &[
     // 12: the waitlist for room bookings (src/waitlist.rs). Someone waits for one room at one
     // time that's taken; when it's freed it's offered to them first come first served (by id),
     // and they have until `offer_expires_at` to claim it, which makes a pending booking.
-    // One active place per person (by email) per room and time.
+    // A place keeps the whole booking request (needs in `waitlist_needs`), so the booking is
+    // what they'd have sent. One active place per person (by email, or phone without one) per
+    // room and time.
     r#"
     CREATE TABLE waitlist (
         id               INTEGER PRIMARY KEY,
@@ -428,24 +430,39 @@ const MIGRATIONS: &[&str] = &[
         start_at         TEXT NOT NULL,
         end_at           TEXT NOT NULL,
         name             TEXT NOT NULL,
-        email            TEXT NOT NULL,
+        email            TEXT NOT NULL DEFAULT '',
         group_name       TEXT NOT NULL DEFAULT '',
         notes            TEXT NOT NULL DEFAULT '',
         title            TEXT NOT NULL DEFAULT '',
         phone            TEXT NOT NULL DEFAULT '',
         whatsapp_updates INTEGER NOT NULL DEFAULT 0,
+        attendees        INTEGER,
+        av_support       INTEGER NOT NULL DEFAULT 0,
+        public_title     INTEGER NOT NULL DEFAULT 0,
         offered_at       TEXT,
         offer_expires_at TEXT,
         offered_by       TEXT NOT NULL DEFAULT '',
         booking_id       INTEGER REFERENCES bookings(id) ON DELETE SET NULL,
         created_at       TEXT NOT NULL,
         updated_at       TEXT NOT NULL,
-        CHECK (end_at > start_at)
+        CHECK (end_at > start_at),
+        CHECK (email <> '' OR phone <> '')
     );
     CREATE INDEX idx_waitlist_room ON waitlist(room_id, status);
     CREATE INDEX idx_waitlist_offers ON waitlist(status, offer_expires_at);
-    CREATE UNIQUE INDEX ux_waitlist_place ON waitlist(room_id, start_at, end_at, lower(email))
+    CREATE UNIQUE INDEX ux_waitlist_place
+        ON waitlist(room_id, start_at, end_at, lower(CASE WHEN email <> '' THEN email ELSE phone END))
         WHERE status IN ('waiting', 'offered');
+    CREATE TABLE waitlist_needs (
+        id          INTEGER PRIMARY KEY,
+        waitlist_id INTEGER NOT NULL REFERENCES waitlist(id) ON DELETE CASCADE,
+        kind_id     INTEGER REFERENCES equipment_kinds(id) ON DELETE CASCADE,
+        type_id     INTEGER REFERENCES equipment_types(id) ON DELETE CASCADE,
+        quantity    INTEGER NOT NULL CHECK (quantity > 0),
+        CHECK ((kind_id IS NULL) <> (type_id IS NULL))
+    );
+    CREATE UNIQUE INDEX ux_waitlist_needs_kind ON waitlist_needs(waitlist_id, kind_id) WHERE kind_id IS NOT NULL;
+    CREATE UNIQUE INDEX ux_waitlist_needs_model ON waitlist_needs(waitlist_id, type_id) WHERE type_id IS NOT NULL;
     "#,
 ];
 

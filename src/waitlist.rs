@@ -1,12 +1,13 @@
 //! A waitlist for room bookings (docs/room-booking.md, "Waitlist").
 //!
-//! When the room an organiser wants is already taken at the time they want
-//! it, they can join a waitlist for that one date. Places are kept in the
-//! order people joined (first in, first out). When a booking is declined or
+//! When a public booking request is for a single date (at most a day) and
+//! the room is already taken then, it joins the waitlist instead of going to
+//! the office (`bookings::public_create`), keeping everything they filled in.
+//! Places are kept in the order people joined (first in, first out). When a booking is declined or
 //! cancelled, the time it held is offered to the first waiter whose slot is
 //! now free. They have [`CLAIM_HOURS`] (or until their slot starts, if
-//! sooner) to claim it. Claiming creates an ordinary pending booking, which
-//! the office approves like any other; saying no, leaving, or letting the
+//! sooner) to claim it. Claiming turns their request into an ordinary
+//! pending booking, which the office approves like any other; saying no, leaving, or letting the
 //! offer lapse passes the slot to the next waiter.
 //!
 //! | status   | meaning |
@@ -19,13 +20,14 @@
 //! | left     | they left the waitlist |
 //! | removed  | staff took them off it |
 //!
-//! Only `waiting` and `offered` are active. Each person (by email) can have
-//! one active place per room and time; a unique index backs that up.
+//! Only `waiting` and `offered` are active. Each person (by email, or phone if
+//! they gave no email) can have one active place per room and time; a unique
+//! index backs that up.
 //!
-//! Like pending bookings, places on the waitlist don't block anything: the
-//! room is only ever held by approved bookings and church events. An open
-//! offer, or a claimed one whose booking is still pending, does stop the same
-//! time being offered to someone else.
+//! A place that's only waiting holds nothing. An open offer, or a claimed one
+//! whose booking is still pending, holds the time ([`holds`]): it counts as
+//! taken for every booking check, so nobody can book over it before it's
+//! answered, and it isn't offered to anyone else.
 //!
 //! The functions here take `now` (the church's local time) so the rules can
 //! be tested without a clock; the handlers pass [`api::now`].
@@ -37,16 +39,16 @@ use axum::extract::{Path, Query};
 use axum::response::Response;
 use axum::routing::{delete, get, post, put};
 use axum::{Extension, Json, Router};
-use chrono::{Duration, NaiveDateTime, Timelike};
+use chrono::{Duration, NaiveDateTime};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::api::{self, ApiError, ApiResult, AppState, clean, random_token, required};
+use crate::api::{self, ApiError, ApiResult, AppState, random_token};
 use crate::auth::{Role, Staff};
 use crate::clash::Busy;
 use crate::db::{self, fmt_dt, parse_dt};
-use crate::engine::Id;
+use crate::engine::{Id, Line, Want};
 use crate::recurrence::Span;
 use crate::tenancy::{Church, ChurchDb, Store};
 use crate::{audit, bookings, limits, mydata, privacy, whatsapp};
@@ -57,6 +59,8 @@ pub const CLAIM_HOURS: i64 = 24;
 const MAX_MINUTES: i64 = 24 * 60;
 /// Statuses that hold a place in the queue.
 const ACTIVE: &str = "('waiting', 'offered')";
+/// Who a place belongs to, for duplicates: their email, or phone if they gave no email.
+const PERSON: &str = "lower(CASE WHEN email <> '' THEN email ELSE phone END)";
 
 // ------------------------------------------------------------------ model
 
@@ -77,6 +81,11 @@ pub struct Entry {
     pub title: String,
     pub phone: String,
     pub whatsapp_updates: bool,
+    /// The rest of the booking request, for the booking they get if they claim.
+    pub attendees: Option<i64>,
+    pub av_support: bool,
+    pub public_title: bool,
+    pub needs: Vec<Line>,
     pub offered_at: Option<NaiveDateTime>,
     pub offer_expires_at: Option<NaiveDateTime>,
     /// Staff who offered it out of turn ("promoted"); empty if it was their turn.
@@ -96,13 +105,14 @@ impl Entry {
     }
 
     /// The name the booking gets if they claim it.
-    fn booking_title(&self) -> String {
+    pub fn booking_title(&self) -> String {
         [&self.title, &self.group_name, &self.name].into_iter().find(|s| !s.is_empty()).cloned().unwrap_or_default()
     }
 }
 
 const COLS: &str = "id, token, status, room_id, start_at, end_at, name, email, group_name, notes, title, phone,
-    whatsapp_updates, offered_at, offer_expires_at, offered_by, booking_id, created_at, updated_at";
+    whatsapp_updates, offered_at, offer_expires_at, offered_by, booking_id, created_at, updated_at, attendees, av_support,
+    public_title";
 
 fn row_to_entry(r: &rusqlite::Row) -> rusqlite::Result<Entry> {
     let dt = |i: usize| -> rusqlite::Result<NaiveDateTime> { Ok(parse_dt(&r.get::<_, String>(i)?).unwrap_or_default()) };
@@ -127,13 +137,21 @@ fn row_to_entry(r: &rusqlite::Row) -> rusqlite::Result<Entry> {
         booking_id: r.get(16)?,
         created_at: dt(17)?,
         updated_at: dt(18)?,
+        attendees: r.get(19)?,
+        av_support: r.get(20)?,
+        public_title: r.get(21)?,
+        needs: vec![],
     })
 }
 
 /// Entries matching `where_sql`, first come first.
 fn load(conn: &Connection, where_sql: &str, args: &[&dyn rusqlite::ToSql]) -> rusqlite::Result<Vec<Entry>> {
     let mut stmt = conn.prepare(&format!("SELECT {COLS} FROM waitlist {where_sql} ORDER BY id"))?;
-    stmt.query_map(args, row_to_entry)?.collect()
+    let mut entries: Vec<Entry> = stmt.query_map(args, row_to_entry)?.collect::<Result<_, _>>()?;
+    for e in &mut entries {
+        e.needs = db::load_lines(conn, "waitlist_needs", "waitlist_id", e.id)?;
+    }
+    Ok(entries)
 }
 
 pub fn entry(conn: &Connection, id: Id) -> Result<Entry, ApiError> {
@@ -221,38 +239,30 @@ pub fn position(conn: &Connection, e: &Entry) -> rusqlite::Result<Option<usize>>
 
 // ------------------------------------------------------------------- join
 
-#[derive(Deserialize, Default)]
-pub struct JoinIn {
+/// A single-date booking request for a time that's taken, already checked by
+/// `bookings` like any other: what they'd have sent, and get if they claim.
+#[derive(Clone, Debug)]
+pub(crate) struct Request {
     pub room_id: Id,
-    /// `YYYY-MM-DDTHH:MM`, as on the booking form.
-    pub start_at: String,
-    pub end_at: String,
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub email: String,
-    #[serde(default)]
-    pub group: String,
-    #[serde(default)]
-    pub notes: String,
-    /// Optional event name, carried over from the booking form.
-    #[serde(default)]
+    pub start: NaiveDateTime,
+    pub end: NaiveDateTime,
     pub title: String,
-    /// Optional, for WhatsApp updates (as on the booking form).
-    #[serde(default)]
+    pub name: String,
+    pub group: String,
+    pub email: String,
     pub phone: String,
-    #[serde(default)]
+    pub attendees: Option<i64>,
+    pub notes: String,
+    pub needs: Vec<(Want, i64)>,
+    pub av_support: bool,
+    pub public_title: bool,
     pub whatsapp_updates: bool,
 }
 
-fn minute(dt: NaiveDateTime) -> NaiveDateTime {
-    dt.with_second(0).and_then(|d| d.with_nanosecond(0)).unwrap_or(dt)
-}
-
-/// Loose on purpose: something@somewhere.tld, no spaces.
-fn plausible_email(e: &str) -> bool {
-    let Some((local, domain)) = e.split_once('@') else { return false };
-    !local.is_empty() && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.') && !e.contains(char::is_whitespace)
+/// A request goes on the waitlist rather than to the office when it's for a
+/// single date of at most a day.
+pub(crate) fn fits(start: NaiveDateTime, end: NaiveDateTime, repeats: bool) -> bool {
+    !repeats && end > start && (end - start).num_minutes() <= MAX_MINUTES
 }
 
 pub struct Joined {
@@ -263,35 +273,19 @@ pub struct Joined {
 }
 
 /// Puts someone on the waitlist for a room at a time that's already taken.
-pub fn join(conn: &mut Connection, b: &JoinIn, now: NaiveDateTime) -> Result<Joined, ApiError> {
-    let room: Option<bool> = conn.query_row("SELECT bookable FROM rooms WHERE id = ?1", [b.room_id], |r| r.get(0)).optional()?;
-    match room {
-        None => return Err(ApiError::bad("Please choose a room")),
-        Some(false) => return Err(ApiError::bad("That room can't be booked online")),
-        Some(true) => {}
-    }
-    let start = minute(parse_dt(&b.start_at).ok_or_else(|| ApiError::bad("Start date/time is invalid"))?);
-    let end = minute(parse_dt(&b.end_at).ok_or_else(|| ApiError::bad("End date/time is invalid"))?);
-    if end <= start {
-        return Err(ApiError::bad("The end must be after the start"));
-    }
-    if (end - start).num_minutes() > MAX_MINUTES {
+pub(crate) fn join(conn: &mut Connection, r: &Request, now: NaiveDateTime) -> Result<Joined, ApiError> {
+    let (start, end) = (r.start, r.end);
+    if !fits(start, end, false) {
         return Err(ApiError::bad("The waitlist is for a single date: at most 24 hours"));
     }
     if start <= now {
         return Err(ApiError::bad("Please choose a time in the future"));
     }
-    let name = required(&b.name, "Your name")?;
-    let email = required(&b.email, "Email")?;
-    if !plausible_email(&email) {
-        return Err(ApiError::bad("That email address doesn't look right"));
+    if r.name.trim().is_empty() || (r.email.trim().is_empty() && r.phone.trim().is_empty()) {
+        return Err(ApiError::bad("Please give your name, and an email or phone number so we can reach you"));
     }
-    let group = clean(&b.group, "Group")?;
-    let notes = clean(&b.notes, "Notes")?;
-    let title = clean(&b.title, "Event name")?;
-    let phone = clean(&b.phone, "Phone")?;
     let span = Span::new(start, end);
-    if occupied(conn, b.room_id, &span)?.is_empty() && holds(conn, Some(b.room_id), &span, now, None)?.is_empty() {
+    if occupied(conn, r.room_id, &span)?.is_empty() && holds(conn, Some(r.room_id), &span, now, None)?.is_empty() {
         return Err(ApiError::conflict(
             "The room is free at that time, so there's no need to wait: send a booking request instead",
             Some(json!({ "free": true })),
@@ -299,24 +293,42 @@ pub fn join(conn: &mut Connection, b: &JoinIn, now: NaiveDateTime) -> Result<Joi
     }
     let (start_s, end_s) = (fmt_dt(start), fmt_dt(end));
     let duplicate = || ApiError::conflict("You're already on the waitlist for this room at this time", Some(json!({ "duplicate": true })));
+    let who = if r.email.trim().is_empty() { r.phone.trim() } else { r.email.trim() };
     let exists: bool = conn.query_row(
         &format!(
             "SELECT EXISTS (SELECT 1 FROM waitlist WHERE room_id = ?1 AND start_at = ?2 AND end_at = ?3
-                              AND lower(email) = lower(?4) AND status IN {ACTIVE})"
+                              AND {PERSON} = lower(?4) AND status IN {ACTIVE})"
         ),
-        params![b.room_id, start_s, end_s, email],
-        |r| r.get(0),
+        params![r.room_id, start_s, end_s, who],
+        |row| row.get(0),
     )?;
     if exists {
         return Err(duplicate());
     }
     let token = random_token(32);
     let ts = fmt_dt(now);
-    let inserted = conn.execute(
+    let tx = conn.transaction()?;
+    let inserted = tx.execute(
         "INSERT INTO waitlist(token, status, room_id, start_at, end_at, name, email, group_name, notes, title, phone,
-                              whatsapp_updates, created_at, updated_at)
-         VALUES (?1, 'waiting', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
-        params![token, b.room_id, start_s, end_s, name, email, group, notes, title, phone, b.whatsapp_updates && !phone.is_empty(), ts],
+                              whatsapp_updates, attendees, av_support, public_title, created_at, updated_at)
+         VALUES (?1, 'waiting', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)",
+        params![
+            token,
+            r.room_id,
+            start_s,
+            end_s,
+            r.name.trim(),
+            r.email.trim(),
+            r.group,
+            r.notes,
+            r.title,
+            r.phone.trim(),
+            r.whatsapp_updates && !r.phone.trim().is_empty(),
+            r.attendees,
+            r.av_support,
+            r.public_title,
+            ts
+        ],
     );
     match inserted {
         Ok(_) => {}
@@ -324,7 +336,9 @@ pub fn join(conn: &mut Connection, b: &JoinIn, now: NaiveDateTime) -> Result<Joi
         Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::ConstraintViolation => return Err(duplicate()),
         Err(e) => return Err(e.into()),
     }
-    let id = conn.last_insert_rowid();
+    let id = tx.last_insert_rowid();
+    db::save_lines(&tx, "waitlist_needs", "waitlist_id", id, &r.needs)?;
+    tx.commit()?;
     let position = position(conn, &entry(conn, id)?)?.unwrap_or(1);
     Ok(Joined { id, token, position })
 }
@@ -449,20 +463,7 @@ pub fn claim(conn: &mut Connection, token: &str, now: NaiveDateTime) -> Result<(
             Some(json!({ "taken": true })),
         ));
     }
-    let request = bookings::FromWaitlist {
-        entry_id: e.id,
-        room_id: e.room_id,
-        start: e.start_at,
-        end: e.end_at,
-        title: e.booking_title(),
-        name: e.name.clone(),
-        group: e.group_name.clone(),
-        email: e.email.clone(),
-        phone: e.phone.clone(),
-        notes: e.notes.clone(),
-        whatsapp_updates: e.whatsapp_updates,
-    };
-    let (booking_id, booking_token) = bookings::create_from_waitlist(&tx, &request)?;
+    let (booking_id, booking_token) = bookings::create_from_waitlist(&tx, &e)?;
     tx.execute(
         "UPDATE waitlist SET status = 'claimed', booking_id = ?1, updated_at = ?2 WHERE id = ?3",
         params![booking_id, fmt_dt(now), e.id],
@@ -640,13 +641,6 @@ pub fn start(store: Arc<Store>) {
 
 // ------------------------------------------------------------ public API
 
-async fn public_join(church: Church, Json(b): Json<JoinIn>) -> ApiResult<Value> {
-    let mut conn = church.conn();
-    let now = api::now(&conn);
-    let j = join(&mut conn, &b, now)?;
-    Ok(Json(json!({ "token": j.token, "position": j.position })))
-}
-
 /// What a WhatsApp message about an entry says.
 pub(crate) struct Brief {
     pub token: String,
@@ -696,6 +690,10 @@ async fn public_status(church: Church, Path(token): Path<String>) -> ApiResult<V
         "end_at": e.end_at,
         "title": e.title,
         "notes": e.notes,
+        "attendees": e.attendees,
+        "needs": e.needs,
+        "av_support": e.av_support,
+        "public_title": e.public_title,
         "position": position(&conn, &e)?,
         "offered_at": e.offered_at,
         "offer_expires_at": e.offer_expires_at,
@@ -732,7 +730,7 @@ async fn public_leave(church: Church, Path(token): Path<String>) -> ApiResult<Va
     Ok(Json(json!({ "ok": true })))
 }
 
-/// "Correct my details". Email stays required: it's how they're told apart.
+/// "Correct my details". An email or phone stays required, as on a booking.
 async fn public_contact(
     church: Church,
     Extension(client): Extension<limits::Client>,
@@ -742,8 +740,8 @@ async fn public_contact(
     let conn = church.conn();
     let e = by_token(&conn, &token)?;
     let c = privacy::clean_contact(&b)?;
-    if !plausible_email(&c.email) {
-        return Err(ApiError::bad("Please give your email address: it's how the waitlist tells people apart"));
+    if c.email.is_empty() && c.phone.is_empty() {
+        return Err(ApiError::bad("Please give an email or phone number so we can reach you"));
     }
     let updated = conn.execute(
         "UPDATE waitlist SET name = ?1, group_name = ?2, email = ?3, phone = ?4,
@@ -753,7 +751,7 @@ async fn public_contact(
     if let Err(rusqlite::Error::SqliteFailure(err, _)) = &updated
         && err.code == rusqlite::ErrorCode::ConstraintViolation
     {
-        return Err(ApiError::conflict("That email is already on the waitlist for this room at this time", None));
+        return Err(ApiError::conflict("Someone with that email (or phone) is already on the waitlist for this room at this time", None));
     }
     updated?;
     audit::record(&conn, &audit::Actor::organiser(&client.0), "contact details corrected", &format!("waitlist {}", e.id), "");
@@ -781,6 +779,7 @@ async fn public_data(church: Church, Path(token): Path<String>) -> Result<Respon
     let conn = church.conn();
     let e = by_token(&conn, &token)?;
     let room: String = conn.query_row("SELECT name FROM rooms WHERE id = ?1", [e.room_id], |r| r.get(0)).optional()?.unwrap_or_default();
+    let refs = api::load_refs(&conn)?;
     let entry = json!({
         "reference": format!("Waitlist entry #{}", e.id),
         "status": e.status,
@@ -795,6 +794,10 @@ async fn public_data(church: Church, Path(token): Path<String>) -> Result<Respon
         "starts_at": e.start_at,
         "ends_at": e.end_at,
         "your_notes": e.notes,
+        "expected_people": e.attendees,
+        "equipment_asked_for": e.needs.iter().map(|n| json!({ "name": refs.want_name(n.want), "quantity": n.quantity })).collect::<Vec<_>>(),
+        "av_team_help": e.av_support,
+        "event_name_shown_publicly": e.public_title,
         "offered_at": e.offered_at,
         "offer_expires_at": e.offer_expires_at,
         "whatsapp_updates": e.whatsapp_updates,
@@ -808,7 +811,7 @@ async fn public_data(church: Church, Path(token): Path<String>) -> Result<Respon
             what: "your place on a room's waitlist",
             why: "To offer you the room if it becomes free at the time you asked for, and to get in touch with you about it.",
             who_sees_it: format!("Staff at {church_name} who handle room bookings."),
-            source: "You gave these details when you joined the waitlist. The status is from RoomLog and the church office.",
+            source: "You gave these details in your booking request, which joined the waitlist because the room was taken. The status is from RoomLog and the church office.",
             kept: mydata::organiser_retention(&conn)?,
         },
         json!({ "waitlist_entry": entry, "whatsapp_messages": messages }),
@@ -829,6 +832,8 @@ struct StaffEntry {
     #[serde(flatten)]
     entry: Entry,
     position: Option<usize>,
+    /// The equipment asked for, named: "2 × Microphone".
+    equipment: Vec<String>,
 }
 
 async fn list(staff: Staff, church: Church, Query(q): Query<ListQuery>) -> ApiResult<Value> {
@@ -844,8 +849,14 @@ async fn list(staff: Staff, church: Church, Query(q): Query<ListQuery>) -> ApiRe
         args.push(r);
     }
     let entries = load(&conn, &where_sql, &args)?;
-    let rows: Vec<StaffEntry> =
-        entries.into_iter().map(|e| Ok(StaffEntry { position: position(&conn, &e)?, entry: e })).collect::<rusqlite::Result<_>>()?;
+    let refs = api::load_refs(&conn)?;
+    let rows: Vec<StaffEntry> = entries
+        .into_iter()
+        .map(|e| {
+            let equipment = e.needs.iter().map(|n| format!("{} × {}", n.quantity, refs.want_name(n.want))).collect();
+            Ok(StaffEntry { position: position(&conn, &e)?, equipment, entry: e })
+        })
+        .collect::<rusqlite::Result<_>>()?;
     Ok(Json(json!({ "entries": rows, "claim_hours": CLAIM_HOURS })))
 }
 
@@ -871,7 +882,6 @@ pub fn routes() -> Router<AppState> {
         .route("/api/waitlist", get(list))
         .route("/api/waitlist/{id}", delete(staff_remove))
         .route("/api/waitlist/{id}/promote", post(staff_promote))
-        .route("/api/public/waitlist", post(public_join))
         .route("/api/public/waitlist/{token}", get(public_status))
         .route("/api/public/waitlist/{token}/claim", post(public_claim))
         .route("/api/public/waitlist/{token}/decline", post(public_decline))
@@ -910,16 +920,24 @@ mod tests {
         conn
     }
 
-    fn input(name: &str, email: &str, start: &str, end: &str) -> JoinIn {
-        JoinIn {
+    /// A request for the Hall on 2030-06-10, as `bookings` passes it on.
+    fn input(name: &str, email: &str, start: &str, end: &str) -> Request {
+        let at = |hm: &str| t(10, hm);
+        Request {
             room_id: 1,
-            start_at: format!("2030-06-10T{start}"),
-            end_at: format!("2030-06-10T{end}"),
+            start: at(start),
+            end: at(end),
+            title: format!("{name}'s party"),
             name: name.into(),
-            email: email.into(),
             group: format!("{name}'s group"),
+            email: email.into(),
+            phone: String::new(),
+            attendees: Some(30),
             notes: "Please".into(),
-            ..JoinIn::default()
+            needs: vec![],
+            av_support: true,
+            public_title: false,
+            whatsapp_updates: false,
         }
     }
 
@@ -939,24 +957,29 @@ mod tests {
     }
 
     #[test]
-    fn only_taken_future_single_dates_in_bookable_rooms_can_be_waited_for() {
+    fn only_taken_future_single_dates_can_be_waited_for() {
         let mut conn = setup();
         let now = t(1, "09:00");
         let free = join(&mut conn, &input("Ann", "ann@example.org", "15:00", "16:00"), now).err().unwrap();
         assert_eq!(err_status(free), 409, "free time: book it instead");
-        let mut store = input("Ann", "ann@example.org", "10:00", "12:00");
-        store.room_id = 2;
-        assert_eq!(err_status(join(&mut conn, &store, now).err().unwrap()), 400, "not bookable");
         let mut long = input("Ann", "ann@example.org", "10:00", "12:00");
-        long.end_at = "2030-06-11T12:00".into();
+        long.end = t(11, "12:00");
         assert_eq!(err_status(join(&mut conn, &long, now).err().unwrap()), 400, "more than one date");
+        assert!(!fits(long.start, long.end, false) && !fits(t(10, "10:00"), t(10, "12:00"), true));
+        assert!(fits(t(10, "10:00"), t(11, "10:00"), false), "a whole day is a single date");
         assert_eq!(err_status(join(&mut conn, &input("Ann", "ann@example.org", "10:00", "12:00"), t(10, "11:00")).err().unwrap()), 400);
         assert_eq!(err_status(join(&mut conn, &input("", "ann@example.org", "10:00", "12:00"), now).err().unwrap()), 400);
-        assert_eq!(err_status(join(&mut conn, &input("Ann", "not-an-email", "10:00", "12:00"), now).err().unwrap()), 400);
-        let j = join(&mut conn, &input("Ann", "ann@example.org", "10:00", "12:00"), now).unwrap();
+        assert_eq!(err_status(join(&mut conn, &input("Ann", "", "10:00", "12:00"), now).err().unwrap()), 400, "no way to reach them");
+        let mut r = input("Ann", "ann@example.org", "10:00", "12:00");
+        r.needs = vec![(Want::Model(7), 2)];
+        conn.execute_batch("INSERT INTO equipment_types(id, name) VALUES (7, 'Microphone');").unwrap();
+        let j = join(&mut conn, &r, now).unwrap();
         assert_eq!(j.position, 1);
+        // The whole request is kept, for the booking they'd get.
         let e = entry(&conn, j.id).unwrap();
         assert_eq!((e.status.as_str(), e.group_name.as_str(), e.notes.as_str()), ("waiting", "Ann's group", "Please"));
+        assert_eq!((e.title.as_str(), e.attendees, e.av_support, e.public_title), ("Ann's party", Some(30), true, false));
+        assert_eq!(e.needs, vec![Line { want: Want::Model(7), quantity: 2 }]);
     }
 
     #[test]
@@ -972,6 +995,11 @@ mod tests {
         // A different time, or a different person, is fine.
         join(&mut conn, &input("Ann", "ann@example.org", "11:00", "13:00"), now).unwrap();
         join(&mut conn, &input("Bob", "bob@example.org", "10:00", "12:00"), now).unwrap();
+        // Without an email, they're told apart by phone.
+        let by_phone = |name: &str, phone: &str| Request { phone: phone.into(), ..input(name, "", "10:00", "12:00") };
+        join(&mut conn, &by_phone("Cat", "07700 900001"), now).unwrap();
+        join(&mut conn, &by_phone("Dan", "07700 900002"), now).unwrap();
+        assert_eq!(err_status(join(&mut conn, &by_phone("Cat", "07700 900001"), now).err().unwrap()), 409);
         // The database refuses it too, should two requests race past the check.
         let raced = conn.execute(
             "INSERT INTO waitlist(token, status, room_id, start_at, end_at, name, email, created_at, updated_at)
@@ -1031,7 +1059,7 @@ mod tests {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })
             .unwrap();
-        assert_eq!((st.as_str(), title.as_str(), organisation.as_str(), room), ("pending", "Bob's group", "Bob's group", 1));
+        assert_eq!((st.as_str(), title.as_str(), organisation.as_str(), room), ("pending", "Bob's party", "Bob's group", 1));
         assert_eq!(status(&conn, bob.id), "claimed");
         assert!(offer_freed(&conn, 1, &[Span::new(t(10, "10:00"), t(10, "14:00"))], now).unwrap().is_empty());
         assert_eq!(status(&conn, cat.id), "waiting");
@@ -1163,5 +1191,44 @@ mod tests {
         assert!(held_at(&conn, now, Some(booking)).is_empty());
         conn.execute("UPDATE bookings SET status = 'declined' WHERE id = ?1", [booking]).unwrap();
         assert!(held_at(&conn, now, None).is_empty());
+    }
+
+    #[test]
+    fn a_claim_is_the_request_they_sent_less_equipment_the_room_no_longer_has() {
+        let mut conn = setup();
+        let now = t(1, "09:00");
+        conn.execute_batch(
+            "INSERT INTO equipment_types(id, name) VALUES (7, 'Microphone'), (8, 'Projector');
+             INSERT INTO stock(room_id, type_id, quantity) VALUES (1, 7, 2), (1, 8, 1);",
+        )
+        .unwrap();
+        let mic = Request { needs: vec![(Want::Model(7), 2)], ..input("Ann", "ann@example.org", "10:00", "12:00") };
+        let projector = Request { needs: vec![(Want::Model(8), 1)], ..input("Bob", "bob@example.org", "10:00", "12:00") };
+        let (ann, bob) = (join(&mut conn, &mic, now).unwrap(), join(&mut conn, &projector, now).unwrap());
+        let booking = |conn: &Connection, id: Id| -> (i64, bool, String, Vec<Line>) {
+            let b = entry(conn, id).unwrap().booking_id.unwrap();
+            let (attendees, av, notes) = conn
+                .query_row("SELECT attendees, av_support, admin_notes FROM bookings WHERE id = ?1", [b], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .unwrap();
+            (attendees, av, notes, db::load_lines(conn, "booking_needs", "booking_id", b).unwrap())
+        };
+
+        free_the_room(&conn, now);
+        claim(&mut conn, &ann.token, now).unwrap();
+        let (attendees, av, notes, needs) = booking(&conn, ann.id);
+        assert_eq!((attendees, av, needs), (30, true, vec![Line { want: Want::Model(7), quantity: 2 }]));
+        assert_eq!(notes, format!("From the waitlist (entry #{})", ann.id));
+
+        // The projector went while Bob waited: he still gets the room, and the office is told.
+        conn.execute("DELETE FROM stock WHERE type_id = 8", []).unwrap();
+        let ann_booking = entry(&conn, ann.id).unwrap().booking_id.unwrap();
+        conn.execute("UPDATE bookings SET status = 'declined' WHERE id = ?1", [ann_booking]).unwrap();
+        offer_freed(&conn, 1, &[Span::new(t(10, "10:00"), t(10, "12:00"))], now).unwrap();
+        claim(&mut conn, &bob.token, now).unwrap();
+        let (_, _, notes, needs) = booking(&conn, bob.id);
+        assert!(needs.is_empty());
+        assert!(notes.contains("equipment they asked for was left off") && notes.contains("Projector"), "{notes}");
     }
 }

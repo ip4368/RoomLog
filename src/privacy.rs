@@ -949,8 +949,8 @@ pub fn export_person(conn: &Connection, found: &[&Found]) -> rusqlite::Result<Va
             "message" => "SELECT id, to_phone, body, status, answer, created_at, sent_at FROM whatsapp_outbox WHERE id = ?1",
             "waitlist" => {
                 "SELECT w.id, w.status, w.name, w.group_name, w.email, w.phone, w.title AS event_name, r.name AS room,
-                        w.start_at, w.end_at, w.notes, w.offered_at, w.offer_expires_at, w.whatsapp_updates,
-                        w.created_at, w.updated_at FROM waitlist w JOIN rooms r ON r.id = w.room_id WHERE w.id = ?1"
+                        w.start_at, w.end_at, w.notes, w.attendees, w.av_support, w.public_title, w.offered_at,
+                        w.offer_expires_at, w.whatsapp_updates, w.created_at, w.updated_at FROM waitlist w JOIN rooms r ON r.id = w.room_id WHERE w.id = ?1"
             }
             _ => continue,
         };

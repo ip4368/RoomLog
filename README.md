@@ -421,19 +421,24 @@ Bookings that arrive by phone or email go in through **+ New booking** (*Save & 
 The public calendar shows church events by name and external bookings as "Booked", unless the
 organiser ticked *show the event name*. Pending requests aren't shown.
 
-**Waitlist.** If *Check availability* finds a single date already taken, the organiser can
-**join the waitlist** for that room and time instead (name, email, group and notes, from the
-same form). Each person can hold one place per room and time. Their own status link
-(`/waitlist/...`) shows their place in line and lets them leave. When a booking is declined
+**Waitlist.** A request for a single date (up to 24 hours) when the room is already taken
+**joins the waitlist** instead of going to the office, with everything filled in on the form.
+*Check availability* says so, and the button then reads *Join the waitlist*. Repeating
+requests still go to the office, which can approve just the free dates, as do requests over
+a day long and bookings staff enter themselves. Each person (by email, or phone) can hold one
+place per room and time. Their own status link (`/waitlist/...`) shows their place in line
+and lets them leave. When a booking is declined
 or cancelled, its time is offered to the first person waiting for it, in the order people
 joined. They have 24 hours to claim it, or until it starts if that's sooner. Until they
 answer, and while their claimed request waits for approval, the time shows as taken to
 everyone else, and staff can't approve another request over it without forcing it. Claiming
-sends an ordinary pending booking request that the office approves as usual. Saying no, leaving,
+sends their request to the office as an ordinary pending booking request, approved as usual.
+Equipment the room no longer has is left off, with a note for the office. Saying no, leaving,
 or letting the 24 hours pass offers it to the next person. Offers (and staff removing someone)
 reach them on WhatsApp if they asked, like booking decisions. Staff with **Room bookings** see
 each room's queue under **Waitlist**, can remove people, and can **Offer now** to someone
 out of turn once the time is free. A booking's page says how many are waiting for its time.
+The usage report counts places never offered the room as turned away because it was taken.
 Places are deleted after the same retention period as requests, counted from their date.
 
 People can also add the calendar to their own calendar app. Under

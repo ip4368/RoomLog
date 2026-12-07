@@ -893,55 +893,54 @@ async fn detail(staff: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<V
 
 // -------------------------------------------------------------- waitlist
 
-/// A claimed waitlist offer, to become a booking request.
-pub(crate) struct FromWaitlist {
-    pub entry_id: Id,
-    pub room_id: Id,
-    pub start: NaiveDateTime,
-    pub end: NaiveDateTime,
-    pub title: String,
-    pub name: String,
-    pub group: String,
-    pub email: String,
-    pub phone: String,
-    pub notes: String,
-    pub whatsapp_updates: bool,
+/// A single-date public request whose time is taken goes on the waitlist
+/// instead of to the office. Repeating ones (the office can approve the free
+/// dates) and ones over a day long are sent as requests, as are any by staff.
+fn waits(slot: &Slot, check: &ClashCheck) -> bool {
+    let start = slot.rule.start_date.and_time(slot.rule.start_time);
+    !check.clashes.is_empty()
+        && waitlist::fits(start, start + Duration::minutes(slot.rule.duration_minutes), slot.rule.recurrence != Recurrence::None)
 }
 
-/// Makes the pending booking a claimed waitlist offer becomes, as if the
-/// organiser had sent it from the form: the office approves it as usual.
-pub(crate) fn create_from_waitlist(tx: &Connection, w: &FromWaitlist) -> Result<(Id, String), ApiError> {
-    let b = BookingIn {
-        room_id: w.room_id,
-        title: w.title.clone(),
-        organiser_name: w.name.clone(),
-        organisation: w.group.clone(),
-        email: w.email.clone(),
-        phone: w.phone.clone(),
-        attendees: None,
-        start_at: fmt_dt(w.start),
-        end_at: fmt_dt(w.end),
+/// Makes the pending booking a claimed waitlist place becomes: the request
+/// they sent, which the office approves as usual. Equipment the room no
+/// longer has is left off, with a note for the office, rather than stopping
+/// the claim.
+pub(crate) fn create_from_waitlist(tx: &Connection, e: &waitlist::Entry) -> Result<(Id, String), ApiError> {
+    let mut b = BookingIn {
+        room_id: e.room_id,
+        title: e.booking_title(),
+        organiser_name: e.name.clone(),
+        organisation: e.group_name.clone(),
+        email: e.email.clone(),
+        phone: e.phone.clone(),
+        attendees: e.attendees,
+        start_at: fmt_dt(e.start_at),
+        end_at: fmt_dt(e.end_at),
         recurrence: once(),
         interval_weeks: 1,
         nth: 1,
         until: None,
-        needs: vec![],
-        av_support: false,
-        public_title: false,
-        notes: w.notes.clone(),
-        whatsapp_updates: w.whatsapp_updates,
+        needs: e.needs.clone(),
+        av_support: e.av_support,
+        public_title: e.public_title,
+        notes: e.notes.clone(),
+        whatsapp_updates: e.whatsapp_updates,
     };
     let contact = validate_contact(&b, true)?;
-    let rule = Rule {
-        start_date: w.start.date(),
-        start_time: w.start.time(),
-        duration_minutes: (w.end - w.start).num_minutes(),
-        recurrence: Recurrence::None,
-        until: None,
+    let mut note = format!("From the waitlist (entry #{})", e.id);
+    let slot = match validate_slot(tx, &b, true) {
+        Ok(slot) => slot,
+        Err(err) if !b.needs.is_empty() => {
+            b.needs.clear();
+            let slot = validate_slot(tx, &b, true)?;
+            note.push_str(&format!(". The equipment they asked for was left off: {}", err.message()));
+            slot
+        }
+        Err(err) => return Err(err),
     };
-    let slot = Slot { room_id: w.room_id, rule, needs: vec![] };
     let (id, token) = write_booking(tx, None, &slot, &contact, &b)?;
-    tx.execute("UPDATE bookings SET admin_notes = ?1 WHERE id = ?2", params![format!("From the waitlist (entry #{})", w.entry_id), id])?;
+    tx.execute("UPDATE bookings SET admin_notes = ?1 WHERE id = ?2", params![note, id])?;
     whatsapp::booking_requested(tx, id, 0)?;
     Ok((id, token))
 }
@@ -1056,7 +1055,10 @@ async fn public_check(church: Church, Json(b): Json<BookingIn>) -> ApiResult<Val
     let conn = church.conn();
     let slot = validate_slot(&conn, &b, true)?;
     let check = check_clashes(&conn, slot.room_id, &slot.rule, None, None)?;
-    Ok(Json(public_check_json(&conn, &check)?))
+    let mut out = public_check_json(&conn, &check)?;
+    // Sending it would join the waitlist rather than make a request.
+    out["waitlist"] = json!(waits(&slot, &check));
+    Ok(Json(out))
 }
 
 async fn public_create(church: Church, Json(b): Json<BookingIn>) -> ApiResult<Value> {
@@ -1064,6 +1066,31 @@ async fn public_create(church: Church, Json(b): Json<BookingIn>) -> ApiResult<Va
     let slot = validate_slot(&conn, &b, true)?;
     let contact = validate_contact(&b, true)?;
     let check = check_clashes(&conn, slot.room_id, &slot.rule, None, None)?;
+    if waits(&slot, &check) {
+        let start = slot.rule.start_date.and_time(slot.rule.start_time);
+        let request = waitlist::Request {
+            room_id: slot.room_id,
+            start,
+            end: start + Duration::minutes(slot.rule.duration_minutes),
+            title: contact.title,
+            name: contact.organiser_name,
+            group: contact.organisation,
+            email: contact.email,
+            phone: contact.phone,
+            attendees: contact.attendees,
+            notes: contact.notes,
+            needs: slot.needs.clone(),
+            av_support: b.av_support,
+            public_title: b.public_title,
+            whatsapp_updates: b.whatsapp_updates,
+        };
+        let now = now(&conn);
+        let joined = waitlist::join(&mut conn, &request, now)?;
+        return Ok(Json(json!({
+            "waitlist": { "token": joined.token, "position": joined.position, "claim_hours": waitlist::CLAIM_HOURS },
+            "check": public_check_json(&conn, &check)?,
+        })));
+    }
     let tx = conn.transaction()?;
     let (id, token) = write_booking(&tx, None, &slot, &contact, &b)?;
     whatsapp::booking_requested(&tx, id, check.clashes.len())?;

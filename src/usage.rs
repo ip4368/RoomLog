@@ -589,7 +589,8 @@ fn crunch(rooms: &[RoomInfo], free: &HashMap<Id, Vec<Iv>>, hours: &Hours, p: &Pe
 
 /// Booking requests with dates in the period (a regular one that began
 /// earlier counts too), how they were decided, and the hours asked for in
-/// rooms that were already taken.
+/// rooms that were already taken: declined for that reason, or put on the
+/// waitlist and never offered the room.
 fn requests(conn: &Connection, p: &Period) -> rusqlite::Result<Value> {
     // A first cut by date range; the rule decides whether a date falls inside.
     let mut stmt = conn.prepare(
@@ -629,9 +630,31 @@ fn requests(conn: &Connection, p: &Period) -> rusqlite::Result<Value> {
             e.1 += m;
         }
     }
+    // Single-date requests for a taken time join the waitlist instead. Those
+    // never offered the room before their date (or before they left or were
+    // removed) were turned away too. One offered it, or that claimed it, is
+    // counted by what happened next (a claim is a booking request above).
+    let mut waitlist_turned_away = 0;
+    let mut stmt = conn.prepare(
+        "SELECT room_id, start_at, end_at FROM waitlist
+         WHERE offered_at IS NULL AND status IN ('expired', 'left', 'removed') AND start_at >= ?1 AND start_at < ?2",
+    )?;
+    let mut rows = stmt.query(params![p.from.to_string(), (p.to + Duration::days(1)).to_string()])?;
+    while let Some(r) = rows.next()? {
+        let (Some(start), Some(end)) = (db::parse_dt(&r.get::<_, String>(1)?), db::parse_dt(&r.get::<_, String>(2)?)) else {
+            continue;
+        };
+        let m = Span::new(start, end).clip(&window).map(|s| (s.end - s.start).num_minutes()).unwrap_or(0);
+        waitlist_turned_away += 1;
+        taken_minutes += m;
+        let e = taken_by_room.entry(r.get(0)?).or_default();
+        e.0 += 1;
+        e.1 += m;
+    }
     Ok(json!({
         "by_status": by_status,
         "declined_reasons": reasons,
+        "waitlist_turned_away": waitlist_turned_away,
         "room_taken_minutes": taken_minutes,
         "room_taken_by_room": taken_by_room,
     }))
@@ -1222,5 +1245,43 @@ mod recording_tests {
         let r = requests(&conn, &p).unwrap();
         assert_eq!(r["by_status"]["declined"], 2, "{r}");
         assert_eq!(r["room_taken_minutes"], 3 * 60, "{r}");
+    }
+
+    #[test]
+    fn waitlist_places_never_offered_the_room_count_as_turned_away() {
+        let conn = db::open(":memory:").unwrap();
+        let today = db::local_now(&conn).date();
+        let from = today - Duration::days(13);
+        conn.execute_batch("INSERT INTO rooms(id, name) VALUES (1, 'Hall'), (2, 'Lounge');").unwrap();
+        let place = |id: i64, room: i64, day: NaiveDate, status: &str, offered: bool| {
+            let start = day.and_hms_opt(10, 0, 0).unwrap();
+            conn.execute(
+                "INSERT INTO waitlist(id, token, status, room_id, start_at, end_at, name, email, offered_at, created_at, updated_at)
+                 VALUES (?1, ?1, ?2, ?3, ?4, ?5, 'Ann', ?6, ?7, ?4, ?4)",
+                params![
+                    id,
+                    status,
+                    room,
+                    fmt_dt(start),
+                    fmt_dt(start + Duration::minutes(90)),
+                    format!("ann{id}@example.org"),
+                    offered.then(|| fmt_dt(start - Duration::days(1)))
+                ],
+            )
+            .unwrap();
+        };
+        place(1, 1, from + Duration::days(1), "expired", false); // waited until the date: turned away
+        place(2, 2, from + Duration::days(2), "left", false); // gave up waiting
+        place(3, 1, from + Duration::days(3), "removed", false); // taken off by staff
+        place(4, 1, from + Duration::days(4), "expired", true); // offered it, didn't claim
+        place(5, 1, from + Duration::days(5), "declined", true); // offered it, said no
+        place(6, 1, from + Duration::days(6), "claimed", true); // counted as a booking request
+        place(7, 1, from - Duration::days(3), "expired", false); // before the period
+        let q = PeriodQuery { from: Some(from.to_string()), to: Some(today.to_string()) };
+        let r = requests(&conn, &Period::read(&conn, &q).unwrap()).unwrap();
+        assert_eq!(r["waitlist_turned_away"], 3, "{r}");
+        assert_eq!(r["room_taken_minutes"], 3 * 90, "{r}");
+        assert_eq!(r["room_taken_by_room"]["1"], json!([2, 180]), "{r}");
+        assert_eq!(r["room_taken_by_room"]["2"], json!([1, 90]), "{r}");
     }
 }

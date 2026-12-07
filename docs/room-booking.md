@@ -103,13 +103,17 @@ day, week (rooms × days), room (one room's week), month and list views.
 
 ## Waitlist (2026-12-06)
 
-`src/waitlist.rs`, migration 12 (`waitlist` table). For one room at one time (a single date,
-at most 24 hours) that's taken by an approved booking or church event.
+`src/waitlist.rs`, migration 12 (`waitlist` and `waitlist_needs` tables). For one room at one
+time (a single date, at most 24 hours) that's taken by an approved booking, a church event, or
+a time held for another waiter.
 
 | Question | Decision |
 |---|---|
+| How do people join? | By sending the booking form (2026-12-07). A public request for a single date of at most 24 hours whose time is taken joins the waitlist instead of becoming a pending request (`bookings::waits`); there's no separate button or endpoint. Such a request would almost certainly be declined, and the old way let it compete with the waiters. *Check availability* says it will join the waitlist, and the submit button reads *Join the waitlist*. Repeating requests still go to the office, which can approve the free dates, as do one-off requests over a day long (the waitlist is for single dates) and bookings staff enter. An organiser editing an existing request isn't moved to the waitlist. |
+| What does a place keep? | The whole request: event name, contact, organisation, number of people, equipment (`waitlist_needs`), AV help, public-title choice, notes, WhatsApp opt-in. Claiming makes exactly that request. If the room no longer has equipment they asked for, it's left off with a note to the office rather than blocking the claim. |
+| Reports | A place never offered the room (`offered_at` null, and it expired, they left or staff removed them) counts as turned away because the room was taken, with its hours, alongside requests declined for that reason. One offered the time is counted by what happened next. |
 | What is "the queue"? | Per room, entries ordered by id (join order). A waiter's place counts the active entries at overlapping times that joined earlier, plus anyone holding an offer for an overlapping time. |
-| Duplicates | One active (`waiting`/`offered`) place per room, start, end and email (case-insensitive). A partial unique index backs up the check, so racing requests can't both get in. |
+| Duplicates | One active (`waiting`/`offered`) place per room, start, end and person: their email (case-insensitive), or their phone if they gave no email, as booking requests need one or the other. A partial unique index backs up the check, so racing requests can't both get in. |
 | What triggers an offer? | A booking declined or cancelled (in `set_status`, same transaction), and an offer ending (declined, lapsed, left, removed). The freed dates are offered, first come first served, to waiters whose slot overlaps them and is now **wholly** free. A waiter whose slot is still partly taken is skipped, and a later waiter whose slot is free can be offered theirs. |
 | What holds a slot? | An open offer that hasn't lapsed, or a claimed one whose booking is still pending (`waitlist::holds`). A held time counts as taken everywhere a booking is checked: the public check and availability ("Held for someone on the waitlist", without saying whose), joining the waitlist (newcomers queue behind), approval (refused unless forced or skipping the clashing dates) and the clash warning for church events. Otherwise a newcomer's request could be approved inside the claim window, before the waiter has a booking to compete with. The claimed booking isn't held against itself. Pending requests from outside the waitlist still don't hold anything. Declining the claimed booking releases it to the next waiter. |
 | Claim window | 24 hours, or until the slot starts if sooner. |
