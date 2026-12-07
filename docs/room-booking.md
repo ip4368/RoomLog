@@ -64,8 +64,11 @@ Consequences, all handled:
   overlapping the requested occurrence, using half-open intervals `[start, end)`.
 * Repeating requests are expanded in full (they must end within a year). Clashes are
   reported **per date**, so staff can approve and skip just those dates.
-* Pending requests don't block, matching loans. Staff see **competing pending requests** for
-  the same room and time, and whichever is approved first wins.
+* Pending requests don't block, matching loans — with one exception: a waitlist
+  hold (below). Staff see **competing pending requests** for the same room and time,
+  and whichever is approved first wins, unless the time is on offer to the waitlist
+  (or claimed by a waiter and still to be decided), when approval refuses unless
+  staff deliberately use *Approve anyway*.
 * **Approval re-checks clashes inside the same database lock as the write**, so two staff
   approving overlapping requests at once can't both succeed. The only ways to double-book are
   explicit: *Approve anyway*, or saving an overlapping church event, which succeeds but shows
@@ -86,7 +89,7 @@ Consequences, all handled:
 day, week (rooms × days), room (one room's week), month and list views.
 
 * The public version reads `/api/public/availability` as before: busy times only, no pending
-  requests, the same title rules.
+  requests, the same title rules. A time on offer to the waitlist shows as "Booked".
 * Staff read `/api/calendar`: every room, church events (with `booking_id` for approved
   bookings, and cancelled dates marked), **pending requests expanded to their dates** and
   flagged `clash` (overlaps something not cancelled in the room) or `competing` (overlaps
@@ -101,11 +104,56 @@ day, week (rooms × days), room (one room's week), month and list views.
 * Choosing a time on the calendar opens the normal booking form prefilled
   (`?room=&start=&end=`), so all the validation and clash checks stay in one place.
 
+## Waitlist
+
+`src/waitlist.rs`, migration 12 (`booking_waitlist`). For when the answer right now
+would be "the room is taken": an organiser joins a queue for **one** date and time
+(never a series) with their name, email, group and notes (plus phone, if they want
+WhatsApp updates), and gets a status link like a booking's to see their place and to
+leave. One organiser (by email, or phone without one) can hold one active entry for
+the exact room and time; joining a time that is free points them at booking it.
+Their equipment needs, AV help and public-calendar choices are kept too, and
+carried onto the booking a claim makes.
+
+* The queue is FIFO (`created_at`, `id`). Staff with the bookings role see it under
+  **Waitlist**, can remove entries, and can promote someone by hand: offer them the
+  room now (the usual claim window, possibly out of turn), or make their pending
+  booking at once when staff have already heard they want it.
+* When a booking is declined or cancelled (in the same transaction, from
+  `bookings::set_status` — also when an event is deleted or one of its dates is
+  cancelled), the first waiter whose time is now free is **offered** it for
+  **24 hours** and told the same way as a booking decision (a WhatsApp message if
+  they asked for updates, and their status page either way; there is no email).
+  **Claiming** creates an ordinary `pending` booking for the office to approve as
+  usual, clash checks and all. Declining, leaving, being removed, or letting the
+  offer expire offers it to the next waiter. Offers lapse lazily on waitlist
+  requests, in the daily clean-up, and in a background pass every few minutes.
+* Nobody can jump the queue. A public request for **one date** that is taken —
+  occupied, on offer to a waiter, or claimed by a waiter whose booking is still
+  to be decided — joins the waitlist behind everyone already waiting instead of
+  becoming a competing pending booking (the response and the form both say so,
+  and the link it returns is the waitlist one). A live offer shows as "Booked"
+  on the public calendar and in availability checks. Approving any booking over
+  a live offer, or over another waiter's undecided claim, is refused unless
+  staff use *Approve anyway*; the claimed booking itself approves as usual.
+  If staff do approve someone else anyway, the offered waiter goes back to
+  waiting in their original place rather than losing their turn.
+  A repeating request can't go on a single-date waitlist, so it stays a pending
+  request as before (the office can approve its free dates) — but the approval
+  guard still stops it taking a held date. At most one offer is live among
+  entries whose times overlap in a room, and a claimed entry whose booking is
+  still pending holds back the next offer until that booking is decided
+  (declining or cancelling it then offers the slot on, approving it occupies
+  the room as usual). The hold is not a church event, so equipment loan
+  availability is unchanged.
+
 ## Data model
 
 See migration 2 in `src/db.rs`: `rooms.bookable/capacity/public_notes`, `bookings`
 (the request, its rule in the same shape as `events`, contact details, decision and
 `event_id`) and `booking_needs`. Migration 1 added `users` and user-linked `sessions`.
+Migration 12 adds `booking_waitlist`; migration 13 adds its AV/public-calendar
+flags and `booking_waitlist_needs` (see "Waitlist" above).
 Upgrades are automatic: the first start creates an `admin` account from the old
 `ADMIN_PASSWORD`.
 

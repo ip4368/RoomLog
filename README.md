@@ -357,6 +357,7 @@ connection.
 | A room booking request comes in | Staff with **Room bookings** who opted in | A summary and link, plus an Approve/Decline poll or buttons if no dates clash |
 | A loan request comes in | Staff with **AV & loans** who opted in | A summary and link, plus a poll or buttons if everything can be lent as asked |
 | A request is approved, declined or cancelled by staff | The organiser, if they ticked "send me updates" on the form | The decision, any message to them, and their status link |
+| A room on the waitlist is offered to an organiser | The organiser, if they ticked "send me updates" on the form | That the room is free, the 24 hours they have to claim it, and their waitlist link |
 | The AV team clicks **Ask on WhatsApp** under *Who to ask* | The group's contact | The drafted message, then a Yes/No poll or buttons. "Yes" records the reductions, as **Agreed** does |
 
 Staff opt in under **Settings → Your account** (their number and "Message me"), or an admin
@@ -408,7 +409,7 @@ before they submit. They get a private status link showing the decision and any 
 **The church office** (`Bookings`, with a pending count) opens a request and sees:
 
 * whether the room is free on every date, or exactly which dates clash and with what;
-* other pending requests for the same room and time (whichever is approved first gets it);
+* other pending requests for the same room and time (whichever is approved first gets it, unless the time is held for the waitlist);
 * whether the equipment it needs would leave an already approved loan short.
 
 Then **Approve**, **Approve, skipping the clashing dates**, **Approve anyway** (deliberate
@@ -417,6 +418,19 @@ at the moment it's saved. An approved booking becomes a church event linked to t
 so it shows on the schedule, its equipment is kept in the room, single dates can be cancelled,
 and repeat hirers can be linked to a group so the AV team knows who to ask about equipment.
 Bookings that arrive by phone or email go in through **+ New booking** (*Save & approve*).
+
+If the room is already booked at the time they want, sending a request for that one date
+**joins the waitlist automatically**, and
+the organiser gets a status link showing their place, where they can leave again. Nobody can
+jump the queue: while a time is on offer to a waiter it shows as booked, new requests for it
+join behind them, and the office can't approve another booking over the offer without
+deliberately approving anyway. Staff with **Room bookings** see the queue in order under
+**Waitlist**, can remove entries, and can offer the room to someone by hand. When a booking
+for that time is declined or cancelled, the first person waiting is offered it for 24 hours
+(on WhatsApp too, if they asked for updates); claiming it sends a normal booking request
+for the office to approve, and declining it (or letting the 24 hours run out) offers it to
+the next person. Repeating requests stay booking requests — the waitlist is for single
+dates — so the office can still approve their free dates, but not a date held for a waiter.
 
 The public calendar shows church events by name and external bookings as "Booked", unless the
 organiser ticked *show the event name*. Pending requests aren't shown.
