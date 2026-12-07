@@ -426,8 +426,10 @@ organiser ticked *show the event name*. Pending requests aren't shown.
 same form). Each person can hold one place per room and time. Their own status link
 (`/waitlist/...`) shows their place in line and lets them leave. When a booking is declined
 or cancelled, its time is offered to the first person waiting for it, in the order people
-joined. They have 24 hours to claim it, or until it starts if that's sooner. Claiming sends
-an ordinary pending booking request that the office approves as usual. Saying no, leaving,
+joined. They have 24 hours to claim it, or until it starts if that's sooner. Until they
+answer, and while their claimed request waits for approval, the time shows as taken to
+everyone else, and staff can't approve another request over it without forcing it. Claiming
+sends an ordinary pending booking request that the office approves as usual. Saying no, leaving,
 or letting the 24 hours pass offers it to the next person. Offers (and staff removing someone)
 reach them on WhatsApp if they asked, like booking decisions. Staff with **Room bookings** see
 each room's queue under **Waitlist**, can remove people, and can **Offer now** to someone

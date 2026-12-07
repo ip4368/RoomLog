@@ -974,7 +974,7 @@ function bookingCheckView(check, onWaitlist = null) {
       h('p', {}, 'Your booking still needs to be approved by the church office.'));
   }
   return h('div', { class: 'banner warn' },
-    check.dates > 1 ? `${check.clashes.length} of ${check.dates} dates clash with something already booked:` : 'The room is already booked at that time:',
+    check.dates > 1 ? `${check.clashes.length} of ${check.dates} dates clash with something already booked:` : 'The room is already taken at that time:',
     h('ul', {}, check.clashes.slice(0, 12).map((c) => h('li', {}, fmtRange(c.start, c.end), ': ',
       c.with.map((w) => `${w.title} (${fmtTime(w.start)}–${fmtTime(w.end)})`).join(', ')))),
     check.clashes.length > 12 ? h('p', {}, `…and ${check.clashes.length - 12} more.`) : null,
@@ -1454,6 +1454,7 @@ async function pageBooking(id) {
   const withLink = (w) => {
     const other = d.booked_events[w.event_id];
     const label = `${w.title} (${fmtTime(w.start)}–${fmtTime(w.end)})`;
+    if (w.waitlist_id) return h('a', { href: '/admin/waitlist', 'data-link': true }, label);
     return other ? h('a', { href: `/admin/bookings/${other}`, 'data-link': true }, label) : label;
   };
   const clashList = h('ul', {}, d.clashes.slice(0, 30).map((c) => h('li', {}, fmtRange(c.start, c.end), ': ',

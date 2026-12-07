@@ -11,13 +11,16 @@ use serde::Serialize;
 use crate::engine::Id;
 use crate::recurrence::Span;
 
-/// Something already occupying the room.
+/// Something already occupying the room: an event, or a time held for
+/// someone on the waitlist (`event_id` 0, with `waitlist_id`).
 #[derive(Clone, Debug, Serialize)]
 pub struct Busy {
     pub event_id: Id,
     pub title: String,
     pub start: NaiveDateTime,
     pub end: NaiveDateTime,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waitlist_id: Option<Id>,
 }
 
 /// One requested occurrence and what it overlaps.
@@ -49,7 +52,7 @@ mod tests {
     }
 
     fn busy(id: Id, start: NaiveDateTime, end: NaiveDateTime) -> Busy {
-        Busy { event_id: id, title: format!("Event {id}"), start, end }
+        Busy { event_id: id, title: format!("Event {id}"), start, end, waitlist_id: None }
     }
 
     #[test]

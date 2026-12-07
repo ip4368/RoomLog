@@ -44,6 +44,7 @@ use serde_json::{Value, json};
 
 use crate::api::{self, ApiError, ApiResult, AppState, clean, random_token, required};
 use crate::auth::{Role, Staff};
+use crate::clash::Busy;
 use crate::db::{self, fmt_dt, parse_dt};
 use crate::engine::Id;
 use crate::recurrence::Span;
@@ -166,6 +167,41 @@ fn held(conn: &Connection, room_id: Id) -> rusqlite::Result<Vec<(Id, Span)>> {
     Ok(out)
 }
 
+/// What the public and the clash checks are told a held time is.
+pub const HELD_TITLE: &str = "Held for someone on the waitlist";
+
+/// Times held for the waitlist overlapping `window`, as busy times for
+/// booking clash checks, so nobody can book over an offer before it's
+/// answered: an open offer that hasn't lapsed, or a claimed one whose booking
+/// is still pending (other than `except_booking`, the booking being checked).
+/// With no `room_id`, every room's: `(room_id, busy)`.
+pub(crate) fn holds(
+    conn: &Connection,
+    room_id: Option<Id>,
+    window: &Span,
+    now: NaiveDateTime,
+    except_booking: Option<Id>,
+) -> rusqlite::Result<Vec<(Id, Busy)>> {
+    let mut stmt = conn.prepare(
+        "SELECT w.id, w.room_id, w.start_at, w.end_at FROM waitlist w LEFT JOIN bookings b ON b.id = w.booking_id
+         WHERE (?1 IS NULL OR w.room_id = ?1) AND w.start_at < ?3 AND w.end_at > ?2
+           AND ((w.status = 'offered' AND w.offer_expires_at > ?4)
+                OR (w.status = 'claimed' AND b.status = 'pending' AND b.id IS NOT ?5))
+         ORDER BY w.start_at, w.id",
+    )?;
+    let rows = stmt.query_map(params![room_id, fmt_dt(window.start), fmt_dt(window.end), fmt_dt(now), except_booking], |r| {
+        Ok((r.get::<_, Id>(0)?, r.get::<_, Id>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, room, s, e) = row?;
+        if let (Some(start), Some(end)) = (parse_dt(&s), parse_dt(&e)) {
+            out.push((room, Busy { event_id: 0, title: HELD_TITLE.into(), start, end, waitlist_id: Some(id) }));
+        }
+    }
+    Ok(out)
+}
+
 /// Place in the queue (1 = next, or holding an offer). Ahead of someone
 /// waiting are those at overlapping times in the same room who joined
 /// earlier, and anyone holding an offer for an overlapping time (staff may
@@ -255,7 +291,7 @@ pub fn join(conn: &mut Connection, b: &JoinIn, now: NaiveDateTime) -> Result<Joi
     let title = clean(&b.title, "Event name")?;
     let phone = clean(&b.phone, "Phone")?;
     let span = Span::new(start, end);
-    if occupied(conn, b.room_id, &span)?.is_empty() {
+    if occupied(conn, b.room_id, &span)?.is_empty() && holds(conn, Some(b.room_id), &span, now, None)?.is_empty() {
         return Err(ApiError::conflict(
             "The room is free at that time, so there's no need to wait: send a booking request instead",
             Some(json!({ "free": true })),
@@ -1093,5 +1129,39 @@ mod tests {
         // Retention: entries whose date ended before the cutoff.
         assert_eq!(due_for_removal(&conn, "2030-06-10T12:00:00").unwrap(), Vec::<Id>::new());
         assert_eq!(due_for_removal(&conn, "2030-06-10T12:00:01").unwrap(), vec![bob.id]);
+    }
+
+    #[test]
+    fn an_offer_holds_the_room_until_it_lapses_or_its_booking_is_decided() {
+        let mut conn = setup();
+        let now = t(1, "09:00");
+        let ann = join(&mut conn, &input("Ann", "ann@example.org", "10:00", "12:00"), now).unwrap();
+        let day = Span::new(t(10, "00:00"), t(11, "00:00"));
+        let held_at = |conn: &Connection, at: NaiveDateTime, except: Option<Id>| -> Vec<(Id, NaiveDateTime, NaiveDateTime)> {
+            holds(conn, Some(1), &day, at, except).unwrap().into_iter().map(|(room, b)| (room, b.start, b.end)).collect()
+        };
+        // Waiting holds nothing: the room is taken anyway.
+        assert!(held_at(&conn, now, None).is_empty());
+
+        free_the_room(&conn, now);
+        let offered = vec![(1, t(10, "10:00"), t(10, "12:00"))];
+        assert_eq!(held_at(&conn, now, None), offered);
+        let h = &holds(&conn, None, &day, now, None).unwrap()[0].1;
+        assert_eq!((h.event_id, h.waitlist_id, h.title.as_str()), (0, Some(ann.id), HELD_TITLE));
+        // Only times overlapping the window, in the room asked about.
+        assert!(holds(&conn, Some(1), &Span::new(t(10, "12:00"), t(10, "13:00")), now, None).unwrap().is_empty());
+        assert!(holds(&conn, Some(2), &day, now, None).unwrap().is_empty());
+        // Someone else can join the waitlist behind Ann rather than book over her offer.
+        let bob = join(&mut conn, &input("Bob", "bob@example.org", "10:00", "12:00"), now).unwrap();
+        assert_eq!(bob.position, 2);
+        // Once the claim window has passed it holds nothing, even before the sweep passes it on.
+        assert!(held_at(&conn, now + Duration::hours(CLAIM_HOURS), None).is_empty());
+
+        // Claimed: held while the booking waits for a decision, except from that booking's own checks.
+        let (booking, _) = claim(&mut conn, &ann.token, now).unwrap();
+        assert_eq!(held_at(&conn, now + Duration::hours(CLAIM_HOURS), None), offered);
+        assert!(held_at(&conn, now, Some(booking)).is_empty());
+        conn.execute("UPDATE bookings SET status = 'declined' WHERE id = ?1", [booking]).unwrap();
+        assert!(held_at(&conn, now, None).is_empty());
     }
 }

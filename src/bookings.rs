@@ -430,16 +430,26 @@ struct ClashCheck {
     clashes: Vec<Clash>,
 }
 
-fn check_clashes(conn: &Connection, room_id: Id, rule: &Rule, exclude_event: Option<Id>) -> Result<ClashCheck, ApiError> {
+/// The dates of `rule` and what they'd clash with: events in the room, and
+/// times held for the waitlist (other than for `booking` itself, when it's a
+/// claimed offer).
+fn check_clashes(
+    conn: &Connection,
+    room_id: Id,
+    rule: &Rule,
+    exclude_event: Option<Id>,
+    booking: Option<Id>,
+) -> Result<ClashCheck, ApiError> {
     let dates = occurrences(rule);
     let (Some(first), Some(last_end)) = (dates.first(), dates.iter().map(|s| s.end).max()) else {
         return Err(ApiError::bad("No dates match that repeat pattern"));
     };
     let window = Span::new(first.start, last_end);
-    let busy: Vec<Busy> = db::room_occupancy(conn, room_id, &window, exclude_event)?
+    let mut busy: Vec<Busy> = db::room_occupancy(conn, room_id, &window, exclude_event)?
         .into_iter()
-        .map(|o| Busy { event_id: o.event_id, title: o.title, start: o.start, end: o.end })
+        .map(|o| Busy { event_id: o.event_id, title: o.title, start: o.start, end: o.end, waitlist_id: None })
         .collect();
+    busy.extend(waitlist::holds(conn, Some(room_id), &window, now(conn), booking)?.into_iter().map(|(_, b)| b));
     Ok(ClashCheck { clashes: clash::find_clashes(&dates, &busy), dates })
 }
 
@@ -588,7 +598,7 @@ fn set_status(conn: &mut Connection, b: &BookingDto, to: &str, message: Option<&
     // Why it was declined, for the reports. Staff can say (`change_status`);
     // otherwise, if some of its dates clash, the room was taken.
     let reason = if to == "declined" {
-        let clashes = check_clashes(&tx, b.room_id, &b.rule, None).map(|c| !c.clashes.is_empty()).unwrap_or(false);
+        let clashes = check_clashes(&tx, b.room_id, &b.rule, None, Some(b.id)).map(|c| !c.clashes.is_empty()).unwrap_or(false);
         if clashes { "room_taken" } else { "" }
     } else {
         ""
@@ -656,7 +666,7 @@ pub(crate) fn approve_booking(conn: &mut Connection, id: Id, b: &ApproveIn, by: 
     if bk.status != "pending" {
         return Err(ApiError::conflict("Only pending bookings can be approved", None));
     }
-    let check = check_clashes(conn, bk.room_id, &bk.rule, None)?;
+    let check = check_clashes(conn, bk.room_id, &bk.rule, None, Some(id))?;
     if !check.clashes.is_empty() && !b.force && !b.skip_clashing {
         return Err(ApiError::conflict(
             format!("{} of {} dates clash with something already in the room", check.clashes.len(), check.dates.len()),
@@ -854,7 +864,7 @@ async fn delete(staff: Staff, church: Church, Extension(client): Extension<limit
 async fn detail(staff: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<Value> {
     let conn = church.conn();
     let bk = contact_for(get_booking(&conn, id)?, &staff);
-    let check = check_clashes(&conn, bk.room_id, &bk.rule, bk.event_id)?;
+    let check = check_clashes(&conn, bk.room_id, &bk.rule, bk.event_id, Some(bk.id))?;
     let pending = bk.status == "pending";
     let competing = if pending { competing_pending(&conn, id, bk.room_id, &check.dates)? } else { vec![] };
     let needs: Vec<(Want, i64)> = bk.needs.iter().map(|n| (n.want, n.quantity)).collect();
@@ -1024,7 +1034,7 @@ async fn public_availability(church: Church, Query(q): Query<AvailabilityQuery>)
         .collect::<Result<_, _>>()?;
     let booked = db::booked_events(&conn)?;
     let private = db::private_events(&conn)?;
-    let busy: Vec<Value> = db::expand_occurrences(&conn, &window)?
+    let mut busy: Vec<Value> = db::expand_occurrences(&conn, &window)?
         .into_iter()
         .filter(|o| !o.cancelled && bookable.contains_key(&o.room_id))
         .map(|o| {
@@ -1032,13 +1042,20 @@ async fn public_availability(church: Church, Query(q): Query<AvailabilityQuery>)
                          "title": public_title(o.event_id, &o.title, &booked, &private) })
         })
         .collect();
+    // Times offered to someone on the waitlist aren't free either.
+    busy.extend(
+        waitlist::holds(&conn, None, &window, now(&conn), None)?
+            .into_iter()
+            .filter(|(room, _)| bookable.contains_key(room))
+            .map(|(room, h)| json!({ "room_id": room, "start": h.start, "end": h.end, "title": h.title })),
+    );
     Ok(Json(json!({ "from": from, "days": days, "now": now(&conn), "busy": busy })))
 }
 
 async fn public_check(church: Church, Json(b): Json<BookingIn>) -> ApiResult<Value> {
     let conn = church.conn();
     let slot = validate_slot(&conn, &b, true)?;
-    let check = check_clashes(&conn, slot.room_id, &slot.rule, None)?;
+    let check = check_clashes(&conn, slot.room_id, &slot.rule, None, None)?;
     Ok(Json(public_check_json(&conn, &check)?))
 }
 
@@ -1046,7 +1063,7 @@ async fn public_create(church: Church, Json(b): Json<BookingIn>) -> ApiResult<Va
     let mut conn = church.conn();
     let slot = validate_slot(&conn, &b, true)?;
     let contact = validate_contact(&b, true)?;
-    let check = check_clashes(&conn, slot.room_id, &slot.rule, None)?;
+    let check = check_clashes(&conn, slot.room_id, &slot.rule, None, None)?;
     let tx = conn.transaction()?;
     let (id, token) = write_booking(&tx, None, &slot, &contact, &b)?;
     whatsapp::booking_requested(&tx, id, check.clashes.len())?;
@@ -1252,7 +1269,9 @@ pub fn event_clashes(conn: &Connection, event_id: Id) -> Result<Vec<Clash>, ApiE
     let occupancy = db::room_occupancy(conn, ev.room_id, &window, None)?;
     let (own, others): (Vec<_>, Vec<_>) = occupancy.into_iter().partition(|o| o.event_id == event_id);
     let dates: Vec<Span> = own.iter().map(|o| Span::new(o.start, o.end)).collect();
-    let busy: Vec<Busy> = others.into_iter().map(|o| Busy { event_id: o.event_id, title: o.title, start: o.start, end: o.end }).collect();
+    let mut busy: Vec<Busy> =
+        others.into_iter().map(|o| Busy { event_id: o.event_id, title: o.title, start: o.start, end: o.end, waitlist_id: None }).collect();
+    busy.extend(waitlist::holds(conn, Some(ev.room_id), &window, now(conn), None)?.into_iter().map(|(_, b)| b));
     Ok(clash::find_clashes(&dates, &busy))
 }
 
