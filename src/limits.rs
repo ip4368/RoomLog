@@ -60,7 +60,7 @@ fn rule_for(method: &Method, path: &str) -> Option<(&'static str, Rule)> {
             | "/api/export"
             | "/api/church/close",
         ) => Some(("login", LOGIN)),
-        ("POST", "/api/public/requests" | "/api/public/bookings") => Some(("submit", SUBMIT)),
+        ("POST", "/api/public/requests" | "/api/public/bookings" | "/api/public/waitlist") => Some(("submit", SUBMIT)),
         ("POST", "/api/platform/signup") => Some(("signup-attempts", SIGNUP_ATTEMPTS)),
         ("POST", "/api/public/check" | "/api/public/bookings/check") | ("GET", "/api/public/availability") => Some(("check", CHECK)),
         _ => None,

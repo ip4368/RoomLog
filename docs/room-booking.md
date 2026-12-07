@@ -101,6 +101,24 @@ day, week (rooms × days), room (one room's week), month and list views.
 * Choosing a time on the calendar opens the normal booking form prefilled
   (`?room=&start=&end=`), so all the validation and clash checks stay in one place.
 
+## Waitlist (2026-12-06)
+
+`src/waitlist.rs`, migration 12 (`waitlist` table). For one room at one time (a single date,
+at most 24 hours) that's taken by an approved booking or church event.
+
+| Question | Decision |
+|---|---|
+| What is "the queue"? | Per room, entries ordered by id (join order). A waiter's place counts the active entries at overlapping times that joined earlier, plus anyone holding an offer for an overlapping time. |
+| Duplicates | One active (`waiting`/`offered`) place per room, start, end and email (case-insensitive). A partial unique index backs up the check, so racing requests can't both get in. |
+| What triggers an offer? | A booking declined or cancelled (in `set_status`, same transaction), and an offer ending (declined, lapsed, left, removed). The freed dates are offered, first come first served, to waiters whose slot overlaps them and is now **wholly** free. A waiter whose slot is still partly taken is skipped, and a later waiter whose slot is free can be offered theirs. |
+| What holds a slot? | An open offer, or a claimed one whose booking is still pending. Neither blocks the room (pending requests still don't). They only stop the same time being offered to two waiters at once. Declining the claimed booking releases it to the next waiter. |
+| Claim window | 24 hours, or until the slot starts if sooner. |
+| Claiming | Re-checks the room. If it's free, a normal pending booking is created (organisation = group, title = event name, group or name) and the office is notified as for a new request. If the room was taken again, the offer is withdrawn and they keep their place. |
+| Staff "promote" | Offers the slot now, out of turn, with the staff name recorded. Refused while the slot is taken or held for someone else (remove them first). Anything else would quietly break an offer already made. |
+| Expiry | `waitlist::sweep` lapses due offers and passes them on, and expires places whose date has come. It writes only when something is due. It runs on every waitlist request, every minute for open churches and churches known to have open offers (`waitlist::start`), and from the daily clean-up's `if_due`. |
+| Notifications | WhatsApp to the waiter if they opted in, like booking decisions: offered, offer lapsed, removed by staff. The status link always shows the current state. RoomLog doesn't send email yet. |
+| Personal data | Visible only to Room bookings staff. Organisers correct, download and delete their details from the status link. Data requests find and erase places (journaled as `delete-waitlist`). The clean-up deletes places whose date ended longer ago than the retention setting. |
+
 ## Data model
 
 See migration 2 in `src/db.rs`: `rooms.bookable/capacity/public_notes`, `bookings`

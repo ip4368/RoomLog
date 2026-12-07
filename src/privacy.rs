@@ -525,6 +525,7 @@ const ERASABLE: &[(&str, &str, &str)] = &[
     ("delete-user", "users", "created_at"),
     ("clear-group-contact", "groups", "name"),
     ("delete-group", "groups", "name"),
+    ("delete-waitlist", "waitlist", "created_at"),
 ];
 
 fn erasable(what: &str) -> Option<(&'static str, &'static str)> {
@@ -653,6 +654,7 @@ pub fn apply_journal(target: &Connection, source: &Connection) -> rusqlite::Resu
             "delete-group" => {
                 target.execute("DELETE FROM groups WHERE id = ?1", [id])?;
             }
+            "delete-waitlist" => crate::waitlist::forget(target, id, false)?,
             _ => continue,
         }
         redone += 1;
@@ -670,7 +672,7 @@ pub fn apply_journal(target: &Connection, source: &Connection) -> rusqlite::Resu
 /// One record found about a person.
 #[derive(Debug, serde::Serialize)]
 pub struct Found {
-    /// booking | loan | user | group | message
+    /// booking | loan | user | group | message | waitlist
     pub kind: &'static str,
     pub id: Id,
     /// What it is, for the list ("Room booking #12, Hall, 3 Mar 2026").
@@ -810,6 +812,38 @@ pub fn find_person(conn: &Connection, q: &str) -> Result<Vec<Found>, ApiError> {
             });
         }
     }
+    let mut stmt = conn.prepare(
+        "SELECT w.id, w.status, w.name, w.group_name, w.email, w.phone, w.notes, w.title, substr(w.start_at, 1, 10), r.name
+         FROM waitlist w JOIN rooms r ON r.id = w.room_id ORDER BY w.id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, Id>(0)?,
+            r.get::<_, String>(1)?,
+            [r.get::<_, String>(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?],
+            r.get::<_, String>(8)?,
+            r.get::<_, String>(9)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, status, f, date, room) = row?;
+        let matched = matching(
+            q,
+            &[("name", &f[0]), ("organisation", &f[1]), ("email", &f[2]), ("phone", &f[3]), ("notes", &f[4]), ("event", &f[5])],
+        );
+        if !matched.is_empty() {
+            out.push(Found {
+                kind: "waitlist",
+                id,
+                label: format!("Waitlist place #{id}: {room}, {date}"),
+                erase_blocked: None,
+                matched,
+                status,
+                paused: false,
+                held: String::new(),
+            });
+        }
+    }
     let mut stmt = conn.prepare("SELECT id, username, display_name, email, phone, active FROM users ORDER BY id")?;
     let rows =
         stmt.query_map([], |r| Ok((r.get::<_, Id>(0)?, [r.get::<_, String>(1)?, r.get(2)?, r.get(3)?, r.get(4)?], r.get::<_, bool>(5)?)))?;
@@ -913,6 +947,11 @@ pub fn export_person(conn: &Connection, found: &[&Found]) -> rusqlite::Result<Va
                         contact_informed_at FROM groups WHERE id = ?1"
             }
             "message" => "SELECT id, to_phone, body, status, answer, created_at, sent_at FROM whatsapp_outbox WHERE id = ?1",
+            "waitlist" => {
+                "SELECT w.id, w.status, w.name, w.group_name, w.email, w.phone, w.title AS event_name, r.name AS room,
+                        w.start_at, w.end_at, w.notes, w.offered_at, w.offer_expires_at, w.whatsapp_updates,
+                        w.created_at, w.updated_at FROM waitlist w JOIN rooms r ON r.id = w.room_id WHERE w.id = ?1"
+            }
             _ => continue,
         };
         records.push(json!({ "kind": f.kind, "label": f.label, "record": row_json(sql, f.id)? }));
@@ -945,6 +984,7 @@ pub fn erase_found(conn: &Connection, kind: &str, id: Id) -> Result<(), ApiError
         "message" => {
             conn.execute("DELETE FROM whatsapp_outbox WHERE id = ?1", [id])?;
         }
+        "waitlist" => crate::waitlist::erase(conn, id)?,
         _ => return Err(ApiError::bad("Unknown kind of record")),
     }
     Ok(())

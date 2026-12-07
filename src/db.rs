@@ -414,6 +414,39 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX idx_loan_shortfalls ON loan_shortfalls(loan_id);
     "#,
+    // 12: the waitlist for room bookings (src/waitlist.rs). Someone waits for one room at one
+    // time that's taken; when it's freed it's offered to them first come first served (by id),
+    // and they have until `offer_expires_at` to claim it, which makes a pending booking.
+    // One active place per person (by email) per room and time.
+    r#"
+    CREATE TABLE waitlist (
+        id               INTEGER PRIMARY KEY,
+        token            TEXT NOT NULL UNIQUE,
+        status           TEXT NOT NULL DEFAULT 'waiting'
+                         CHECK (status IN ('waiting','offered','claimed','declined','expired','left','removed')),
+        room_id          INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+        start_at         TEXT NOT NULL,
+        end_at           TEXT NOT NULL,
+        name             TEXT NOT NULL,
+        email            TEXT NOT NULL,
+        group_name       TEXT NOT NULL DEFAULT '',
+        notes            TEXT NOT NULL DEFAULT '',
+        title            TEXT NOT NULL DEFAULT '',
+        phone            TEXT NOT NULL DEFAULT '',
+        whatsapp_updates INTEGER NOT NULL DEFAULT 0,
+        offered_at       TEXT,
+        offer_expires_at TEXT,
+        offered_by       TEXT NOT NULL DEFAULT '',
+        booking_id       INTEGER REFERENCES bookings(id) ON DELETE SET NULL,
+        created_at       TEXT NOT NULL,
+        updated_at       TEXT NOT NULL,
+        CHECK (end_at > start_at)
+    );
+    CREATE INDEX idx_waitlist_room ON waitlist(room_id, status);
+    CREATE INDEX idx_waitlist_offers ON waitlist(status, offer_expires_at);
+    CREATE UNIQUE INDEX ux_waitlist_place ON waitlist(room_id, start_at, end_at, lower(email))
+        WHERE status IN ('waiting', 'offered');
+    "#,
 ];
 
 /// Turns a `(kind_id, type_id)` pair read from a line table into a [`Want`].

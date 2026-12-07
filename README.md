@@ -421,6 +421,19 @@ Bookings that arrive by phone or email go in through **+ New booking** (*Save & 
 The public calendar shows church events by name and external bookings as "Booked", unless the
 organiser ticked *show the event name*. Pending requests aren't shown.
 
+**Waitlist.** If *Check availability* finds a single date already taken, the organiser can
+**join the waitlist** for that room and time instead (name, email, group and notes, from the
+same form). Each person can hold one place per room and time. Their own status link
+(`/waitlist/...`) shows their place in line and lets them leave. When a booking is declined
+or cancelled, its time is offered to the first person waiting for it, in the order people
+joined. They have 24 hours to claim it, or until it starts if that's sooner. Claiming sends
+an ordinary pending booking request that the office approves as usual. Saying no, leaving,
+or letting the 24 hours pass offers it to the next person. Offers (and staff removing someone)
+reach them on WhatsApp if they asked, like booking decisions. Staff with **Room bookings** see
+each room's queue under **Waitlist**, can remove people, and can **Offer now** to someone
+out of turn once the time is free. A booking's page says how many are waiting for its time.
+Places are deleted after the same retention period as requests, counted from their date.
+
 People can also add the calendar to their own calendar app. Under
 **Settings → Calendar subscription** an admin creates the church's private `.ics` link
 (one feed for every bookable room, with the room in each event's name) to share with the
@@ -560,6 +573,7 @@ DATABASE_PATH=demo.db cargo run -- seed-demo && DATABASE_PATH=demo.db ADMIN_PASS
 * `src/replica.rs`: continuous copies to S3 or a directory, and restoring them
 * `src/cluster/`: the control service, nodes and routers
 * `src/bookings.rs`: room booking API (staff + public)
+* `src/waitlist.rs`: the waitlist for taken room times: FIFO offers, claims, expiry
 * `src/ical.rs`: the calendar subscription feed (`.ics` at an unguessable address) and its Settings endpoints
 * `src/api.rs`: the rest of the JSON API (admin + public)
 * `docs/room-booking.md`: why bookings work the way they do

@@ -2138,6 +2138,7 @@ pub fn router(state: AppState) -> Router {
         .merge(auth::routes())
         .merge(crate::platform::routes())
         .merge(bookings::routes())
+        .merge(crate::waitlist::routes())
         .merge(crate::ical::routes())
         .merge(crate::whatsapp::routes())
         .merge(crate::mydata::routes())

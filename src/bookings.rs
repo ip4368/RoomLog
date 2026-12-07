@@ -24,7 +24,7 @@ use crate::db::{self, fmt_dt, parse_dt, recurrence_from_db, recurrence_to_db};
 use crate::engine::{self, Id, Line, Occurrence, Want};
 use crate::recurrence::{Recurrence, Rule, Span, nth_weekday_of_month};
 use crate::tenancy::Church;
-use crate::{audit, limits, mydata, privacy, whatsapp};
+use crate::{audit, limits, mydata, privacy, waitlist, whatsapp};
 
 /// One-off bookings can run overnight or over several days.
 const MAX_ONE_OFF_MINUTES: i64 = 7 * 24 * 60;
@@ -570,6 +570,15 @@ fn set_status(conn: &mut Connection, b: &BookingDto, to: &str, message: Option<&
         return Err(ApiError::conflict(format!("Can't change a {} booking to {to}", b.status), None));
     }
     let tx = conn.transaction()?;
+    // The dates it held (or asked for), to offer to the waitlist once it's
+    // declined or cancelled. Read before its event goes.
+    let freed = if matches!(to, "declined" | "cancelled") {
+        let (rule, room_id, cancelled) = current_slot(&tx, b)?;
+        let dates: Vec<Span> = occurrences(&rule).into_iter().filter(|s| !cancelled.contains(&s.start)).collect();
+        Some((room_id, dates))
+    } else {
+        None
+    };
     if let Some(event_id) = b.event_id {
         // Frees the room; its equipment needs and per-date changes go with it.
         // The dates that have happened stay in the usage record.
@@ -596,6 +605,10 @@ fn set_status(conn: &mut Connection, b: &BookingDto, to: &str, message: Option<&
     // Organisers know when they cancelled; tell them about everything else.
     if by != ORGANISER {
         whatsapp::booking_update(&tx, b.id)?;
+    }
+    // The first in line on the waitlist for any of its times gets offered them.
+    if let Some((room_id, dates)) = freed {
+        waitlist::offer_freed(&tx, room_id, &dates, now(&tx))?;
     }
     tx.commit()?;
     Ok(())
@@ -861,9 +874,66 @@ async fn detail(staff: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<V
         "competing_pending": competing,
         "equipment_impact": impact,
         "cancelled_dates": cancelled_dates,
+        // Places on the waitlist for its room and times: offered them if it's declined or cancelled.
+        "waitlist": waitlist::waiting_for(&conn, bk.room_id, &check.dates)?,
         "booked_events": booked,
         "refs": load_refs(&conn)?.for_staff(&staff),
     })))
+}
+
+// -------------------------------------------------------------- waitlist
+
+/// A claimed waitlist offer, to become a booking request.
+pub(crate) struct FromWaitlist {
+    pub entry_id: Id,
+    pub room_id: Id,
+    pub start: NaiveDateTime,
+    pub end: NaiveDateTime,
+    pub title: String,
+    pub name: String,
+    pub group: String,
+    pub email: String,
+    pub phone: String,
+    pub notes: String,
+    pub whatsapp_updates: bool,
+}
+
+/// Makes the pending booking a claimed waitlist offer becomes, as if the
+/// organiser had sent it from the form: the office approves it as usual.
+pub(crate) fn create_from_waitlist(tx: &Connection, w: &FromWaitlist) -> Result<(Id, String), ApiError> {
+    let b = BookingIn {
+        room_id: w.room_id,
+        title: w.title.clone(),
+        organiser_name: w.name.clone(),
+        organisation: w.group.clone(),
+        email: w.email.clone(),
+        phone: w.phone.clone(),
+        attendees: None,
+        start_at: fmt_dt(w.start),
+        end_at: fmt_dt(w.end),
+        recurrence: once(),
+        interval_weeks: 1,
+        nth: 1,
+        until: None,
+        needs: vec![],
+        av_support: false,
+        public_title: false,
+        notes: w.notes.clone(),
+        whatsapp_updates: w.whatsapp_updates,
+    };
+    let contact = validate_contact(&b, true)?;
+    let rule = Rule {
+        start_date: w.start.date(),
+        start_time: w.start.time(),
+        duration_minutes: (w.end - w.start).num_minutes(),
+        recurrence: Recurrence::None,
+        until: None,
+    };
+    let slot = Slot { room_id: w.room_id, rule, needs: vec![] };
+    let (id, token) = write_booking(tx, None, &slot, &contact, &b)?;
+    tx.execute("UPDATE bookings SET admin_notes = ?1 WHERE id = ?2", params![format!("From the waitlist (entry #{})", w.entry_id), id])?;
+    whatsapp::booking_requested(tx, id, 0)?;
+    Ok((id, token))
 }
 
 // ------------------------------------------------------------- public API

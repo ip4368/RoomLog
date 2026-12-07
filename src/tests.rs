@@ -709,6 +709,188 @@ async fn room_booking_workflow() {
     assert_eq!(detail["equipment_impact"][0]["short_by"], 2);
 }
 
+/// Joins the waitlist as a visitor of its own (public submissions are rate limited per visitor).
+async fn join_from(c: &mut Client, visitor: usize, body: Value) -> (StatusCode, Value) {
+    let (s, _, v) = post_from(c, &format!("7.7.7.{visitor}"), "/api/public/waitlist", body).await;
+    assert_ne!(s, StatusCode::TOO_MANY_REQUESTS);
+    (s, v)
+}
+
+#[tokio::test]
+async fn room_waitlist_workflow() {
+    let mut admin = Client::new();
+    admin.login_admin().await;
+    let hall = admin.ok("POST", "/api/rooms", Some(json!({"name": "Main Hall"}))).await["id"].as_i64().unwrap();
+    for (u, n, r) in [("office", "Olive Office", "bookings"), ("sound", "Sam Sound", "av")] {
+        admin.ok("POST", "/api/users", Some(json!({"username": u, "display_name": n, "roles": [r], "password": "password1"}))).await;
+    }
+    let mut office = admin.same_system();
+    office.login("office", "password1").await;
+    let mut av = admin.same_system();
+    av.login("sound", "password1").await;
+    let mut public = admin.same_system();
+    let saturday = next_sunday() + Duration::days(6);
+
+    // A wedding has the hall on Saturday morning.
+    let wedding = public
+        .ok(
+            "POST",
+            "/api/public/bookings",
+            Some(json!({"room_id": hall, "title": "Wedding", "organiser_name": "Wendy", "email": "w@example.org",
+                        "start_at": at(saturday, "10:00"), "end_at": at(saturday, "12:00")})),
+        )
+        .await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let wedding_id = office.ok("GET", "/api/bookings?status=pending", None).await[0]["id"].as_i64().unwrap();
+    office.ok("POST", &format!("/api/bookings/{wedding_id}/approve"), Some(json!({}))).await;
+
+    let place = |name: &str, email: &str, start: &str, end: &str| {
+        json!({"room_id": hall, "start_at": at(saturday, start), "end_at": at(saturday, end), "name": name,
+               "email": email, "group": format!("{name}'s group"), "notes": "Flexible on set-up time"})
+    };
+    // No waiting for a free time, or a repeating one.
+    let (s, v) = join_from(&mut public, 4, place("Ann", "ann@example.org", "13:00", "14:00")).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["detail"]["free"], true);
+    // Four people wait for the taken time, in order; the same person can't join twice.
+    let mut tokens = vec![];
+    for (i, (name, email)) in
+        [("Ann", "ann@example.org"), ("Bob", "bob@example.org"), ("Cat", "cat@example.org"), ("Dan", "dan@example.org")]
+            .into_iter()
+            .enumerate()
+    {
+        let j = join_from(&mut public, 10 + i, place(name, email, "10:00", "12:00")).await.1;
+        assert_eq!(j["position"], i + 1);
+        tokens.push(j["token"].as_str().unwrap().to_string());
+    }
+    let (ann, bob, cat, dan) = (&tokens[0], &tokens[1], &tokens[2], &tokens[3]);
+    let (s, v) = join_from(&mut public, 5, place("Ann again", "ANN@example.org", "10:00", "12:00")).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_eq!(v["detail"]["duplicate"], true);
+
+    // Only staff with the Room bookings role see the queue: first come, first in it.
+    let (s, _) = av.call("GET", "/api/waitlist", None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = public.call("GET", "/api/waitlist", None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let queue = office.ok("GET", &format!("/api/waitlist?room_id={hall}"), None).await;
+    let names: Vec<&str> = queue["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["Ann", "Bob", "Cat", "Dan"]);
+    assert_eq!(queue["entries"][3]["position"], 4);
+    assert_eq!(queue["entries"][0]["group_name"], "Ann's group");
+    assert_eq!(queue["entries"][0]["notes"], "Flexible on set-up time");
+    assert!(queue["entries"][0].get("token").is_none(), "staff don't get the organiser's link");
+    let entry_id = |name: &str| queue["entries"].as_array().unwrap().iter().find(|e| e["name"] == name).unwrap()["id"].as_i64().unwrap();
+    // The booking shows people are waiting for its time.
+    assert_eq!(office.ok("GET", &format!("/api/bookings/{wedding_id}"), None).await["waitlist"], 4);
+
+    let status = public.ok("GET", &format!("/api/public/waitlist/{ann}"), None).await;
+    assert_eq!((status["status"].as_str(), status["position"].as_i64()), (Some("waiting"), Some(1)));
+    assert_eq!(status["room"], "Main Hall");
+    let (s, _) = public.call("POST", &format!("/api/public/waitlist/{ann}/claim"), None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "nothing to claim yet");
+
+    // The wedding is cancelled: Ann (first) is offered it, for 24 hours.
+    public.ok("POST", &format!("/api/public/bookings/{wedding}/cancel"), None).await;
+    let status = public.ok("GET", &format!("/api/public/waitlist/{ann}"), None).await;
+    assert_eq!(status["status"], "offered");
+    assert!(status["offer_expires_at"].is_string(), "{status}");
+    assert_eq!(public.ok("GET", &format!("/api/public/waitlist/{bob}"), None).await["status"], "waiting");
+
+    // Ann says no thanks: Bob's turn. Staff remove Bob: Cat's turn.
+    public.ok("POST", &format!("/api/public/waitlist/{ann}/decline"), None).await;
+    assert_eq!(public.ok("GET", &format!("/api/public/waitlist/{bob}"), None).await["status"], "offered");
+    office.ok("DELETE", &format!("/api/waitlist/{}", entry_id("Bob")), None).await;
+    assert_eq!(public.ok("GET", &format!("/api/public/waitlist/{bob}"), None).await["status"], "removed");
+    assert_eq!(public.ok("GET", &format!("/api/public/waitlist/{cat}"), None).await["status"], "offered");
+    let queue = office.ok("GET", "/api/waitlist", None).await;
+    let names: Vec<&str> = queue["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["Cat", "Dan"], "only those still waiting");
+
+    // Cat claims it: a pending booking, decided the normal way.
+    let claimed = public.ok("POST", &format!("/api/public/waitlist/{cat}/claim"), None).await;
+    let cat_booking = claimed["booking_token"].as_str().unwrap().to_string();
+    let b = public.ok("GET", &format!("/api/public/bookings/{cat_booking}"), None).await;
+    assert_eq!(
+        (b["status"].as_str(), b["title"].as_str(), b["organisation"].as_str()),
+        (Some("pending"), Some("Cat's group"), Some("Cat's group"))
+    );
+    let status = public.ok("GET", &format!("/api/public/waitlist/{cat}"), None).await;
+    assert_eq!((status["status"].as_str(), status["booking_token"].as_str()), (Some("claimed"), Some(cat_booking.as_str())));
+    let pending = office.ok("GET", "/api/bookings?status=pending", None).await;
+    let cat_id = pending.as_array().unwrap().iter().find(|b| b["organiser_name"] == "Cat").unwrap()["id"].as_i64().unwrap();
+    // While Cat's request waits for a decision, Dan isn't offered the same time.
+    assert_eq!(public.ok("GET", &format!("/api/public/waitlist/{dan}"), None).await["status"], "waiting");
+
+    // The office declines Cat's request: Dan's turn. Dan claims, and it's approved.
+    office.ok("POST", &format!("/api/bookings/{cat_id}/status"), Some(json!({"status": "declined"}))).await;
+    assert_eq!(public.ok("GET", &format!("/api/public/waitlist/{dan}"), None).await["status"], "offered");
+    let dan_booking =
+        public.ok("POST", &format!("/api/public/waitlist/{dan}/claim"), None).await["booking_token"].as_str().unwrap().to_string();
+    let pending = office.ok("GET", "/api/bookings?status=pending", None).await;
+    let dan_id = pending.as_array().unwrap().iter().find(|b| b["organiser_name"] == "Dan").unwrap()["id"].as_i64().unwrap();
+    office.ok("POST", &format!("/api/bookings/{dan_id}/approve"), Some(json!({}))).await;
+    assert_eq!(public.ok("GET", &format!("/api/public/bookings/{dan_booking}"), None).await["status"], "approved");
+
+    // Staff can offer a slot out of turn, once it's free.
+    let funeral = admin
+        .ok(
+            "POST",
+            "/api/events",
+            Some(json!({"title": "Funeral", "room_id": hall, "group_id": null, "start_date": saturday.to_string(),
+                        "start_time": "14:00", "duration_minutes": 60, "recurrence": "none"})),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    let eve = join_from(&mut public, 2, place("Eve", "eve@example.org", "14:00", "15:00")).await.1["token"].as_str().unwrap().to_string();
+    let fay = join_from(&mut public, 3, place("Fay", "fay@example.org", "14:00", "15:00")).await.1["token"].as_str().unwrap().to_string();
+    let queue = office.ok("GET", "/api/waitlist", None).await;
+    let fay_id = queue["entries"].as_array().unwrap().iter().find(|e| e["name"] == "Fay").unwrap()["id"].as_i64().unwrap();
+    let (s, v) = office.call("POST", &format!("/api/waitlist/{fay_id}/promote"), None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "still taken");
+    assert_eq!(v["detail"]["clashes"][0]["title"], "Funeral");
+    let (s, _) = av.call("POST", &format!("/api/waitlist/{fay_id}/promote"), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    admin.ok("DELETE", &format!("/api/events/{funeral}"), None).await;
+    office.ok("POST", &format!("/api/waitlist/{fay_id}/promote"), None).await;
+    assert_eq!(public.ok("GET", &format!("/api/public/waitlist/{fay}"), None).await["status"], "offered");
+    assert_eq!(public.ok("GET", &format!("/api/public/waitlist/{eve}"), None).await["position"], 2, "Fay's offer is ahead");
+
+    // Leaving from the link; Fay leaving passes her offer on to Eve.
+    public.ok("POST", &format!("/api/public/waitlist/{fay}/leave"), None).await;
+    let status = public.ok("GET", &format!("/api/public/waitlist/{fay}"), None).await;
+    assert_eq!((status["status"].as_str(), status["position"].as_i64()), (Some("left"), None));
+    assert_eq!(public.ok("GET", &format!("/api/public/waitlist/{eve}"), None).await["status"], "offered");
+
+    // Their details: corrected, downloaded and deleted from the link, like a booking's.
+    public
+        .ok(
+            "PUT",
+            &format!("/api/public/waitlist/{eve}/contact"),
+            Some(json!({"organiser_name": "Eve Evans", "organisation": "Eve's choir", "email": "eve@example.org", "phone": ""})),
+        )
+        .await;
+    let (s, _, file) = public.call_text("GET", &format!("/api/public/waitlist/{eve}/data"), &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(file.contains("Eve Evans") && file.contains("Eve's choir"), "{file}");
+    public.ok("POST", &format!("/api/public/waitlist/{eve}/delete"), Some(json!({}))).await;
+    let (s, _) = public.call("GET", &format!("/api/public/waitlist/{eve}"), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    // Admins answering a data request find (and can erase) waitlist places too.
+    let found = admin.ok("GET", "/api/data-requests?q=eve@example.org", None).await;
+    assert!(found.as_array().unwrap().iter().all(|f| f["kind"] != "waitlist"), "{found}");
+    let found = admin.ok("GET", "/api/data-requests?q=ann@example.org", None).await;
+    assert!(found.as_array().unwrap().iter().any(|f| f["kind"] == "waitlist"), "{found}");
+    admin
+        .ok("POST", "/api/data-requests/erase", Some(json!({"q": "ann@example.org", "items": [format!("waitlist:{}", entry_id("Ann"))]})))
+        .await;
+    let (s, _) = public.call("GET", &format!("/api/public/waitlist/{ann}"), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
 #[test]
 fn migration_3_turns_categories_into_kinds_and_keeps_everything() {
     let path = std::env::temp_dir().join(format!("roomlog-migrate3-{}.db", std::process::id()));
@@ -1083,6 +1265,8 @@ async fn public_submissions_are_rate_limited() {
     }
     let (s, _, _) = post_from(&mut c, "5.5.5.5", "/api/public/bookings", json!({})).await;
     assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "loan and booking requests share a budget");
+    let (s, _, _) = post_from(&mut c, "5.5.5.5", "/api/public/waitlist", json!({})).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "and so does joining a waitlist");
     let (s, _, _) = post_from(&mut c, "6.6.6.6", "/api/public/requests", json!({})).await;
     assert_ne!(s, StatusCode::TOO_MANY_REQUESTS);
 }
@@ -2610,6 +2794,42 @@ mod whatsapp_flows {
         assert_eq!(sys.admin.ok("GET", "/api/bookings/1", None).await["booking"]["status"], "approved");
         let sent = sys.deliver().await;
         assert!(texts_to(&sent, "+447700900111")[0].contains("already approved by Olive Office (WhatsApp)"), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn waitlisted_organisers_hear_when_the_slot_is_offered() {
+        let mut sys = System::new().await;
+        let hall = sys.admin.ok("POST", "/api/rooms", Some(json!({"name": "Main Hall"}))).await["id"].as_i64().unwrap();
+        let tuesday = next_sunday() + chrono::Duration::days(2);
+        let slot = json!({"room_id": hall, "start_at": at(tuesday, "19:00"), "end_at": at(tuesday, "21:00")});
+        let mut booking = slot.clone();
+        booking.as_object_mut().unwrap().extend(json!({"title": "Quiz", "organiser_name": "Quinn"}).as_object().unwrap().clone());
+        let id = sys.admin.ok("POST", "/api/bookings", Some(booking)).await["id"].as_i64().unwrap();
+        sys.admin.ok("POST", &format!("/api/bookings/{id}/approve"), Some(json!({}))).await;
+
+        let mut public = sys.admin.same_system();
+        let mut place = slot.clone();
+        place.as_object_mut().unwrap().extend(
+            json!({"name": "Casey", "email": "casey@example.org", "phone": "07700 900999", "whatsapp_updates": true})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        let token = public.ok("POST", "/api/public/waitlist", Some(place)).await["token"].as_str().unwrap().to_string();
+        assert!(sys.deliver().await.is_empty(), "joining sends nothing");
+
+        sys.admin.ok("POST", &format!("/api/bookings/{id}/status"), Some(json!({"status": "cancelled"}))).await;
+        let sent = sys.deliver().await;
+        let to_casey = texts_to(&sent, "+447700900999");
+        assert_eq!(to_casey.len(), 1, "{sent:?}");
+        assert!(to_casey[0].contains("is free") && to_casey[0].contains("Main Hall"), "{}", to_casey[0]);
+        assert!(to_casey[0].contains(&format!("https://rooms.example.org/waitlist/{token}")), "{}", to_casey[0]);
+
+        // Staff taking them off is a decision too.
+        let entry = sys.admin.ok("GET", "/api/waitlist", None).await["entries"][0]["id"].as_i64().unwrap();
+        sys.admin.ok("DELETE", &format!("/api/waitlist/{entry}"), None).await;
+        let sent = sys.deliver().await;
+        assert!(texts_to(&sent, "+447700900999")[0].contains("taken off the waitlist"), "{sent:?}");
     }
 
     #[tokio::test]

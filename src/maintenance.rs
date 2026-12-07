@@ -10,6 +10,9 @@
 //!   the setting.
 //! * Room use that has happened since is frozen into the usage record
 //!   (`usage::record_past_if_any`, docs/utilisation-reports.md).
+//! * Waitlist places whose date ended longer ago than the same setting are
+//!   deleted outright: nothing about them needs keeping (src/waitlist.rs).
+//!   Offers that lapsed are passed on every time `if_due` is called.
 //!
 //! It only writes when there's something to remove or record, so a quiet church isn't
 //! copied to the replicas every day. `if_due` runs it at most once a day per
@@ -34,6 +37,8 @@ pub struct Summary {
     pub activity: usize,
     /// Occurrences frozen into the usage record.
     pub recorded: usize,
+    /// Waitlist places deleted.
+    pub waitlist: usize,
 }
 
 /// Bookings whose organiser's details are due to go, given the cutoff (the
@@ -76,7 +81,8 @@ pub fn run(conn: &mut Connection) -> rusqlite::Result<Summary> {
     let (cutoff, cutoff_date) = (fmt_dt(cutoff_dt), cutoff_dt.date().format("%Y-%m-%d").to_string());
     let bookings = due_bookings(conn, &cutoff, &cutoff_date)?;
     let loans = due_loans(conn, &cutoff)?;
-    let mut s = Summary { bookings: bookings.len(), loans: loans.len(), ..Summary::default() };
+    let waitlist = crate::waitlist::due_for_removal(conn, &cutoff)?;
+    let mut s = Summary { bookings: bookings.len(), loans: loans.len(), waitlist: waitlist.len(), ..Summary::default() };
     let tx = conn.transaction()?;
     // Before anything else: freeze yesterday's room use (src/usage.rs).
     s.recorded = crate::usage::record_past_if_any(&tx)?;
@@ -86,6 +92,9 @@ pub fn run(conn: &mut Connection) -> rusqlite::Result<Summary> {
     for id in loans {
         privacy::depersonalise_loan(&tx, id)?;
     }
+    for id in waitlist {
+        crate::waitlist::forget(&tx, id, false)?;
+    }
     s.sessions = tx.execute("DELETE FROM sessions WHERE expires_at <= ?1", [fmt_dt(t)])?;
     // WhatsApp Business 24-hour windows (kept in UTC) are meaningless after a
     // day; don't keep phone numbers around longer than that.
@@ -94,11 +103,14 @@ pub fn run(conn: &mut Connection) -> rusqlite::Result<Summary> {
         [fmt_dt(chrono::Utc::now().naive_utc() - chrono::Duration::days(2))],
     )?;
     s.activity = audit::prune(&tx, p.audit_months)?;
-    if s.bookings + s.loans > 0 {
-        let detail = format!(
+    if s.bookings + s.loans + s.waitlist > 0 {
+        let mut detail = format!(
             "removed organisers' details from {} room bookings and {} loans that ended over {} months ago",
             s.bookings, s.loans, p.retention_months
         );
+        if s.waitlist > 0 {
+            detail.push_str(&format!(", and {} waitlist places", s.waitlist));
+        }
         audit::record(&tx, &audit::Actor::system(), "retention clean-up", "church", &detail);
     }
     tx.commit()?;
@@ -117,6 +129,8 @@ pub fn first_today(name: &str) -> bool {
 
 /// Runs the clean-up if it hasn't run today for this church.
 pub fn if_due(key: &str, conn: &mut Connection) -> rusqlite::Result<Option<Summary>> {
+    // Cheap, and writes nothing unless an offer is due: every time, not daily.
+    crate::waitlist::background_pass(key, conn);
     let today = chrono::Utc::now().date_naive();
     {
         let last = LAST_RUN.lock().unwrap_or_else(|e| e.into_inner());

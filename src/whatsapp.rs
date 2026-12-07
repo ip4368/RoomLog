@@ -56,11 +56,11 @@ use serde_json::{Value, json};
 
 use crate::api::{self, ApiError, ApiResult, AppState, clean};
 use crate::auth::{self, Role, Staff};
-use crate::bookings;
 use crate::db::{self, fmt_dt, parse_dt};
 use crate::engine::Id;
 use crate::recurrence::{Recurrence, Rule};
 use crate::tenancy::{Church, ChurchDb, Store};
+use crate::{bookings, waitlist};
 
 pub mod business;
 pub mod provider;
@@ -468,6 +468,17 @@ pub fn describe_rule(rule: &Rule) -> String {
     }
 }
 
+/// "Sat 14 Dec 2026, 10:00–12:00" for one stretch of time (a waitlist place).
+pub fn describe_span(start: NaiveDateTime, end: NaiveDateTime) -> String {
+    describe_rule(&Rule {
+        start_date: start.date(),
+        start_time: start.time(),
+        duration_minutes: (end - start).num_minutes(),
+        recurrence: Recurrence::None,
+        until: None,
+    })
+}
+
 fn when(dt: NaiveDateTime) -> String {
     dt.format("%a %-d %b %H:%M").to_string()
 }
@@ -603,6 +614,34 @@ pub fn booking_update(conn: &Connection, id: Id) -> Result<(), ApiError> {
         _ => return Ok(()),
     };
     let text = with_link(with_message(text, &b.message), &link(&s, &format!("/booking/{}", b.token)));
+    queue(conn, Msg { to: &to, body: text, ..Msg::default() })?;
+    Ok(())
+}
+
+/// A place on the waitlist changed: the slot was offered to them, the offer
+/// lapsed, or staff took them off. Tell them if they asked, as for bookings.
+pub fn waitlist_update(conn: &Connection, id: Id) -> Result<(), ApiError> {
+    if !is_on(conn)? {
+        return Ok(());
+    }
+    let s = settings(conn)?;
+    let w = waitlist::brief(conn, id)?;
+    let Some(to) = organiser_phone(&s, w.whatsapp_updates, &w.phone) else { return Ok(()) };
+    let church = church_name(conn)?;
+    let what = format!("{}, {}", w.room, w.when);
+    let text = match w.status.as_str() {
+        "offered" => format!(
+            "🎉 {church}: the room you're waiting for is free: {what}. Claim it by {} to send your booking request; \
+             after that it's offered to the next person on the waitlist.",
+            w.offer_expires_at.map(when).unwrap_or_default()
+        ),
+        "expired" if w.offered => {
+            format!("{church}: the time to claim {what} has passed, so it's been offered to the next person on the waitlist.")
+        }
+        "removed" => format!("{church}: you've been taken off the waitlist for {what}."),
+        _ => return Ok(()),
+    };
+    let text = with_link(text, &link(&s, &format!("/waitlist/{}", w.token)));
     queue(conn, Msg { to: &to, body: text, ..Msg::default() })?;
     Ok(())
 }
