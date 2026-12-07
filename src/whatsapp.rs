@@ -607,6 +607,34 @@ pub fn booking_update(conn: &Connection, id: Id) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// A waitlisted room became free and was offered to this organiser: tell
+/// them if they asked, the same way a booking decision is told. They have
+/// 24 hours to claim it from their status link.
+pub fn waitlist_offered(conn: &Connection, id: Id) -> Result<(), ApiError> {
+    if !is_on(conn)? {
+        return Ok(());
+    }
+    let s = settings(conn)?;
+    let b = crate::waitlist::brief(conn, id)?;
+    if b.status != "offered" {
+        return Ok(());
+    }
+    let Some(to) = organiser_phone(&s, b.whatsapp_updates, &b.phone) else { return Ok(()) };
+    let until = b.offer_expires_at.map_or_else(|| "24 hours".to_string(), when);
+    let text = format!(
+        "🎉 {}: the room you were waiting for is now free: \"{}\" ({}, {}). \
+         You have until {until} to claim it from your link. If you claim it, the church office will review your \
+         booking request as usual.",
+        church_name(conn)?,
+        b.title,
+        b.room,
+        b.when
+    );
+    let text = with_link(text, &link(&s, &format!("/waitlist/{}", b.token)));
+    queue(conn, Msg { to: &to, body: text, ..Msg::default() })?;
+    Ok(())
+}
+
 /// A loan was approved, declined or cancelled by staff: tell the organiser if
 /// they asked.
 pub fn loan_update(conn: &Connection, id: Id) -> Result<(), ApiError> {

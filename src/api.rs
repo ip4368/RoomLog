@@ -382,6 +382,11 @@ async fn delete_room(_: Staff, church: Church, Path(id): Path<Id>) -> ApiResult<
     if booked > 0 {
         return Err(ApiError::conflict("This room has open bookings; decline or cancel them first", None));
     }
+    let waiting: i64 =
+        conn.query_row("SELECT COUNT(*) FROM booking_waitlist WHERE room_id = ?1 AND status IN ('waiting','offered')", [id], |r| r.get(0))?;
+    if waiting > 0 {
+        return Err(ApiError::conflict("This room has people on its waitlist; remove them first", None));
+    }
     // Its events go with it; their history stays.
     let tx = conn.transaction()?;
     crate::usage::record_past(&tx)?;
@@ -950,6 +955,8 @@ async fn delete_event(_: Staff, church: Church, Path(id): Path<Id>) -> ApiResult
     let tx = conn.transaction()?;
     crate::usage::record_past(&tx)?;
     tx.execute("DELETE FROM events WHERE id = ?1", [id])?;
+    // The room is free at this event's times now: offer them to the waitlist.
+    crate::waitlist::expire_and_offer(&tx, now(&tx))?;
     tx.commit()?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -1150,9 +1157,13 @@ async fn create_override(staff: Staff, church: Church, Json(b): Json<OverrideIn>
         staff.require(Role::Av)?;
     }
     let start = parse_dt(&b.occurrence_start).ok_or_else(|| ApiError::bad("Invalid occurrence start"))?;
-    let conn = church.conn();
+    let mut conn = church.conn();
     let id = insert_override(&conn, b.event_id, start, b.kind_id, b.type_id, b.quantity, &b.note, b.loan_id)?;
     crate::usage::refresh_occurrence(&conn, b.event_id, start)?;
+    if b.kind_id.is_none() && b.type_id.is_none() {
+        // A cancelled date frees the room then: offer it to the waitlist.
+        crate::waitlist::run_expiry(&mut conn)?;
+    }
     Ok(Json(json!({ "id": id })))
 }
 
@@ -2144,6 +2155,7 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::privacy::routes())
         .merge(crate::audit::routes())
         .merge(crate::usage::routes())
+        .merge(crate::waitlist::routes())
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/export", post(export))
         .route("/api/rooms", get(list_rooms).post(create_room))

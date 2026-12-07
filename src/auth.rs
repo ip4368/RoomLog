@@ -457,6 +457,7 @@ async fn me(State(st): State<AppState>, staff: Staff, church: Church) -> ApiResu
         "roles": staff.roles,
         "pending_loans": count("SELECT COUNT(*) FROM loans WHERE status = 'pending'")?,
         "pending_bookings": count("SELECT COUNT(*) FROM bookings WHERE status = 'pending'")?,
+        "pending_waitlist": count("SELECT COUNT(*) FROM booking_waitlist WHERE status IN ('waiting','offered')")?,
     })))
 }
 

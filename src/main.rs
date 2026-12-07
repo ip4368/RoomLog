@@ -22,6 +22,7 @@ mod tenancy;
 mod tests;
 mod totp;
 mod usage;
+mod waitlist;
 mod whatsapp;
 
 use std::net::SocketAddr;
@@ -362,6 +363,7 @@ async fn serve(mode: cli::Mode) {
     };
     let providers = Arc::new(whatsapp::Providers::new(unofficial, whatsapp::Providers::business_base_from_env()));
     whatsapp::start(state.store.clone(), providers.clone());
+    waitlist::start(state.store.clone());
     state = state.with_whatsapp_providers(providers);
     run_app(state, &bind, &serving, replicator).await;
 }
@@ -443,6 +445,7 @@ async fn run_node() {
     }
     let providers = Arc::new(whatsapp::Providers::new(None, whatsapp::Providers::business_base_from_env()));
     whatsapp::start(state.store.clone(), providers.clone());
+    waitlist::start(state.store.clone());
     state = state.with_whatsapp_providers(providers);
     maintenance::start_store(state.store.clone());
     run_app(state, &bind, &serving, Some(replicator)).await;

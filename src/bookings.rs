@@ -142,7 +142,7 @@ fn occurrences(rule: &Rule) -> Vec<Span> {
 }
 
 /// Units the room owns at or below every node of the equipment tree.
-fn room_stock_under(conn: &Connection, cat: &engine::Catalog, room_id: Id) -> rusqlite::Result<HashMap<Want, i64>> {
+pub(crate) fn room_stock_under(conn: &Connection, cat: &engine::Catalog, room_id: Id) -> rusqlite::Result<HashMap<Want, i64>> {
     let mut stmt = conn.prepare("SELECT type_id, quantity FROM stock WHERE room_id = ?1 AND quantity > 0")?;
     let mut out: HashMap<Want, i64> = HashMap::new();
     for row in stmt.query_map([room_id], |r| Ok((r.get::<_, Id>(0)?, r.get::<_, i64>(1)?)))? {
@@ -425,12 +425,12 @@ fn write_booking(tx: &Connection, id: Option<Id>, slot: &Slot, c: &Contact, b: &
 
 // ----------------------------------------------------------------- checks
 
-struct ClashCheck {
-    dates: Vec<Span>,
-    clashes: Vec<Clash>,
+pub(crate) struct ClashCheck {
+    pub(crate) dates: Vec<Span>,
+    pub(crate) clashes: Vec<Clash>,
 }
 
-fn check_clashes(conn: &Connection, room_id: Id, rule: &Rule, exclude_event: Option<Id>) -> Result<ClashCheck, ApiError> {
+pub(crate) fn check_clashes(conn: &Connection, room_id: Id, rule: &Rule, exclude_event: Option<Id>) -> Result<ClashCheck, ApiError> {
     let dates = occurrences(rule);
     let (Some(first), Some(last_end)) = (dates.first(), dates.iter().map(|s| s.end).max()) else {
         return Err(ApiError::bad("No dates match that repeat pattern"));
@@ -596,6 +596,12 @@ fn set_status(conn: &mut Connection, b: &BookingDto, to: &str, message: Option<&
     // Organisers know when they cancelled; tell them about everything else.
     if by != ORGANISER {
         whatsapp::booking_update(&tx, b.id)?;
+    }
+    // A declined or cancelled booking frees its slot for the waitlist (as
+    // does taking an approved booking back to pending, which deletes its
+    // event above): offer it to the first waiter, in this same transaction.
+    if matches!(to, "declined" | "cancelled") || b.event_id.is_some() {
+        crate::waitlist::expire_and_offer(&tx, now(&tx))?;
     }
     tx.commit()?;
     Ok(())
@@ -829,11 +835,13 @@ async fn patch_notes(staff: Staff, church: Church, Path(id): Path<Id>, Json(b): 
 
 async fn delete(staff: Staff, church: Church, Extension(client): Extension<limits::Client>, Path(id): Path<Id>) -> ApiResult<Value> {
     staff.require(Role::Bookings)?;
-    let conn = church.conn();
+    let mut conn = church.conn();
     if get_booking(&conn, id)?.status == "approved" {
         return Err(ApiError::conflict("Cancel the booking before deleting it", None));
     }
     privacy::forget_booking(&conn, id)?;
+    // Deleting a claimed waitlist booking frees the waiter's slot for the next in line.
+    crate::waitlist::run_expiry(&mut conn)?;
     audit::record(&conn, &audit::Actor::staff(&staff, &client.0), "request deleted", &format!("booking {id}"), "");
     Ok(Json(json!({ "ok": true })))
 }
