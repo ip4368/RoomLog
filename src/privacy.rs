@@ -220,6 +220,22 @@ pub fn depersonalise_loan(conn: &Connection, id: Id) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Removes everything personal from a waitlist entry, keeping the room and
+/// time record. The status link stops working.
+pub fn depersonalise_waitlist(conn: &Connection, id: Id) -> rusqlite::Result<()> {
+    let (token, phone): (String, String) =
+        conn.query_row("SELECT token, phone FROM booking_waitlist WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    crate::whatsapp::forget_window(conn, &phone);
+    conn.execute("DELETE FROM whatsapp_outbox WHERE body LIKE '%/waitlist/' || ?1 || '%'", [&token])?;
+    conn.execute(
+        "UPDATE booking_waitlist SET title = ?1, organiser_name = ?2, organisation = '', email = '', phone = '',
+             notes = '', whatsapp_updates = 0, token = ?3, anonymised_at = ?4
+         WHERE id = ?5",
+        params![format!("Waitlist entry #{id}"), REMOVED, gone_token(), fmt_dt(now(conn)), id],
+    )?;
+    Ok(())
+}
+
 /// Polls about a request: unsent ones are dropped; sent ones lose their text
 /// (which names the organiser) but stay, so a late vote is still recognised
 /// and the voter told the request is gone.

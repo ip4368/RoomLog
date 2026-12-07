@@ -30,6 +30,7 @@ use crate::{audit, privacy};
 pub struct Summary {
     pub bookings: usize,
     pub loans: usize,
+    pub waitlist: usize,
     pub sessions: usize,
     pub activity: usize,
     /// Occurrences frozen into the usage record.
@@ -68,15 +69,35 @@ fn due_loans(conn: &Connection, cutoff: &str) -> rusqlite::Result<Vec<Id>> {
     rows.collect()
 }
 
+fn due_waitlist(conn: &Connection, cutoff: &str) -> rusqlite::Result<Vec<Id>> {
+    // Finished entries from when they finished; entries still waiting for a
+    // date long past (their offer machinery expires them long before this).
+    let mut stmt = conn.prepare(
+        "SELECT id FROM booking_waitlist
+         WHERE anonymised_at IS NULL
+           AND CASE
+                 WHEN status IN ('claimed', 'declined', 'expired', 'left', 'removed') THEN updated_at < ?1
+                 ELSE end_at < ?1
+               END",
+    )?;
+    let rows = stmt.query_map([cutoff], |r| r.get(0))?;
+    rows.collect()
+}
+
 /// Runs the clean-up now.
 pub fn run(conn: &mut Connection) -> rusqlite::Result<Summary> {
+    // Lapsed waitlist offers expire and move on, whatever else happens.
+    if let Err(e) = crate::waitlist::run_expiry(conn) {
+        tracing::error!("waitlist expiry during the daily clean-up failed: {e}");
+    }
     let p = privacy::policy(conn)?;
     let t = now(conn);
     let cutoff_dt = t.checked_sub_months(Months::new(p.retention_months as u32)).unwrap_or(t);
     let (cutoff, cutoff_date) = (fmt_dt(cutoff_dt), cutoff_dt.date().format("%Y-%m-%d").to_string());
     let bookings = due_bookings(conn, &cutoff, &cutoff_date)?;
     let loans = due_loans(conn, &cutoff)?;
-    let mut s = Summary { bookings: bookings.len(), loans: loans.len(), ..Summary::default() };
+    let waitlist = due_waitlist(conn, &cutoff)?;
+    let mut s = Summary { bookings: bookings.len(), loans: loans.len(), waitlist: waitlist.len(), ..Summary::default() };
     let tx = conn.transaction()?;
     // Before anything else: freeze yesterday's room use (src/usage.rs).
     s.recorded = crate::usage::record_past_if_any(&tx)?;
@@ -86,6 +107,9 @@ pub fn run(conn: &mut Connection) -> rusqlite::Result<Summary> {
     for id in loans {
         privacy::depersonalise_loan(&tx, id)?;
     }
+    for id in waitlist {
+        privacy::depersonalise_waitlist(&tx, id)?;
+    }
     s.sessions = tx.execute("DELETE FROM sessions WHERE expires_at <= ?1", [fmt_dt(t)])?;
     // WhatsApp Business 24-hour windows (kept in UTC) are meaningless after a
     // day; don't keep phone numbers around longer than that.
@@ -94,11 +118,18 @@ pub fn run(conn: &mut Connection) -> rusqlite::Result<Summary> {
         [fmt_dt(chrono::Utc::now().naive_utc() - chrono::Duration::days(2))],
     )?;
     s.activity = audit::prune(&tx, p.audit_months)?;
-    if s.bookings + s.loans > 0 {
-        let detail = format!(
-            "removed organisers' details from {} room bookings and {} loans that ended over {} months ago",
-            s.bookings, s.loans, p.retention_months
-        );
+    if s.bookings + s.loans + s.waitlist > 0 {
+        let detail = if s.waitlist > 0 {
+            format!(
+                "removed organisers' details from {} room bookings, {} loans and {} waitlist entries that ended over {} months ago",
+                s.bookings, s.loans, s.waitlist, p.retention_months
+            )
+        } else {
+            format!(
+                "removed organisers' details from {} room bookings and {} loans that ended over {} months ago",
+                s.bookings, s.loans, p.retention_months
+            )
+        };
         audit::record(&tx, &audit::Actor::system(), "retention clean-up", "church", &detail);
     }
     tx.commit()?;
@@ -188,8 +219,14 @@ pub fn start_store(store: std::sync::Arc<crate::tenancy::Store>) {
 
 pub fn log_result(church: &str, done: Result<rusqlite::Result<Option<Summary>>, tokio::task::JoinError>) {
     match done {
-        Ok(Ok(Some(s))) if s.bookings + s.loans > 0 => {
-            tracing::info!(church, bookings = s.bookings, loans = s.loans, "removed organisers' details past their retention period");
+        Ok(Ok(Some(s))) if s.bookings + s.loans + s.waitlist > 0 => {
+            tracing::info!(
+                church,
+                bookings = s.bookings,
+                loans = s.loans,
+                waitlist = s.waitlist,
+                "removed organisers' details past their retention period"
+            );
         }
         Ok(Ok(_)) => {}
         Ok(Err(e)) => tracing::error!(church, "daily clean-up failed: {e}"),
